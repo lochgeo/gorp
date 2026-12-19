@@ -126,6 +126,8 @@ func New(version string) *Metrics {
 		m.configLastReloadSuccess,
 		m.configGeneration,
 		m.buildInfo,
+		prometheus.NewGoCollector(),
+		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),
 	)
 	m.buildInfo.WithLabelValues(version).Set(1)
 	return m

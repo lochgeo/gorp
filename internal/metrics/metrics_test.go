@@ -72,8 +72,43 @@ func TestRouteMetricsExpositionMatchesConvenienceMethods(t *testing.T) {
 	routeRec := httptest.NewRecorder()
 	denied.Handler().ServeHTTP(routeRec, req)
 
-	if legacyRec.Body.String() != routeRec.Body.String() {
+	// Compare only gorp_* series: the Go/process runtime collectors report
+	// live values that legitimately differ between the two scrapes.
+	gorpOnly := func(s string) string {
+		var b strings.Builder
+		for _, line := range strings.Split(s, "\n") {
+			if strings.Contains(line, "gorp_") {
+				b.WriteString(line + "\n")
+			}
+		}
+		return b.String()
+	}
+	if gorpOnly(legacyRec.Body.String()) != gorpOnly(routeRec.Body.String()) {
 		t.Fatalf("exposition mismatch:\nlegacy:\n%s\nroute:\n%s", legacyRec.Body.String(), routeRec.Body.String())
+	}
+}
+
+func TestRuntimeCollectorsExposed(t *testing.T) {
+	// Repeated construction must not panic with duplicate registrations.
+	for i := 0; i < 3; i++ {
+		m := New("test")
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		rec := httptest.NewRecorder()
+		m.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("metrics status = %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			"# TYPE go_goroutines gauge",
+			"go_gc_duration_seconds",
+			"process_resident_memory_bytes",
+			"process_cpu_seconds_total",
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("metrics output missing %q (iteration %d)", want, i)
+			}
+		}
 	}
 }
 
