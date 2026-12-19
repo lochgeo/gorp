@@ -11,6 +11,8 @@ server:
   shutdown_timeout: 10s
   read_header_timeout: 10s
   idle_timeout: 120s
+  read_timeout: 0s            # 0 = disabled; set e.g. 30s to bound slow-trickle request bodies
+  write_timeout: 0s           # 0 = disabled; CAUTION: finite values cut long-lived/SSE responses
 
 metrics:
   listen: ":9090"

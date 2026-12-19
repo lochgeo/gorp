@@ -70,6 +70,8 @@ type ServerConfig struct {
 	ShutdownTimeout     Duration `yaml:"shutdown_timeout"`
 	ReadHeaderTimeout   Duration `yaml:"read_header_timeout"`
 	IdleTimeout         Duration `yaml:"idle_timeout"`
+	ReadTimeout         Duration `yaml:"read_timeout"`
+	WriteTimeout        Duration `yaml:"write_timeout"`
 }
 
 // MetricsConfig configures the metrics and operational health listener.
@@ -472,6 +474,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.IdleTimeout.Duration < 0 {
 		return fmt.Errorf("server.idle_timeout must not be negative")
+	}
+	if c.Server.ReadTimeout.Duration < 0 {
+		return fmt.Errorf("server.read_timeout must not be negative")
+	}
+	if c.Server.WriteTimeout.Duration < 0 {
+		return fmt.Errorf("server.write_timeout must not be negative")
 	}
 
 	if c.Admin.Listen != "" {

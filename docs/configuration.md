@@ -41,8 +41,10 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names, not hop-by-hop/authorization headers, and not start with `X-Gorp-` (case-insensitive). |
 | `drain_delay` | duration | `0s` | On shutdown signal, readiness flips to `503 draining`, then Gorp waits this long before starting graceful shutdown. Must be ≥ 0. |
 | `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for listeners/connections. Must be > 0. |
-| `read_header_timeout` | duration | `10s` | `http.Server.ReadHeaderTimeout` for the proxy and admin listeners (the metrics listener uses a fixed 10s). Must be > 0. |
-| `idle_timeout` | duration | `120s` | Keep-alive idle timeout for proxy connections. Must be ≥ 0 (`0` disables timeout). |
+| `read_header_timeout` | duration | `10s` | `http.Server.ReadHeaderTimeout` for the proxy, admin, and metrics listeners. Must be > 0. |
+| `idle_timeout` | duration | `120s` | Keep-alive idle timeout (`http.Server.IdleTimeout`) for the proxy, admin, and metrics listeners. Must be ≥ 0 (`0` disables timeout). |
+| `read_timeout` | duration | `0s` (disabled) | `http.Server.ReadTimeout` for the proxy listener: maximum duration for reading the entire request, including the body. Bounds slow-trickle bodies that would otherwise hold in-flight slots indefinitely. Must be ≥ 0. |
+| `write_timeout` | duration | `0s` (disabled) | `http.Server.WriteTimeout` for the proxy listener: maximum duration for writing the response. **Caution:** a finite value cuts long-lived/streaming responses (SSE, websockets upgraded streams) at the deadline — leave disabled unless your longest legitimately-streaming response is bounded. Must be ≥ 0. |
 
 Notes:
 

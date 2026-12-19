@@ -599,6 +599,35 @@ func TestRateLimitConfig(t *testing.T) {
 	}
 }
 
+func TestServerReadWriteTimeoutConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.ReadTimeout.Duration != 0 || cfg.Server.WriteTimeout.Duration != 0 {
+		t.Fatalf("read/write timeouts should default to disabled: read=%v write=%v", cfg.Server.ReadTimeout.Duration, cfg.Server.WriteTimeout.Duration)
+	}
+
+	content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  read_timeout: 45s\n  write_timeout: 90s", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load with timeouts: %v", err)
+	}
+	if cfg.Server.ReadTimeout.Duration != 45*time.Second || cfg.Server.WriteTimeout.Duration != 90*time.Second {
+		t.Fatalf("timeouts not parsed: read=%v write=%v", cfg.Server.ReadTimeout.Duration, cfg.Server.WriteTimeout.Duration)
+	}
+
+	for _, tc := range []struct{ edit, want string }{
+		{"  read_timeout: -1s\n", "read_timeout"},
+		{"  write_timeout: -1s\n", "write_timeout"},
+	} {
+		content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n"+tc.edit, 1)
+		if _, err := Load(writeTempConfig(t, content)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %s negative error containing %q, got %v", tc.edit, tc.want, err)
+		}
+	}
+}
+
 func TestRouteAllowedIssuerMustBeConfigured(t *testing.T) {
 	content := strings.Replace(validYAML, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    allowed_issuers: [\"http://unknown-issuer\"]", 1)
 	_, err := Load(writeTempConfig(t, content))

@@ -26,6 +26,41 @@ var (
 	buildDate = "unknown"
 )
 
+// proxyHTTPServer builds the public proxy listener server. ReadTimeout and
+// WriteTimeout stay disabled (0) unless configured via
+// server.read_timeout / server.write_timeout, preserving long-lived
+// streaming semantics by default.
+func proxyHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
+		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
+		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
+		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
+	}
+}
+
+// adminHTTPServer builds the admin listener server with the configured
+// header/idle timeouts.
+func adminHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
+		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
+	}
+}
+
+// metricsHTTPServer builds the metrics listener server with the configured
+// header/idle timeouts.
+func metricsHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
+		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
+	}
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "gorp:", err)
@@ -109,28 +144,15 @@ func run() error {
 		adminMux := runtimeApp.AdminMux()
 		adminMux.HandleFunc("/health/live", liveHandler)
 		adminMux.HandleFunc("/health/ready", readyHandler)
-		adminServer = &http.Server{
-			Handler:           adminMux,
-			ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
-			IdleTimeout:       120 * time.Second,
-		}
+		adminServer = adminHTTPServer(cfg, adminMux)
 	} else if cfg.Admin.PprofEnabled {
 		_ = proxyLn.Close()
 		_ = metricsLn.Close()
 		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
 	}
 
-	proxyServer := &http.Server{
-		Handler:           proxyMux,
-		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
-		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
-		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
-	}
-	metricsServer := &http.Server{
-		Handler:           metricsMux,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	proxyServer := proxyHTTPServer(cfg, proxyMux)
+	metricsServer := metricsHTTPServer(cfg, metricsMux)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

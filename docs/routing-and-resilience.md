@@ -86,8 +86,10 @@ routes:
 |---|---|---|---|
 | `routes[].upstream_timeout` | Per upstream attempt | `30s` | Passed to `http.Transport.ResponseHeaderTimeout`: maximum wait for response headers after the request is written. |
 | `routes[].request_timeout` | Whole request | disabled (`0`) | Wraps the request context with a deadline covering verification, upstream round trip/retries, and body copy; cancellation maps to `504 gateway_timeout` when no response has been written. |
-| `server.read_header_timeout` | Incoming request headers | `10s` | `http.Server.ReadHeaderTimeout`. |
-| `server.idle_timeout` | Keep-alive idle connections | `120s` | `http.Server.IdleTimeout`. |
+| `server.read_header_timeout` | Incoming request headers | `10s` | `http.Server.ReadHeaderTimeout` on the proxy, admin, and metrics listeners. |
+| `server.idle_timeout` | Keep-alive idle connections | `120s` | `http.Server.IdleTimeout` on the proxy, admin, and metrics listeners. |
+| `server.read_timeout` | Whole request read (proxy listener) | disabled (`0`) | `http.Server.ReadTimeout`: bounds slow-trickle request bodies. Per-route `request_timeout` remains the end-to-end (read + verify + upstream + write) budget when set. |
+| `server.write_timeout` | Whole response write (proxy listener) | disabled (`0`) | `http.Server.WriteTimeout`. Leave disabled for SSE/long-lived streaming routes: a finite value terminates streaming responses at the deadline. |
 | `issuers[].refresh_timeout` | JWKS fetch | `5s` | Per-fetch timeout for JWKS HTTP requests. |
 
 Timeout budgeting guidance:
