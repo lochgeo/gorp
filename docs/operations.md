@@ -57,7 +57,7 @@ Probe guidance:
 
 ## Hot reload
 
-Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). Windows has no console `SIGHUP`; file watching is the reload mechanism there.
+Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). The recorded signature is derived from the exact config and allowlist bytes read by the attempt, not from a post-rebuild re-read: edits that land while a reload is fetching JWKS or building state are detected on a subsequent watcher tick and applied. Windows has no console `SIGHUP`; file watching is the reload mechanism there.
 
 A reload:
 

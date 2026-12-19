@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +59,10 @@ type Config struct {
 	// (plus Gorp-injected identity headers) are forwarded upstream.
 	HeaderAllowlist           []string `yaml:"-"`
 	HeaderAllowlistConfigured bool     `yaml:"-"`
+	// LoadSignature is the SHA-256 hex digest over the exact config and
+	// allowlist file bytes read while loading. It is set by Load and
+	// LoadWithFiles for hot-reload change detection.
+	LoadSignature string `yaml:"-"`
 }
 
 // ServerConfig configures the public proxy listener and request limits.
@@ -255,36 +261,78 @@ func ResolveAllowlistPath(configPath, allowlistPath string) string {
 	return filepath.Join(filepath.Dir(configPath), allowlistPath)
 }
 
+// File is a watched file path and the exact contents read from it (or the
+// error encountered while reading it).
+type File struct {
+	Path string
+	Data []byte
+	Err  error
+}
+
+// Signature returns a deterministic SHA-256 hex digest over an ordered list of
+// files, used for hot-reload change detection.
+func Signature(files ...File) string {
+	h := sha256.New()
+	for _, f := range files {
+		if f.Path == "" {
+			continue
+		}
+		h.Write([]byte(f.Path))
+		h.Write([]byte{0})
+		if f.Err != nil {
+			h.Write([]byte("ERR:" + f.Err.Error()))
+		} else {
+			h.Write(f.Data)
+		}
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // Load reads, parses, applies environment overrides, and validates a config file.
 func Load(path string) (*Config, error) {
+	cfg, _, err := LoadWithFiles(path)
+	return cfg, err
+}
+
+// LoadWithFiles is like Load but also returns the exact config and allowlist
+// files read while loading, so callers can record a change-detection signature
+// for the bytes actually loaded. On error the returned files still include the
+// config file entry when it was read or attempted.
+func LoadWithFiles(path string) (*Config, []File, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
+		files := []File{{Path: path, Err: err}}
+		return nil, files, fmt.Errorf("read config %q: %w", path, err)
 	}
+	files := []File{{Path: path, Data: data}}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	cfg := Default()
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+		return nil, files, fmt.Errorf("parse config %q: %w", path, err)
 	}
 	if err := ensureSingleYAMLDocument(dec); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+		return nil, files, fmt.Errorf("parse config %q: %w", path, err)
 	}
 	if err := cfg.ApplyEnv(); err != nil {
-		return nil, err
+		return nil, files, err
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config %q: %w", path, err)
+		return nil, files, fmt.Errorf("invalid config %q: %w", path, err)
 	}
 	if cfg.Headers.AllowlistFile != "" {
-		allowlist, err := loadHeaderAllowlist(path, cfg.Headers.AllowlistFile)
+		resolved := ResolveAllowlistPath(path, cfg.Headers.AllowlistFile)
+		allowlist, allowlistData, err := loadHeaderAllowlist(path, cfg.Headers.AllowlistFile)
 		if err != nil {
-			return nil, fmt.Errorf("invalid config %q: headers.allowlist_file: %w", path, err)
+			return nil, files, fmt.Errorf("invalid config %q: headers.allowlist_file: %w", path, err)
 		}
+		files = append(files, File{Path: resolved, Data: allowlistData})
 		cfg.HeaderAllowlist = allowlist
 		cfg.HeaderAllowlistConfigured = true
 	}
-	return &cfg, nil
+	cfg.LoadSignature = Signature(files...)
+	return &cfg, files, nil
 }
 
 // errMultipleYAMLDocuments is returned when a YAML file contains a second
@@ -305,29 +353,29 @@ func ensureSingleYAMLDocument(dec *yaml.Decoder) error {
 	}
 }
 
-func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, error) {
+func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, []byte, error) {
 	resolved := ResolveAllowlistPath(configPath, allowlistPath)
 	data, err := os.ReadFile(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
+		return nil, nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
 	}
 	rootDec := yaml.NewDecoder(bytes.NewReader(data))
 	var root yaml.Node
 	if err := rootDec.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+		return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
 	}
 	if err := ensureSingleYAMLDocument(rootDec); err != nil {
-		return nil, fmt.Errorf("allowlist %q: %w", resolved, err)
+		return nil, data, fmt.Errorf("allowlist %q: %w", resolved, err)
 	}
 	if len(root.Content) == 0 {
-		return nil, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
+		return nil, data, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
 	}
 	node := root.Content[0]
 	var names []string
 	switch node.Kind {
 	case yaml.SequenceNode:
 		if err := node.Decode(&names); err != nil {
-			return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+			return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
 		}
 	case yaml.MappingNode:
 		var doc struct {
@@ -336,20 +384,20 @@ func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, error) {
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
 		if err := dec.Decode(&doc); err != nil {
-			return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+			return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
 		}
 		if doc.AllowedHeaders == nil {
-			return nil, fmt.Errorf("allowlist %q must define allowed_headers", resolved)
+			return nil, data, fmt.Errorf("allowlist %q must define allowed_headers", resolved)
 		}
 		names = doc.AllowedHeaders
 	default:
-		return nil, fmt.Errorf("allowlist %q must be a YAML/JSON list or an object with allowed_headers", resolved)
+		return nil, data, fmt.Errorf("allowlist %q must be a YAML/JSON list or an object with allowed_headers", resolved)
 	}
 	normalized, err := normalizeAllowlist(names)
 	if err != nil {
-		return nil, fmt.Errorf("allowlist %q: %w", resolved, err)
+		return nil, data, fmt.Errorf("allowlist %q: %w", resolved, err)
 	}
-	return normalized, nil
+	return normalized, data, nil
 }
 
 var nonAllowlistableHeaders = map[string]struct{}{

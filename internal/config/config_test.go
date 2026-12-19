@@ -68,6 +68,47 @@ func TestLoadValidConfig(t *testing.T) {
 	}
 }
 
+func TestLoadWithFilesSignature(t *testing.T) {
+	path := writeTempConfig(t, validYAML)
+	cfg, files, err := LoadWithFiles(path)
+	if err != nil {
+		t.Fatalf("LoadWithFiles: %v", err)
+	}
+	if len(files) != 1 || files[0].Path != path || files[0].Err != nil || string(files[0].Data) != validYAML {
+		t.Fatalf("unexpected config files: %+v", files)
+	}
+	if cfg.LoadSignature == "" || cfg.LoadSignature != Signature(files...) {
+		t.Fatalf("LoadSignature = %q, want %q", cfg.LoadSignature, Signature(files...))
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.LoadSignature != cfg.LoadSignature {
+		t.Fatalf("Load signature = %q, LoadWithFiles signature = %q", loaded.LoadSignature, cfg.LoadSignature)
+	}
+
+	// Allowlist bytes are part of the loaded files/signature.
+	configPath := writeConfigWithAllowlist(t, "allowlist.yaml", "- Accept\n")
+	cfg, files, err = LoadWithFiles(configPath)
+	if err != nil {
+		t.Fatalf("LoadWithFiles allowlist: %v", err)
+	}
+	allowlistPath := filepath.Join(filepath.Dir(configPath), "allowlist.yaml")
+	if len(files) != 2 || files[1].Path != allowlistPath || string(files[1].Data) != "- Accept\n" {
+		t.Fatalf("unexpected files with allowlist: %+v", files)
+	}
+	if cfg.LoadSignature != Signature(files...) {
+		t.Fatalf("allowlist LoadSignature mismatch")
+	}
+
+	// Failed loads still report the config file bytes that were read.
+	badPath := writeTempConfig(t, "not: [valid")
+	if _, files, err := LoadWithFiles(badPath); err == nil || len(files) != 1 || files[0].Path != badPath || files[0].Err != nil {
+		t.Fatalf("failed LoadWithFiles files = %+v, err = %v", files, err)
+	}
+}
+
 func TestLoadExampleConfig(t *testing.T) {
 	cfg, err := Load(filepath.Join("..", "..", "configs", "gorp.example.yaml"))
 	if err != nil {
