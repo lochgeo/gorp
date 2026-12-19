@@ -144,6 +144,91 @@ func (m *Metrics) Registry() *prometheus.Registry {
 	return m.registry
 }
 
+// RouteMetrics holds pre-resolved metric children for a single route.
+// A nil *RouteMetrics is safe to use.
+type RouteMetrics struct {
+	metrics          *Metrics
+	route            string
+	requestDuration  prometheus.Observer
+	responseBytes    prometheus.Counter
+	inflight         prometheus.Gauge
+	upstreamErrors   prometheus.Counter
+	upstreamDuration prometheus.Observer
+}
+
+// Route resolves and returns cached label children for route-scoped metrics.
+func (m *Metrics) Route(route string) *RouteMetrics {
+	if m == nil {
+		return nil
+	}
+	return &RouteMetrics{
+		metrics:          m,
+		route:            route,
+		requestDuration:  m.requestDuration.WithLabelValues(route),
+		responseBytes:    m.responseBytes.WithLabelValues(route),
+		inflight:         m.inflight.WithLabelValues(route),
+		upstreamErrors:   m.upstreamErrors.WithLabelValues(route),
+		upstreamDuration: m.upstreamDuration.WithLabelValues(route),
+	}
+}
+
+// ObserveRequest records an HTTP request count and duration for this route.
+func (r *RouteMetrics) ObserveRequest(method string, status int, d time.Duration) {
+	if r == nil || r.metrics == nil {
+		return
+	}
+	r.metrics.requests.WithLabelValues(r.route, method, statusLabel(status)).Inc()
+	r.requestDuration.Observe(d.Seconds())
+}
+
+// AddResponseBytes records response body bytes written for this route.
+func (r *RouteMetrics) AddResponseBytes(n int64) {
+	if r == nil || n <= 0 {
+		return
+	}
+	r.responseBytes.Add(float64(n))
+}
+
+// InflightInc increments the in-flight gauge for this route.
+func (r *RouteMetrics) InflightInc() {
+	if r == nil {
+		return
+	}
+	r.inflight.Inc()
+}
+
+// InflightDec decrements the in-flight gauge for this route.
+func (r *RouteMetrics) InflightDec() {
+	if r == nil {
+		return
+	}
+	r.inflight.Dec()
+}
+
+// IncRejected records a request rejected before proxying for this route.
+func (r *RouteMetrics) IncRejected(reason string) {
+	if r == nil || r.metrics == nil {
+		return
+	}
+	r.metrics.rejected.WithLabelValues(r.route, reason).Inc()
+}
+
+// IncUpstreamError records an upstream proxy error for this route.
+func (r *RouteMetrics) IncUpstreamError() {
+	if r == nil {
+		return
+	}
+	r.upstreamErrors.Inc()
+}
+
+// ObserveUpstream records one upstream round-trip attempt duration for this route.
+func (r *RouteMetrics) ObserveUpstream(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.upstreamDuration.Observe(d.Seconds())
+}
+
 // ObserveRequest records an HTTP request count and duration.
 func (m *Metrics) ObserveRequest(route, method string, status int, d time.Duration) {
 	if m == nil {
@@ -153,9 +238,20 @@ func (m *Metrics) ObserveRequest(route, method string, status int, d time.Durati
 	m.requestDuration.WithLabelValues(route).Observe(d.Seconds())
 }
 
+var statusLabels = func() [600]string {
+	var labels [600]string
+	for i := 1; i < len(labels); i++ {
+		labels[i] = strconv.Itoa(i)
+	}
+	return labels
+}()
+
 func statusLabel(status int) string {
 	if status <= 0 {
 		return "unknown"
+	}
+	if status < len(statusLabels) {
+		return statusLabels[status]
 	}
 	return strconv.Itoa(status)
 }

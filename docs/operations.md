@@ -182,7 +182,7 @@ Shows every configured issuer's cache state:
 }
 ```
 
-With `admin.pprof_enabled: true`, `/debug/pprof/*` is also registered. pprof exposure has CPU/memory overhead and reveals internals; enable only temporarily on a loopback/management listener and turn it off afterward.
+With `admin.pprof_enabled: true`, `/debug/pprof/*` is also registered. The pprof handlers themselves accept only **loopback peers** (`127.0.0.0/8` and `::1` via `RemoteAddr`); non-loopback requests receive `403 {"error":"forbidden","reason":"loopback_only"}` even if the admin listener is accidentally bound to a non-loopback address. Other admin endpoints are unaffected. pprof exposure still has CPU/memory overhead and reveals internals; enable it only temporarily on a loopback/management listener and turn it off afterward (changing `pprof_enabled` requires a restart).
 
 ## Metrics reference
 
@@ -266,7 +266,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 ```
 
 - No tokens, Authorization headers, request bodies, or response bodies are logged.
-- Upstream warnings are logged per final proxy error, not per retry attempt.
+- Upstream warnings are logged per final proxy error, not per retry attempt, and are rate-limited per route (at most one `upstream proxy error` warning every 10 seconds). The next emitted line includes a `suppressed` count for errors hidden since the previous line; `gorp_upstream_errors_total` remains the authoritative error count. Client responses and metrics are unchanged by this limiting.
 - Sampled access logs are controlled by `logging.access_log_sample_rate`; default `0` emits no per-request access logs. Sampling is deterministic (every Nth request), not statistically random per request.
 - Access logs count all proxy handler requests including auth/limit rejections and unmatched routes.
 

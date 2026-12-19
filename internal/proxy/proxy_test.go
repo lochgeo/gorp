@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1155,6 +1158,74 @@ func TestUpstreamAndRequestTimeouts(t *testing.T) {
 	})
 }
 
+func TestUpstreamErrorLoggingRateLimited(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	m := metrics.New("test")
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{{Path: "/", Upstream: deadURL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, m, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := h.routes[0].errorLogLimiter
+	now := time.Now()
+	limiter.window = 10 * time.Second
+	limiter.now = func() time.Time { return now }
+
+	for i := 0; i < 5; i++ {
+		rec := doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("request %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 warning line for 5 errors in window, got %d:\n%s", len(lines), buf.String())
+	}
+	var first map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first["msg"] != "upstream proxy error" || first["route"] != "/" {
+		t.Fatalf("unexpected warning line: %v", first)
+	}
+	if _, ok := first["suppressed"]; ok {
+		t.Fatalf("first warning should not have suppressed count: %v", first)
+	}
+
+	// After the window, the next error logs again and accounts for the 4
+	// suppressed errors since the previous line.
+	now = now.Add(11 * time.Second)
+	rec := doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("post-window status=%d", rec.Code)
+	}
+	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 warning lines after window, got %d:\n%s", len(lines), buf.String())
+	}
+	var second map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if second["suppressed"] != float64(4) {
+		t.Fatalf("suppressed = %v, want 4", second["suppressed"])
+	}
+
+	// Metrics and client-visible statuses are unaffected by log rate limiting.
+	rec = httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), `gorp_upstream_errors_total{route="/"} 6`) {
+		t.Fatalf("metrics count mismatch:\n%s", rec.Body.String())
+	}
+}
+
 func TestAccessLogSampling(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()
@@ -1206,5 +1277,339 @@ func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
 	body = decodeJSONMap(t, rec)
 	if body["error"] != "bad_gateway" {
 		t.Fatalf("dead upstream body = %v", body)
+	}
+}
+
+func TestInflightAdmissionBoundaryAndStress(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{MaxInFlight: 3},
+		Routes: []config.RouteConfig{{
+			Path: "/", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false), MaxInFlight: 2,
+		}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	route := &h.routes[0]
+
+	for i := 0; i < 3; i++ {
+		if !h.acquireGlobal() {
+			t.Fatalf("global acquire %d unexpectedly rejected", i)
+		}
+	}
+	if h.acquireGlobal() {
+		t.Fatal("global acquire succeeded above max")
+	}
+	if got := h.globalInflight.Load(); got != 3 {
+		t.Fatalf("global counter after rejected acquire = %d, want 3", got)
+	}
+	h.releaseGlobal()
+	if !h.acquireGlobal() {
+		t.Fatal("global acquire after release failed")
+	}
+	for i := 0; i < 3; i++ {
+		h.releaseGlobal()
+	}
+	if got := h.globalInflight.Load(); got != 0 {
+		t.Fatalf("global counter after releases = %d, want 0", got)
+	}
+
+	for i := 0; i < 2; i++ {
+		if !route.acquireInflight() {
+			t.Fatalf("route acquire %d unexpectedly rejected", i)
+		}
+	}
+	if route.acquireInflight() {
+		t.Fatal("route acquire succeeded above max")
+	}
+	if got := route.inflight.Load(); got != 2 {
+		t.Fatalf("route counter after rejected acquire = %d, want 2", got)
+	}
+	route.releaseInflight()
+	if !route.acquireInflight() {
+		t.Fatal("route acquire after release failed")
+	}
+	route.releaseInflight()
+	route.releaseInflight()
+	if got := route.inflight.Load(); got != 0 {
+		t.Fatalf("route counter after releases = %d, want 0", got)
+	}
+
+	const workers = 32
+	const iterations = 1000
+	var (
+		wg       sync.WaitGroup
+		current  atomic.Int64
+		maxSeen  atomic.Int64
+		admitted atomic.Int64
+		rejected atomic.Int64
+		negative atomic.Bool
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				if !h.acquireGlobal() {
+					rejected.Add(1)
+					continue
+				}
+				if !route.acquireInflight() {
+					h.releaseGlobal()
+					rejected.Add(1)
+					continue
+				}
+				n := current.Add(1)
+				for {
+					seen := maxSeen.Load()
+					if n <= seen || maxSeen.CompareAndSwap(seen, n) {
+						break
+					}
+				}
+				admitted.Add(1)
+				runtime.Gosched()
+				if current.Add(-1) < 0 {
+					negative.Store(true)
+				}
+				route.releaseInflight()
+				h.releaseGlobal()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if negative.Load() {
+		t.Fatal("concurrent admitted counter went negative")
+	}
+	if got := maxSeen.Load(); got > 2 {
+		t.Fatalf("max concurrent admitted = %d, want <= 2", got)
+	}
+	if admitted.Load() == 0 || rejected.Load() == 0 {
+		t.Fatalf("stress test did not exercise both outcomes: admitted=%d rejected=%d", admitted.Load(), rejected.Load())
+	}
+	if got := h.globalInflight.Load(); got != 0 {
+		t.Fatalf("global counter leaked: %d", got)
+	}
+	if got := route.inflight.Load(); got != 0 {
+		t.Fatalf("route counter leaked: %d", got)
+	}
+}
+
+func TestProxyRouteMetricsExposition(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	m := metrics.New("test")
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{{Path: "/api", Upstream: upstream.server.URL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := doProxyRequest(t, h, http.MethodGet, "/api/echo", nil); rec.Code != http.StatusOK {
+		t.Fatalf("route request status = %d", rec.Code)
+	}
+	if rec := doProxyRequest(t, h, http.MethodGet, "/nope", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("unmatched request status = %d", rec.Code)
+	}
+
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`gorp_http_requests_total{method="GET",route="/api",status="200"} 1`,
+		`gorp_http_request_duration_seconds_count{route="/api"} 1`,
+		`gorp_http_response_bytes_total{route="/api"}`,
+		`gorp_inflight_requests{route="/api"} 0`,
+		`gorp_upstream_request_duration_seconds_count{route="/api"} 1`,
+		`gorp_http_requests_total{method="GET",route="unmatched",status="404"} 1`,
+		`gorp_http_request_duration_seconds_count{route="unmatched"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q\n%s", want, body)
+		}
+	}
+}
+
+func TestStripTrustedHeadersCanonicalAndNonCanonical(t *testing.T) {
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{
+			Identity: config.IdentityHeadersConfig{Subject: "X-User-Subject"},
+		},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+
+	hdr := http.Header{
+		"Authorization":        {"Bearer a"},
+		"authorization":        {"Bearer b"},
+		"Proxy-Authorization":  {"Basic c"},
+		"proxy-authorization":  {"Basic d"},
+		"X-Gorp-Subject":       {"evil"},
+		"x-gorp-subject":       {"evil"},
+		"x-gorp-extra":         {"evil"},
+		"X-User-Subject":       {"evil"},
+		"x-user-subject":       {"evil"},
+		"X-Gorp-Authenticated": {"true"},
+		"X-Normal":             {"keep"},
+		"x-normal-lowercase":   {"keep"},
+		"X-Gorp-Client-Id":     {"evil"},
+		"X-Not-Reserved":       {"keep"},
+		"Content-Type":         {"application/json"},
+	}
+	h.stripTrustedHeaders(hdr)
+	for _, gone := range []string{
+		"Authorization", "authorization", "Proxy-Authorization", "proxy-authorization",
+		"X-Gorp-Subject", "x-gorp-subject", "x-gorp-extra", "X-Gorp-Authenticated", "X-Gorp-Client-Id",
+		"X-User-Subject", "x-user-subject",
+	} {
+		if _, ok := hdr[gone]; ok {
+			t.Fatalf("trusted header %q was not stripped: %v", gone, hdr)
+		}
+	}
+	for _, kept := range []string{"X-Normal", "x-normal-lowercase", "X-Not-Reserved", "Content-Type"} {
+		if _, ok := hdr[kept]; !ok {
+			t.Fatalf("non-trusted header %q was stripped: %v", kept, hdr)
+		}
+	}
+}
+
+func TestPruneHeadersCanonicalAndNonCanonical(t *testing.T) {
+	hdr := http.Header{
+		"X-Request-Id":  {"1"},
+		"x-request-id":  {"2"},
+		"X-Drop":        {"3"},
+		"authorization": {"4"},
+	}
+	allowed := map[string]struct{}{"X-Request-Id": {}}
+	pruneHeaders(hdr, allowed)
+	if _, ok := hdr["X-Request-Id"]; !ok {
+		t.Fatal("canonical allowed header was pruned")
+	}
+	if _, ok := hdr["x-request-id"]; !ok {
+		t.Fatal("non-canonical allowed header was pruned")
+	}
+	if len(hdr) != 2 {
+		t.Fatalf("unexpected remaining headers: %v", hdr)
+	}
+}
+
+func TestCopyBufferPool(t *testing.T) {
+	var nilPool *copyBufferPool
+	if got := len(nilPool.Get()); got != proxyCopyBufferSize {
+		t.Fatalf("nil pool Get len = %d, want %d", got, proxyCopyBufferSize)
+	}
+	nilPool.Put(make([]byte, proxyCopyBufferSize))
+
+	p := newCopyBufferPool()
+	buf := p.Get()
+	if len(buf) != proxyCopyBufferSize || cap(buf) != proxyCopyBufferSize {
+		t.Fatalf("Get returned len=%d cap=%d, want %d", len(buf), cap(buf), proxyCopyBufferSize)
+	}
+	p.Put(buf[:proxyCopyBufferSize-1])
+	p.Put(buf)
+	if got := len(p.Get()); got != proxyCopyBufferSize {
+		t.Fatalf("pooled Get len = %d, want %d", got, proxyCopyBufferSize)
+	}
+}
+
+func TestReverseProxyUsesBufferPool(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdef", 8192)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/a", Upstream: upstream.URL, Auth: boolPtr(false)},
+		{Path: "/b", Upstream: upstream.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	if h.bufferPool == nil {
+		t.Fatal("handler bufferPool is nil")
+	}
+	for i := range h.routes {
+		if h.routes[i].proxy.BufferPool != h.bufferPool {
+			t.Fatalf("route %d ReverseProxy.BufferPool not wired to handler pool", i)
+		}
+	}
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/a", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if rec.Body.String() != payload {
+		t.Fatalf("body length = %d, want %d", rec.Body.Len(), len(payload))
+	}
+}
+
+func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: two\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/events", Upstream: upstream.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	firstLine := make(chan string, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			firstErr <- err
+			return
+		}
+		firstLine <- line
+	}()
+	select {
+	case line := <-firstLine:
+		if line != "data: one\n" {
+			t.Fatalf("first event line = %q", line)
+		}
+	case err := <-firstErr:
+		t.Fatalf("read first event: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("first SSE event was not flushed through proxy")
+	}
+
+	unblock()
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rest), "data: two") {
+		t.Fatalf("second SSE event missing: %q", string(rest))
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +32,39 @@ const (
 	defaultMaxIdleConns     = 256
 	defaultMaxIdlePerHost   = 128
 	maxRetries              = 3
+	proxyCopyBufferSize     = 32 * 1024
 )
+
+// copyBufferPool reuses 32KB buffers for ReverseProxy response copying.
+type copyBufferPool struct {
+	pool sync.Pool
+}
+
+func newCopyBufferPool() *copyBufferPool {
+	return &copyBufferPool{pool: sync.Pool{
+		New: func() any {
+			return new([proxyCopyBufferSize]byte)
+		},
+	}}
+}
+
+func (p *copyBufferPool) Get() []byte {
+	if p == nil {
+		return make([]byte, proxyCopyBufferSize)
+	}
+	buf, ok := p.pool.Get().(*[proxyCopyBufferSize]byte)
+	if !ok || buf == nil {
+		buf = new([proxyCopyBufferSize]byte)
+	}
+	return buf[:]
+}
+
+func (p *copyBufferPool) Put(buf []byte) {
+	if p == nil || len(buf) != proxyCopyBufferSize {
+		return
+	}
+	p.pool.Put((*[proxyCopyBufferSize]byte)(buf))
+}
 
 // TokenVerifier validates a bearer token and returns its identity.
 type TokenVerifier interface {
@@ -96,6 +129,7 @@ type compiledRoute struct {
 	config               config.RouteConfig
 	requiresAuth         bool
 	forwardAuthorization bool
+	errorLogLimiter      *errorLogLimiter
 	allowedIssuers       map[string]struct{}
 	allowedAudiences     map[string]struct{}
 	requiredScopes       []string
@@ -105,6 +139,7 @@ type compiledRoute struct {
 	requestTimeout       time.Duration
 	proxy                *httputil.ReverseProxy
 	transport            *routeTransport
+	metrics              *metrics.RouteMetrics
 }
 
 // Handler routes and authenticates incoming requests before proxying them upstream.
@@ -112,6 +147,7 @@ type Handler struct {
 	routes               []compiledRoute
 	verifier             TokenVerifier
 	metrics              *metrics.Metrics
+	unmatchedMetrics     *metrics.RouteMetrics
 	logger               *slog.Logger
 	allowedHeaders       map[string]struct{} // global allowlist; nil when disabled
 	rateLimiter          *ipRateLimiter
@@ -125,6 +161,7 @@ type Handler struct {
 	extraHeaderNames     map[string]struct{}
 	responseStrip        []string
 	responseSet          []headerKV
+	bufferPool           *copyBufferPool
 	reqIDPrefix          string
 	reqIDCounter         atomic.Uint64
 	accessLogSampleEvery uint64
@@ -173,15 +210,18 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 	}
 	sort.Slice(responseSet, func(i, j int) bool { return responseSet[i].name < responseSet[j].name })
 
+	bufferPool := newCopyBufferPool()
 	routes := make([]compiledRoute, 0, len(cfg.Routes))
 	for _, rc := range cfg.Routes {
 		routePath := rc.Path
-		transport, err := newRouteTransport(routePath, rc, m)
+		routeMetrics := m.Route(routePath)
+		transport, err := newRouteTransport(routePath, rc, routeMetrics)
 		if err != nil {
 			return nil, err
 		}
 		rp := &httputil.ReverseProxy{
-			Transport: transport,
+			Transport:  transport,
+			BufferPool: bufferPool,
 		}
 		if fast := transport.fastTarget; fast != nil {
 			target := fast.url
@@ -197,14 +237,21 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 				req.URL.Host = "gorp-upstream.invalid"
 			}
 		}
+		errLimiter := newErrorLogLimiter(defaultErrorLogWindow)
 		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			status, code := proxyErrorResponse(err)
 			if status == http.StatusRequestEntityTooLarge {
-				m.IncRejected(routePath, "body_too_large")
+				routeMetrics.IncRejected("body_too_large")
 			} else {
-				m.IncUpstreamError(routePath)
+				routeMetrics.IncUpstreamError()
 			}
-			logger.Warn("upstream proxy error", "route", routePath, "error", err)
+			if emit, suppressed := errLimiter.allow(); emit {
+				attrs := []any{"route", routePath, "error", err}
+				if suppressed > 0 {
+					attrs = append(attrs, "suppressed", suppressed)
+				}
+				logger.Warn("upstream proxy error", attrs...)
+			}
 			writeJSON(w, status, map[string]string{"error": code})
 		}
 		var allowed map[string]struct{}
@@ -218,6 +265,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			config:               rc,
 			requiresAuth:         rc.RequiresAuth(),
 			forwardAuthorization: rc.ForwardAuthorization,
+			errorLogLimiter:      errLimiter,
 			allowedIssuers:       stringSet(rc.AllowedIssuers),
 			allowedAudiences:     stringSet(rc.AllowedAudiences),
 			requiredScopes:       append([]string(nil), rc.RequiredScopes...),
@@ -227,6 +275,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			requestTimeout:       rc.RequestTimeout.Duration,
 			proxy:                rp,
 			transport:            transport,
+			metrics:              routeMetrics,
 		}
 		routes = append(routes, cr)
 	}
@@ -260,6 +309,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		routes:               routes,
 		verifier:             verifier,
 		metrics:              m,
+		unmatchedMetrics:     m.Route("unmatched"),
 		logger:               logger,
 		allowedHeaders:       globalAllowed,
 		rateLimiter:          rateLimiter,
@@ -272,6 +322,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		extraHeaderNames:     extraNames,
 		responseStrip:        responseStrip,
 		responseSet:          responseSet,
+		bufferPool:           bufferPool,
 		reqIDPrefix:          hex.EncodeToString(prefix[:]),
 		accessLogSampleEvery: sampleEvery,
 	}, nil
@@ -303,7 +354,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := h.match(r.URL.Path)
 	if route == nil {
 		writeJSON(rec, http.StatusNotFound, map[string]string{"error": "not_found"})
-		h.metrics.ObserveRequest("unmatched", r.Method, rec.statusCode(), time.Since(start))
+		h.unmatchedMetrics.ObserveRequest(r.Method, rec.statusCode(), time.Since(start))
 		h.maybeLogAccess("unmatched", r, requestID, rec.statusCode(), time.Since(start), rec.bytes)
 		return
 	}
@@ -312,15 +363,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		duration := time.Since(start)
 		status := rec.statusCode()
-		h.metrics.ObserveRequest(routePath, r.Method, status, duration)
-		h.metrics.AddResponseBytes(routePath, rec.bytes)
+		route.metrics.ObserveRequest(r.Method, status, duration)
+		route.metrics.AddResponseBytes(rec.bytes)
 		h.maybeLogAccess(routePath, r, requestID, status, duration, rec.bytes)
 	}()
 
 	// Rate limiting runs before authentication and upstream work, keyed by the
 	// direct TCP peer IP (never client-supplied X-Forwarded-For).
 	if h.rateLimiter != nil && !h.rateLimiter.allow(clientIP(r.RemoteAddr)) {
-		h.metrics.IncRejected(routePath, "rate_limited")
+		route.metrics.IncRejected("rate_limited")
 		rec.Header().Set("Retry-After", "1")
 		writeJSON(rec, http.StatusTooManyRequests, map[string]string{
 			"error":  "too_many_requests",
@@ -329,7 +380,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limited := h.applyRequestLimits(rec, r, routePath)
+	limited := h.applyRequestLimits(rec, r, route.metrics)
 	if limited == nil {
 		return
 	}
@@ -337,19 +388,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Concurrency limiting: global then per-route.
 	if !h.acquireGlobal() {
-		h.metrics.IncRejected(routePath, auth.ReasonOverloaded)
+		route.metrics.IncRejected(auth.ReasonOverloaded)
 		rejectOverloaded(rec)
 		return
 	}
 	defer h.releaseGlobal()
 	if !route.acquireInflight() {
-		h.metrics.IncRejected(routePath, auth.ReasonOverloaded)
+		route.metrics.IncRejected(auth.ReasonOverloaded)
 		rejectOverloaded(rec)
 		return
 	}
 	defer route.releaseInflight()
-	h.metrics.InflightInc(routePath)
-	defer h.metrics.InflightDec(routePath)
+	route.metrics.InflightInc()
+	defer route.metrics.InflightDec()
 
 	if route.requestTimeout > 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), route.requestTimeout)
@@ -427,21 +478,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route.proxy.ServeHTTP(rec, r)
 }
 
-func (h *Handler) applyRequestLimits(rec *statusRecorder, r *http.Request, routePath string) *http.Request {
+func (h *Handler) applyRequestLimits(rec *statusRecorder, r *http.Request, routeMetrics *metrics.RouteMetrics) *http.Request {
 	if h.maxURLLength > 0 {
 		uriLen := len(r.RequestURI)
 		if uriLen == 0 {
 			uriLen = len(r.URL.RequestURI())
 		}
 		if uriLen > h.maxURLLength {
-			h.metrics.IncRejected(routePath, "uri_too_long")
+			routeMetrics.IncRejected("uri_too_long")
 			writeJSON(rec, http.StatusRequestURITooLong, map[string]string{"error": "uri_too_long"})
 			return nil
 		}
 	}
 	if h.maxRequestBodyBytes > 0 {
 		if r.ContentLength > h.maxRequestBodyBytes {
-			h.metrics.IncRejected(routePath, "body_too_large")
+			routeMetrics.IncRejected("body_too_large")
 			writeJSON(rec, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload_too_large"})
 			return nil
 		}
@@ -463,16 +514,13 @@ func (h *Handler) match(path string) *compiledRoute {
 }
 
 func (h *Handler) acquireGlobal() bool {
-	for {
-		cur := h.globalInflight.Load()
-		if h.globalMaxInFlight > 0 && cur >= h.globalMaxInFlight {
-			return false
-		}
-		if h.globalInflight.CompareAndSwap(cur, cur+1) {
-			h.metrics.GlobalInflightInc()
-			return true
-		}
+	n := h.globalInflight.Add(1)
+	if h.globalMaxInFlight > 0 && n > h.globalMaxInFlight {
+		h.globalInflight.Add(-1)
+		return false
 	}
+	h.metrics.GlobalInflightInc()
+	return true
 }
 
 func (h *Handler) releaseGlobal() {
@@ -481,15 +529,12 @@ func (h *Handler) releaseGlobal() {
 }
 
 func (r *compiledRoute) acquireInflight() bool {
-	for {
-		cur := r.inflight.Load()
-		if r.maxInFlight > 0 && cur >= r.maxInFlight {
-			return false
-		}
-		if r.inflight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
+	n := r.inflight.Add(1)
+	if r.maxInFlight > 0 && n > r.maxInFlight {
+		r.inflight.Add(-1)
+		return false
 	}
+	return true
 }
 
 func (r *compiledRoute) releaseInflight() {
@@ -525,22 +570,49 @@ func extractBearer(header string) (string, *auth.AuthError) {
 
 func (h *Handler) stripTrustedHeaders(hdr http.Header) {
 	for k := range hdr {
-		lk := strings.ToLower(k)
-		if strings.HasPrefix(lk, "x-gorp-") || lk == "authorization" || lk == "proxy-authorization" {
-			hdr.Del(k)
+		if isTrustedHeaderName(k) {
+			delete(hdr, k)
 			continue
 		}
-		if _, reserved := h.reservedHeaders[textproto.CanonicalMIMEHeaderKey(k)]; reserved {
-			hdr.Del(k)
+		if _, reserved := h.reservedHeaders[k]; reserved {
+			delete(hdr, k)
+			continue
 		}
+		// Header keys from net/http are canonical, but defensively handle
+		// programmatically-built non-canonical keys.
+		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
+			if _, reserved := h.reservedHeaders[c]; reserved {
+				delete(hdr, k)
+			}
+		}
+	}
+}
+
+func isTrustedHeaderName(k string) bool {
+	if len(k) >= 7 && strings.EqualFold(k[:7], "x-gorp-") {
+		return true
+	}
+	switch len(k) {
+	case len("Authorization"):
+		return strings.EqualFold(k, "Authorization")
+	case len("Proxy-Authorization"):
+		return strings.EqualFold(k, "Proxy-Authorization")
+	default:
+		return false
 	}
 }
 
 func pruneHeaders(h http.Header, allowed map[string]struct{}) {
 	for k := range h {
-		if _, ok := allowed[textproto.CanonicalMIMEHeaderKey(k)]; !ok {
-			h.Del(k)
+		if _, ok := allowed[k]; ok {
+			continue
 		}
+		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
+			if _, ok := allowed[c]; ok {
+				continue
+			}
+		}
+		delete(h, k)
 	}
 }
 
@@ -763,7 +835,7 @@ type routeTransport struct {
 	base       *http.Transport
 	retries    int
 	cooldown   time.Duration
-	metrics    *metrics.Metrics
+	metrics    *metrics.RouteMetrics
 	fastTarget *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
 }
 
@@ -788,7 +860,7 @@ func (u *upstreamTarget) healthy(now time.Time) bool {
 	return down == 0 || now.UnixNano() >= down
 }
 
-func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.Metrics) (*routeTransport, error) {
+func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.RouteMetrics) (*routeTransport, error) {
 	upstreamURLs := rc.EffectiveUpstreams()
 	targets := make([]*upstreamTarget, 0, len(upstreamURLs))
 	for _, raw := range upstreamURLs {
@@ -860,7 +932,7 @@ func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.fastTarget != nil {
 		start := time.Now()
 		resp, err := t.base.RoundTrip(req)
-		t.metrics.ObserveUpstream(t.routePath, time.Since(start))
+		t.metrics.ObserveUpstream(time.Since(start))
 		if err != nil {
 			t.fastTarget.markDown(time.Now(), t.cooldown)
 			return nil, err
@@ -878,7 +950,7 @@ func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		outreq := rewriteTarget(req, target.url)
 		start := time.Now()
 		resp, err := t.base.RoundTrip(outreq)
-		t.metrics.ObserveUpstream(t.routePath, time.Since(start))
+		t.metrics.ObserveUpstream(time.Since(start))
 		if err != nil {
 			target.markDown(time.Now(), t.cooldown)
 			lastErr = err
