@@ -2372,6 +2372,56 @@ func TestDotSegmentPathsRejected(t *testing.T) {
 	}
 }
 
+func TestRouteHealthSnapshot(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path:             "/api",
+		Upstream:         upstream.server.URL,
+		Auth:             boolPtr(false),
+		UpstreamCooldown: config.Duration{Duration: time.Hour},
+	}}, &stubVerifier{})
+
+	initial := h.RouteHealth()
+	rh, ok := initial["/api"]
+	if !ok || len(rh.Targets) != 1 {
+		t.Fatalf("initial RouteHealth = %+v", initial)
+	}
+	if tgt := rh.Targets[0]; !tgt.Healthy || tgt.URL != upstream.server.URL || tgt.DownUntil != "" || tgt.DownFor != "" {
+		t.Fatalf("initial target health = %+v", tgt)
+	}
+	if rh.ProbeInFlight {
+		t.Fatal("initial ProbeInFlight = true, want false")
+	}
+
+	// Mark the target down and simulate a half-open probe in flight.
+	tr := h.routes[0].transport
+	tr.targets[0].markDown(time.Now(), time.Hour)
+	tr.probeInFlight.Store(true)
+	rh = h.RouteHealth()["/api"]
+	tgt := rh.Targets[0]
+	if tgt.Healthy || tgt.DownUntil == "" || tgt.DownFor == "" || !rh.ProbeInFlight {
+		t.Fatalf("unhealthy snapshot = %+v", rh)
+	}
+	until, err := time.Parse(time.RFC3339Nano, tgt.DownUntil)
+	if err != nil || !until.After(time.Now()) {
+		t.Fatalf("down_until = %q (err=%v), want future RFC3339Nano timestamp", tgt.DownUntil, err)
+	}
+
+	// Recovery clears the cooldown fields.
+	tr.targets[0].markUp()
+	tr.probeInFlight.Store(false)
+	rh = h.RouteHealth()["/api"]
+	if tgt := rh.Targets[0]; !tgt.Healthy || tgt.DownUntil != "" || tgt.DownFor != "" || rh.ProbeInFlight {
+		t.Fatalf("recovered snapshot = %+v", rh)
+	}
+
+	var nilHandler *Handler
+	if got := nilHandler.RouteHealth(); len(got) != 0 {
+		t.Fatalf("nil handler RouteHealth = %+v, want empty", got)
+	}
+}
+
 func TestHalfOpenProbeGateConcurrent(t *testing.T) {
 	gate := make(chan struct{})
 	var releaseOnce sync.Once

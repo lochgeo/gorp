@@ -3,8 +3,6 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -98,7 +96,11 @@ func NewWithConfig(cfg *config.Config, configPath, version, commit, buildDate st
 		return nil, err
 	}
 	a.state.Store(state)
-	a.watchSig.Store(a.configSignature(state))
+	if cfg.LoadSignature != "" {
+		a.watchSig.Store(cfg.LoadSignature)
+	} else {
+		a.watchSig.Store(a.configSignature(state.Config))
+	}
 	a.metrics.SetConfigGeneration(float64(state.Generation))
 	a.lastReloadAt.Store(state.LoadedAt.UnixNano())
 	return a, nil
@@ -224,31 +226,37 @@ func (a *App) State() *State {
 }
 
 // Reload loads and validates configuration, then atomically swaps runtime state.
-// It records the attempted config/allowlist signature for the file watcher on
-// both success and failure so external reloads (SIGHUP) and failed reloads are
-// not repeated by the watcher until the watched files change again.
+// It records the signature of the exact config/allowlist bytes read by the
+// attempt for the file watcher on both success and failure, so edits landing
+// during a slow rebuild are still applied and unchanged files are not retried.
 func (a *App) Reload() error {
 	a.reloadMu.Lock()
 	defer a.reloadMu.Unlock()
 
-	err := a.reloadLocked()
-	if st := a.state.Load(); st != nil {
-		a.watchSig.Store(a.configSignature(st))
+	sig, err := a.reloadLocked()
+	if sig != "" {
+		a.watchSig.Store(sig)
 	}
 	return err
 }
 
-func (a *App) reloadLocked() error {
+func (a *App) reloadLocked() (string, error) {
 	old := a.state.Load()
-	cfg, err := config.Load(a.configPath)
+	// Snapshot the active allowlist file before loading/building: if the
+	// attempt fails, the active state (and watcher) still refer to this path.
+	oldAllowlist := a.activeAllowlistFile(old)
+
+	cfg, files, err := config.LoadWithFiles(a.configPath)
 	if err != nil {
+		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
 		a.recordReload(err)
-		return err
+		return sig, err
 	}
 	if !sameImmutableConfig(old.Config, cfg) {
 		err = fmt.Errorf("reload cannot change listeners, admin.pprof_enabled, or logging.level")
+		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
 		a.recordReload(err)
-		return err
+		return sig, err
 	}
 	limiter := a.rateLimiter
 	if cfg.Server.RateLimitPerSecond <= 0 {
@@ -258,8 +266,9 @@ func (a *App) reloadLocked() error {
 	}
 	next, err := a.buildState(cfg, old.Generation+1, true, limiter)
 	if err != nil {
+		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
 		a.recordReload(err)
-		return err
+		return sig, err
 	}
 	// Commit runtime-cache changes only after the build succeeds so a failed
 	// reload cannot mutate the active limiter. Existing buckets are preserved
@@ -289,7 +298,34 @@ func (a *App) reloadLocked() error {
 	a.metrics.SetConfigGeneration(float64(next.Generation))
 	a.lastReloadAt.Store(time.Now().UnixNano())
 	a.lastReloadErr.Store("")
-	return nil
+	return config.Signature(files...), nil
+}
+
+// failedAttemptSignature signs the exact config bytes read by the failed
+// attempt together with the allowlist file watched by the still-active state,
+// so the watcher neither ignores edits made during the attempt nor retries
+// identical invalid content.
+func failedAttemptSignature(files []config.File, configPath string, oldAllowlist []config.File) string {
+	var attempted []config.File
+	if len(files) > 0 && files[0].Path == configPath {
+		attempted = append(attempted, files[0])
+	} else {
+		attempted = append(attempted, readWatchedFile(configPath))
+	}
+	attempted = append(attempted, oldAllowlist...)
+	return config.Signature(attempted...)
+}
+
+// activeAllowlistFile snapshots the allowlist file watched by st, if any.
+func (a *App) activeAllowlistFile(st *State) []config.File {
+	if st == nil || st.Config == nil {
+		return nil
+	}
+	path := config.ResolveAllowlistPath(a.configPath, st.Config.Headers.AllowlistFile)
+	if path == "" {
+		return nil
+	}
+	return []config.File{readWatchedFile(path)}
 }
 
 func (a *App) recordReload(err error) {
@@ -332,7 +368,7 @@ func (a *App) WatchConfig(ctx context.Context) {
 			if st == nil {
 				continue
 			}
-			sig := a.configSignature(st)
+			sig := a.configSignature(st.Config)
 			if last, _ := a.watchSig.Load().(string); last == sig {
 				continue
 			}
@@ -346,26 +382,19 @@ func (a *App) WatchConfig(ctx context.Context) {
 	}
 }
 
-func (a *App) configSignature(st *State) string {
-	h := sha256.New()
-	hashFile := func(path string) {
-		if path == "" {
-			return
+func (a *App) configSignature(cfg *config.Config) string {
+	files := []config.File{readWatchedFile(a.configPath)}
+	if cfg != nil {
+		if path := config.ResolveAllowlistPath(a.configPath, cfg.Headers.AllowlistFile); path != "" {
+			files = append(files, readWatchedFile(path))
 		}
-		h.Write([]byte(path))
-		h.Write([]byte{0})
-		if data, err := os.ReadFile(path); err == nil {
-			h.Write(data)
-		} else {
-			h.Write([]byte("ERR:" + err.Error()))
-		}
-		h.Write([]byte{0})
 	}
-	hashFile(a.configPath)
-	if st != nil && st.Config != nil {
-		hashFile(config.ResolveAllowlistPath(a.configPath, st.Config.Headers.AllowlistFile))
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return config.Signature(files...)
+}
+
+func readWatchedFile(path string) config.File {
+	data, err := os.ReadFile(path)
+	return config.File{Path: path, Data: data, Err: err}
 }
 
 // BeginDrain flips readiness to draining.
@@ -435,16 +464,18 @@ func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type routeSummary struct {
-	Path             string   `json:"path"`
-	Auth             bool     `json:"auth"`
-	Upstreams        []string `json:"upstreams"`
-	RequiredScopes   []string `json:"required_scopes,omitempty"`
-	AllowedIssuers   []string `json:"allowed_issuers,omitempty"`
-	AllowedAudiences []string `json:"allowed_audiences,omitempty"`
-	HeaderAllowlist  bool     `json:"header_allowlist_override"`
-	MaxInFlight      int      `json:"max_in_flight,omitempty"`
-	RequestTimeout   string   `json:"request_timeout,omitempty"`
-	Retries          int      `json:"retries,omitempty"`
+	Path             string               `json:"path"`
+	Auth             bool                 `json:"auth"`
+	Upstreams        []string             `json:"upstreams"`
+	RequiredScopes   []string             `json:"required_scopes,omitempty"`
+	AllowedIssuers   []string             `json:"allowed_issuers,omitempty"`
+	AllowedAudiences []string             `json:"allowed_audiences,omitempty"`
+	HeaderAllowlist  bool                 `json:"header_allowlist_override"`
+	MaxInFlight      int                  `json:"max_in_flight,omitempty"`
+	RequestTimeout   string               `json:"request_timeout,omitempty"`
+	Retries          int                  `json:"retries,omitempty"`
+	UpstreamHealth   []proxy.TargetHealth `json:"upstream_health"`
+	ProbeInFlight    bool                 `json:"probe_in_flight"`
 }
 
 type adminStatus struct {
@@ -500,6 +531,10 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.lastReloadErr.Load().(string); ok {
 		status.LastReloadError = s
 	}
+	var routeHealth map[string]proxy.RouteHealth
+	if st.Proxy != nil {
+		routeHealth = st.Proxy.RouteHealth()
+	}
 	for _, route := range cfg.Routes {
 		summary := routeSummary{
 			Path:             route.Path,
@@ -512,6 +547,13 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			MaxInFlight:      route.MaxInFlight,
 			RequestTimeout:   route.RequestTimeout.Duration.String(),
 			Retries:          route.Retries,
+			UpstreamHealth:   []proxy.TargetHealth{},
+		}
+		if health, ok := routeHealth[route.Path]; ok {
+			if health.Targets != nil {
+				summary.UpstreamHealth = health.Targets
+			}
+			summary.ProbeInFlight = health.ProbeInFlight
 		}
 		if route.RequestTimeout.Duration <= 0 {
 			summary.RequestTimeout = ""

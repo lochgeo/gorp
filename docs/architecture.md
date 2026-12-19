@@ -40,7 +40,7 @@ On reload:
 4. On success the pointer is swapped, the generation increments, and the old JWKS refresher is cancelled. In-flight requests finish against the old state they started on. Route base `http.Transport`s live in an App-owned `TransportCache` keyed by transport-relevant route config (effective upstream URLs, `upstream_timeout`, pool sizes): unchanged routes keep their transport and pooled idle connections across reloads, while transports whose key disappears are evicted and their idle connections closed. Transports created by a failed state build are rolled back to the pre-build cache snapshot.
 5. On failure the old state stays active, the error is logged, and `gorp_config_reloads_total{result="error"}` increments.
 
-The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest differs from the last signature recorded in shared app state. On Unix, `SIGHUP` calls the same reload path; every reload attempt (successful or failed, from any source) updates that shared signature, so a SIGHUP reload is not repeated by the next watcher tick and a failed external reload is not retried by the watcher until the watched files change again. Reload rules and operational details are in [Operations](operations.md#hot-reload).
+The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest differs from the last signature recorded in shared app state. Reload attempts record the signature of the exact config/allowlist bytes they read (on failure, using the still-active allowlist snapshot), so an edit landing during a slow `buildState`/JWKS fetch is still applied on the next tick. On Unix, `SIGHUP` calls the same reload path; every reload attempt (successful or failed, from any source) updates that shared signature, so a SIGHUP reload is not repeated by the next watcher tick and a failed external reload is not retried by the watcher until the watched files change again. Reload rules and operational details are in [Operations](operations.md#hot-reload).
 
 ## Request lifecycle in the proxy handler
 
@@ -153,6 +153,8 @@ Error mapping in `ErrorHandler`:
 - everything else → `502 {"error":"bad_gateway"}`
 
 Upstream latency is observed per round-trip attempt (`gorp_upstream_request_duration_seconds`), and non-413 proxy errors increment `gorp_upstream_errors_total`.
+
+Passive health is observable through `Handler.RouteHealth()`, which returns a point-in-time snapshot per route: each target's URL and healthy state (with `down_until`/`down_for` while cooling down) plus the route's `probe_in_flight` half-open gate flag. `/admin/status` embeds this snapshot in each route summary as `upstream_health` and `probe_in_flight`; the state is in-memory per handler generation and resets on reload.
 
 ## Concurrency and performance characteristics
 

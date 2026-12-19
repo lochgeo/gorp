@@ -378,6 +378,61 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 	}, nil
 }
 
+// TargetHealth is a point-in-time snapshot of one upstream target's passive
+// health. DownUntil and DownFor are set only while the target is cooling down.
+type TargetHealth struct {
+	URL       string `json:"url"`
+	Healthy   bool   `json:"healthy"`
+	DownUntil string `json:"down_until,omitempty"`
+	DownFor   string `json:"down_for,omitempty"`
+}
+
+// RouteHealth is a point-in-time snapshot of a route's passive upstream health
+// and half-open probe gate state.
+type RouteHealth struct {
+	Targets       []TargetHealth `json:"targets"`
+	ProbeInFlight bool           `json:"probe_in_flight"`
+}
+
+// RouteHealth returns a snapshot of passive upstream health keyed by configured
+// route path.
+func (h *Handler) RouteHealth() map[string]RouteHealth {
+	out := make(map[string]RouteHealth)
+	if h == nil {
+		return out
+	}
+	now := time.Now()
+	for i := range h.routes {
+		r := &h.routes[i]
+		if r.transport == nil {
+			continue
+		}
+		out[r.path] = r.transport.healthSnapshot(now)
+	}
+	return out
+}
+
+func (t *routeTransport) healthSnapshot(now time.Time) RouteHealth {
+	snapshot := RouteHealth{
+		Targets:       make([]TargetHealth, 0, len(t.targets)),
+		ProbeInFlight: t.probeInFlight.Load(),
+	}
+	for _, target := range t.targets {
+		th := TargetHealth{URL: target.url.String()}
+		down := target.downUntil.Load()
+		if down != 0 && now.UnixNano() < down {
+			until := time.Unix(0, down).UTC()
+			th.Healthy = false
+			th.DownUntil = until.Format(time.RFC3339Nano)
+			th.DownFor = until.Sub(now).Round(time.Millisecond).String()
+		} else {
+			th.Healthy = true
+		}
+		snapshot.Targets = append(snapshot.Targets, th)
+	}
+	return snapshot
+}
+
 // CloseIdleConnections closes idle upstream connections held by this handler.
 func (h *Handler) CloseIdleConnections() {
 	if h == nil {

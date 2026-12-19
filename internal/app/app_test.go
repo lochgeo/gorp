@@ -7,6 +7,8 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"github.com/go-jose/go-jose/v4"
+	"github.com/lochgeo/gorp/internal/metrics"
 	"io"
 	"log/slog"
 	"net"
@@ -19,10 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/go-jose/go-jose/v4"
-
-	"github.com/lochgeo/gorp/internal/metrics"
 )
 
 type testEnv struct {
@@ -508,6 +506,123 @@ func TestReloadRejectsLogLevelChange(t *testing.T) {
 	}
 }
 
+func TestAdminStatusExposesUpstreamHealth(t *testing.T) {
+	env := newTestEnv(t)
+	var failing atomic.Bool
+	failing.Store(true)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			// Drop the connection to force a transport error (502) rather than
+			// an HTTP error response, which would mark the target healthy.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	content := env.configYAML("v1", time.Second)
+	content = strings.Replace(content, fmt.Sprintf("upstream: %q", env.upstream.URL), fmt.Sprintf("upstream: %q", upstream.URL), 1)
+	content = strings.Replace(content, "    retries: 1\n", "    retries: 1\n    upstream_cooldown: 400ms\n", 1)
+	if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(env.configPath, "testver", "confirm1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	token := env.token(t)
+	proxyRequest := func() int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://gorp.test/hello", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		a.State().Proxy.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	type healthTarget struct {
+		URL       string `json:"url"`
+		Healthy   bool   `json:"healthy"`
+		DownUntil string `json:"down_until"`
+		DownFor   string `json:"down_for"`
+	}
+	type healthRoute struct {
+		Path           string         `json:"path"`
+		UpstreamHealth []healthTarget `json:"upstream_health"`
+		ProbeInFlight  bool           `json:"probe_in_flight"`
+	}
+	adminStatus := func() []healthRoute {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.AdminMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/status", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin status code=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Routes []healthRoute `json:"routes"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode admin status: %v body=%s", err, rec.Body.String())
+		}
+		return payload.Routes
+	}
+
+	if code := proxyRequest(); code != http.StatusBadGateway {
+		t.Fatalf("failing request status=%d, want 502", code)
+	}
+	routes := adminStatus()
+	if len(routes) != 1 || routes[0].Path != "/" || len(routes[0].UpstreamHealth) != 1 {
+		t.Fatalf("admin status routes = %+v", routes)
+	}
+	route := routes[0]
+	if route.ProbeInFlight {
+		t.Fatalf("probe_in_flight = true after normal failure, want false")
+	}
+	target := route.UpstreamHealth[0]
+	if target.URL != upstream.URL || target.Healthy || target.DownFor == "" {
+		t.Fatalf("unhealthy target snapshot = %+v, want url %s unhealthy with down_for", target, upstream.URL)
+	}
+	downUntil, err := time.Parse(time.RFC3339Nano, target.DownUntil)
+	if err != nil || !downUntil.After(time.Now()) {
+		t.Fatalf("down_until = %q (err=%v), want future timestamp", target.DownUntil, err)
+	}
+
+	// After the cooldown and a successful request the target is healthy again
+	// and the cooldown fields disappear.
+	time.Sleep(450 * time.Millisecond)
+	failing.Store(false)
+	deadline := time.Now().Add(1 * time.Second)
+	var code int
+	for time.Now().Before(deadline) {
+		code = proxyRequest()
+		if code == http.StatusOK {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if code != http.StatusOK {
+		t.Fatalf("recovery request status=%d, want 200", code)
+	}
+	routes = adminStatus()
+	if len(routes) != 1 || len(routes[0].UpstreamHealth) != 1 {
+		t.Fatalf("admin status routes after recovery = %+v", routes)
+	}
+	route = routes[0]
+	target = route.UpstreamHealth[0]
+	if target.URL != upstream.URL || !target.Healthy || target.DownUntil != "" || target.DownFor != "" {
+		t.Fatalf("recovered target snapshot = %+v, want healthy with no cooldown fields", target)
+	}
+	if route.ProbeInFlight {
+		t.Fatalf("probe_in_flight = true after recovery")
+	}
+}
+
 func TestReloadPreservesRateLimitBuckets(t *testing.T) {
 	env := newTestEnv(t)
 	withRateLimit := func(version string) string {
@@ -748,6 +863,71 @@ func TestFailedExternalReloadNotRetriedByWatcher(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"msg":"config reloaded","source":"file-watch","generation":2`) {
 		t.Fatalf("watcher did not log successful reload after content change:\n%s", logs.String())
+	}
+}
+
+func TestReloadEditDuringSlowRebuildIsNotMissed(t *testing.T) {
+	env := newTestEnv(t)
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// A deliberately slow JWKS endpoint for the v2 issuer keeps the reload in
+	// buildState long enough to edit the config file underneath it.
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSlow := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseSlow()
+	jwk := jose.JSONWebKey{Key: &env.priv.PublicKey, KeyID: env.kid, Algorithm: "PS256", Use: "sig"}
+	slowJWKS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
+	}))
+	defer slowJWKS.Close()
+
+	a.watchInterval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		a.WatchConfig(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher did not stop")
+		}
+	}()
+
+	v2 := strings.ReplaceAll(env.configYAML("v2", time.Second), env.issuerURL, slowJWKS.URL)
+	if err := os.WriteFile(env.configPath, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not start the slow v2 reload")
+	}
+
+	// Edit the config again while the v2 rebuild is blocked in buildState.
+	env.writeConfig(t, "v3", 2*time.Second)
+	releaseSlow()
+
+	// The in-flight v2 reload settles at generation 2, then the watcher must
+	// notice that disk content (v3) differs from the bytes v2 loaded and apply
+	// it without any further file edit.
+	waitForGeneration(t, a, 3)
+	if got := a.State().Config.Headers.ResponseHeaders.Set["X-Config-Version"]; got != "v3" {
+		t.Fatalf("final config version = %q, want v3", got)
 	}
 }
 

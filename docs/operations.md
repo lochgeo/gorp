@@ -57,7 +57,7 @@ Probe guidance:
 
 ## Hot reload
 
-Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). Windows has no console `SIGHUP`; file watching is the reload mechanism there.
+Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). The recorded signature is derived from the exact config and allowlist bytes read by the attempt, not from a post-rebuild re-read: edits that land while a reload is fetching JWKS or building state are detected on a subsequent watcher tick and applied. Windows has no console `SIGHUP`; file watching is the reload mechanism there.
 
 A reload:
 
@@ -159,13 +159,17 @@ Sample response (some fields omitted when empty):
       "header_allowlist_override": true,
       "max_in_flight": 200,
       "request_timeout": "10s",
-      "retries": 1
+      "retries": 1,
+      "upstream_health": [
+        {"url": "http://127.0.0.1:9002", "healthy": true}
+      ],
+      "probe_in_flight": false
     }
   ]
 }
 ```
 
-Use it to confirm which generation is active, whether JWKS is ready, why the last reload failed, and which policy is attached to each route. It does not print tokens or secrets (the configuration contains none; JWKS/private keys are not part of config). Issuer and upstream URLs containing userinfo or fragments are rejected at load, so these endpoints can never disclose embedded URL credentials; a plaintext `http://` JWKS URL on a non-loopback host logs a startup/reload warning (use https remotely).
+Each route summary includes `upstream_health`: one entry per upstream target with `url` and `healthy`, plus `down_until` (RFC 3339 UTC deadline) and `down_for` (remaining cooldown duration) while the target is cooling down after a transport error. The route-level `probe_in_flight` boolean reports whether the single half-open probe admitted while all targets are down is currently in flight. Use it to confirm which generation is active, whether JWKS is ready, why the last reload failed, which upstream targets are cooling down, and which policy is attached to each route. It does not print tokens or secrets (the configuration contains none; JWKS/private keys are not part of config). Issuer and upstream URLs containing userinfo or fragments are rejected at load, so these endpoints can never disclose embedded URL credentials; a plaintext `http://` JWKS URL on a non-loopback host logs a startup/reload warning (use https remotely).
 
 ### `GET /admin/jwks`
 
