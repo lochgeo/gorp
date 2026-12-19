@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Use this page as a diagnostic map. Most issues show up in one of four places: `--check-config` output, `/health/ready`, the JSON error `reason`, or `gorp_*` metrics/`/admin/status`.
+Use this page as a diagnostic map. Most issues show up in one of four places: `--check-config` / `--check-config-deep` output, `/health/ready`, the JSON error `reason`, or `gorp_*` metrics/`/admin/status`.
 
 ## First five checks
 
@@ -49,6 +49,7 @@ On Kubernetes, port-forward the admin port (`kubectl port-forward deploy/gorp 90
 | `admin.listen must be host:port` | Admin listen missing port, e.g. `localhost` | Use `127.0.0.1:9091` |
 | `admin.pprof_enabled requires admin.listen` | pprof enabled without a listener | Set `admin.listen` or disable pprof |
 | `read allowlist ...` / `allowlist ... is empty` | Allowlist file missing, empty (0 bytes), or wrong path | Use config-relative path; write `[]` for an intentional empty allowlist |
+| `deep config check failed: issuer ...` (from `--check-config-deep`) | Issuer JWKS unreachable/timed out, returned no keys, or has no usable key for its configured `algorithms` under `token.min_rsa_bits` (for example `weak_key`) | Check `jwks_url` reachability/DNS/TLS, issuer JWKS contents/kid, RSA key size vs `token.min_rsa_bits`, and `issuers[].algorithms`; plain `--check-config` does not contact issuers |
 | `allowlist must be a YAML/JSON list or an object with allowed_headers` | Allowlist file has wrong top-level shape | Use list or `allowed_headers:` object |
 | `listen ... address already in use` | Port conflict at startup | Change listener port or stop conflicting process |
 | `admin.pprof_enabled` reload error | Tried to change pprof setting via reload | Restart the process (immutable) |

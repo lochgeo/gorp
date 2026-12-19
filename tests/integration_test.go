@@ -198,6 +198,25 @@ routes:
 	proxyBase := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	waitForHTTP(t, proxyBase+"/health/ready", 15*time.Second, done)
 
+	// Deep config check must succeed without binding listeners (the server
+	// already owns the configured ports) and exit promptly.
+	deepStart := time.Now()
+	if out, err := exec.Command(binPath, "--config", configPath, "--check-config-deep").CombinedOutput(); err != nil ||
+		!strings.Contains(string(out), "deep configuration OK") || !strings.Contains(string(out), jwksServer.URL) {
+		t.Fatalf("--check-config-deep failed: %v output=%q", err, out)
+	} else if elapsed := time.Since(deepStart); elapsed > 5*time.Second {
+		t.Fatalf("--check-config-deep took %v, want prompt exit", elapsed)
+	}
+	// And fail non-zero naming the issuer when its JWKS is unreachable.
+	badCfg := strings.Replace(cfg, jwksServer.URL+"/.well-known/jwks.json", "http://127.0.0.1:1/.well-known/jwks.json", 1)
+	badCfgPath := filepath.Join(t.TempDir(), "gorp-bad-jwks.yaml")
+	if err := os.WriteFile(badCfgPath, []byte(badCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(binPath, "--config", badCfgPath, "--check-config-deep").CombinedOutput(); err == nil || !strings.Contains(string(out), jwksServer.URL) {
+		t.Fatalf("--check-config-deep with unreachable JWKS: err=%v output=%q, want non-zero naming issuer", err, out)
+	}
+
 	client := &http.Client{Timeout: 5 * time.Second}
 	sign := func(scope []string, exp time.Time) string {
 		t.Helper()

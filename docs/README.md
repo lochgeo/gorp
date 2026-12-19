@@ -76,7 +76,7 @@ Gorp deliberately stays small and keeps the request path predictable:
 ## Conventions used in these docs
 
 - YAML snippets show field names exactly as accepted by the strict configuration parser.
-- Placeholder hosts use `.example.com`, `.internal`, or `localhost`. Replace them with values valid in your environment; `--check-config` only validates syntax and consistency, not DNS or reachability.
+- Placeholder hosts use `.example.com`, `.internal`, or `localhost`. Replace them with values valid in your environment; `--check-config` only validates syntax and consistency, not DNS or reachability. Use `--check-config-deep` to also fetch issuer JWKS documents, validate usable keys against the configured policy, and build the runtime state (without binding listeners).
 - Relative `headers.allowlist_file` paths are resolved relative to the **main configuration file's directory**, not the process working directory.
 - Durations use Go duration syntax: `250ms`, `30s`, `5m`, `1h30m`.
 - Example tokens and curl commands assume bash-style shell variables such as `$TOKEN`.

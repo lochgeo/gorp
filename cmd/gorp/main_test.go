@@ -3,17 +3,27 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lochgeo/gorp/internal/config"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/lochgeo/gorp/internal/config"
 )
 
 func discardLogger() *slog.Logger {
@@ -351,6 +361,176 @@ func TestServerErrorLogUsesStructuredLogger(t *testing.T) {
 	if quiet.Len() != 0 {
 		t.Fatalf("WARN-level server error log was emitted to an ERROR-level handler: %q", quiet.String())
 	}
+}
+
+func deepCheckConfigYAML(proxyListen, metricsListen, issuer, jwksURL, algs string) string {
+	return fmt.Sprintf(`server:
+  listen: %q
+  shutdown_timeout: 2s
+metrics:
+  listen: %q
+token:
+  algorithms: [%s]
+issuers:
+  - issuer: %q
+    jwks_url: %q
+    audiences: [resource-api]
+    algorithms: [%s]
+    refresh_timeout: 500ms
+routes:
+  - path: "/"
+    upstream: "http://127.0.0.1:9002"
+`, proxyListen, metricsListen, algs, issuer, jwksURL, algs)
+}
+
+func jwksServerFor(t *testing.T, keys ...jose.JSONWebKey) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: keys})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestDeepCheckConfig(t *testing.T) {
+	// Reserve the configured proxy/metrics addresses: a deep check must succeed
+	// without trying to bind listeners, so attempting to listen would fail.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	metricsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metricsLn.Close()
+	proxyListen := proxyLn.Addr().String()
+	metricsListen := metricsLn.Addr().String()
+
+	dir := t.TempDir()
+	writeConfig := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("valid local JWKS", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jwks := jwksServerFor(t, jose.JSONWebKey{Key: &priv.PublicKey, KeyID: "good-es256", Algorithm: "ES256", Use: "sig"})
+		path := writeConfig("good.yaml", deepCheckConfigYAML(proxyListen, metricsListen, jwks.URL, jwks.URL, "ES256"))
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		var out bytes.Buffer
+		if err := deepCheckConfig(&out, path, cfg); err != nil {
+			t.Fatalf("deepCheckConfig: %v\n%s", err, out.String())
+		}
+		text := out.String()
+		for _, want := range []string{jwks.URL, "OK", "good-es256", "deep configuration OK"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("deep check output missing %q:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("unreachable JWKS names issuer", func(t *testing.T) {
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := dead.URL
+		dead.Close()
+		issuer := "https://unreachable.example"
+		path := writeConfig("unreachable.yaml", deepCheckConfigYAML(proxyListen, metricsListen, issuer, deadURL, "ES256"))
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		var out bytes.Buffer
+		start := time.Now()
+		err = deepCheckConfig(&out, path, cfg)
+		if err == nil || !strings.Contains(err.Error(), issuer) {
+			t.Fatalf("error = %v, want failure naming issuer %q", err, issuer)
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Fatalf("deep check took %v, want bounded by refresh_timeout", time.Since(start))
+		}
+		if text := out.String(); !strings.Contains(text, issuer) || !strings.Contains(text, "FAILED") {
+			t.Fatalf("deep check output = %q, want failed issuer line", text)
+		}
+	})
+
+	t.Run("no usable keys", func(t *testing.T) {
+		jwks := jwksServerFor(t) // empty keys array
+		issuer := "https://empty-jwks.example"
+		path := writeConfig("empty.yaml", deepCheckConfigYAML(proxyListen, metricsListen, issuer, jwks.URL, "ES256"))
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		var out bytes.Buffer
+		err = deepCheckConfig(&out, path, cfg)
+		if err == nil || !strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "no keys found") {
+			t.Fatalf("error = %v, want empty-JWKS failure naming issuer", err)
+		}
+		if text := out.String(); !strings.Contains(text, "FAILED") || !strings.Contains(text, issuer) {
+			t.Fatalf("deep check output = %q, want failed issuer line", text)
+		}
+	})
+
+	t.Run("all keys weak for configured RSA floor", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jwks := jwksServerFor(t, jose.JSONWebKey{Key: &priv.PublicKey, KeyID: "weak-rsa", Algorithm: "RS256", Use: "sig"})
+		issuer := "https://weak-jwks.example"
+		path := writeConfig("weak.yaml", deepCheckConfigYAML(proxyListen, metricsListen, issuer, jwks.URL, "RS256"))
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Token.EffectiveMinRSABits() != 3072 {
+			t.Fatalf("test expects default RSA floor 3072, got %d", cfg.Token.EffectiveMinRSABits())
+		}
+		var out bytes.Buffer
+		err = deepCheckConfig(&out, path, cfg)
+		if err == nil || !strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "weak_key") {
+			t.Fatalf("error = %v, want weak_key failure naming issuer", err)
+		}
+		if text := out.String(); !strings.Contains(text, "FAILED") || !strings.Contains(text, "weak_key") {
+			t.Fatalf("deep check output = %q, want weak_key failure line", text)
+		}
+	})
+
+	t.Run("key algorithm not configured policy", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Publish an ES256 key while the issuer only allows PS256.
+		jwks := jwksServerFor(t, jose.JSONWebKey{Key: &priv.PublicKey, KeyID: "es-key", Algorithm: "ES256", Use: "sig"})
+		issuer := "https://mismatch-jwks.example"
+		path := writeConfig("mismatch.yaml", deepCheckConfigYAML(proxyListen, metricsListen, issuer, jwks.URL, "PS256"))
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		var out bytes.Buffer
+		err = deepCheckConfig(&out, path, cfg)
+		if err == nil || !strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "no usable keys") {
+			t.Fatalf("error = %v, want no usable keys failure naming issuer", err)
+		}
+		if text := out.String(); !strings.Contains(text, "FAILED") {
+			t.Fatalf("deep check output = %q, want failed issuer line", text)
+		}
+	})
 }
 
 func TestNewLoggerRespectsConfiguredLevel(t *testing.T) {

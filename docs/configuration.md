@@ -6,7 +6,15 @@ Gorp reads one YAML file passed with `--config`. The parser is strict: unknown k
 gorp --config /etc/gorp/gorp.yaml --check-config
 ```
 
-`--check-config` performs YAML parsing, defaulting, environment overrides, all semantic validation, and loading/normalization of the header allowlist file. It does not contact issuers, resolve DNS, or bind listeners.
+`--check-config` performs YAML parsing, defaulting, environment overrides, all semantic validation, and loading/normalization of the header allowlist file. It does not contact issuers, resolve DNS, or bind listeners (fast offline check for local edit loops and syntax gates).
+
+For deploy gating where issuer reachability and JWKS usability must be checked too (requires network access to every issuer):
+
+```sh
+gorp --config /etc/gorp/gorp.yaml --check-config-deep
+```
+
+`--check-config-deep` includes the same validation and then performs the startup build without binding listeners or starting background refresh loops: it fetches every issuer's JWKS (per-issuer `refresh_timeout`, overall wall clock capped at 10s), requires at least one usable key per issuer for that issuer's configured `algorithms` under `token.min_rsa_bits`, and constructs the verifier and proxy handler. It prints a per-issuer `OK`/`FAILED` line and exits non-zero naming every failing issuer; `--check-config` and `--check-config-deep` cannot be combined. Use plain `--check-config` for fast offline checks and `--check-config-deep` in CI/deploy gates that can reach your identity providers.
 
 Relative paths (currently `headers.allowlist_file`) are resolved relative to the **directory containing the main configuration file**, not the process working directory.
 
