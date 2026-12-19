@@ -16,7 +16,7 @@ Relative paths (currently `headers.allowlist_file`) are resolved relative to the
 server:   {...}   # proxy listener, request limits, lifecycle timing
 metrics:  {...}   # Prometheus metrics + health listener
 admin:    {...}   # optional admin/control listener
-logging:  {...}   # optional sampled access logs
+logging:  {...}   # startup log level and optional sampled access logs
 token:    {...}   # global token limits and algorithm allowlist
 headers:  {...}   # allowlist file, identity headers, response headers
 issuers:  [...]   # trusted token issuers and JWKS endpoints
@@ -104,9 +104,10 @@ The admin listener has no built-in authentication. Bind it to loopback or a dedi
 
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
+| `level` | string | `"info"` | Startup log level for the structured JSON logger: `debug`, `info`, `warn`, or `error` (case-insensitive). Parsed once at startup and **not reloadable** — a reload that changes it is rejected like a listener change; restart to apply. Overridden by `GORP_LOG_LEVEL`. |
 | `access_log_sample_rate` | float | `0` | Sampled access logging for proxy requests. `0` disables. Values `> 0` and `< 1` log every `floor(1/rate)`-th request (deterministic counter, not random); `1` logs every request. Must be `0 <= rate <= 1`. |
 
-Access logs are JSON records (`msg: "access"`) written to stdout with fields: `request_id`, `route`, `method`, `status`, `duration_ms`, `bytes`. Tokens, headers, and query strings are never logged. Startup logs, server errors, and upstream proxy warnings share the same JSON logger.
+Access logs are JSON records (`msg: "access"`) written to stdout with fields: `request_id`, `route`, `method`, `status`, `duration_ms`, `bytes`. Tokens, headers, and query strings are never logged. Startup logs, server errors, and upstream proxy warnings share the same JSON logger. `logging.level` (or `GORP_LOG_LEVEL`) filters all records emitted through that logger, for example `warn` suppresses info startup and access lines and `error` emits only errors. Invalid levels are rejected by `--check-config` and startup.
 
 - `0.01` ≈ every 100th proxy request (~1%)
 - `0.1` ≈ every 10th request (~10%)
@@ -309,7 +310,7 @@ Any violation fails `--check-config` and startup:
 - **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`; files must contain exactly one YAML document (a second document after `---` is rejected).
 - **Server:** non-empty listener; non-negative limits/durations; `shutdown_timeout > 0`, `read_header_timeout > 0`; request ID header rules.
 - **Admin:** listener must parse as `host:port`; `pprof_enabled` requires a non-empty listener.
-- **Logging:** sample rate in `[0,1]`.
+- **Logging:** `level` is `debug`, `info`, `warn`, or `error`; sample rate in `[0,1]`.
 - **Token:** `max_size_bytes > 0`, `min_rsa_bits` is `0` or ≥ 2048, `clock_skew >= 0`, algorithm list non-empty/unique/supported.
 - **Issuers:** at least one; unique non-empty `issuer`; absolute http(s) `jwks_url`; non-empty unique audiences; algorithms non-empty, unique, supported, subset of `token.algorithms`; non-negative refresh fields.
 - **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; response strip names valid; response set names valid non-hop-by-hop with control-free values.
@@ -325,6 +326,7 @@ Applied after YAML decode and before validation. They are re-read on every reloa
 | `GORP_SERVER_LISTEN` | `server.listen` |
 | `GORP_METRICS_LISTEN` | `metrics.listen` |
 | `GORP_ADMIN_LISTEN` | `admin.listen` |
+| `GORP_LOG_LEVEL` | `logging.level` (`debug`, `info`, `warn`, or `error`) |
 | `GORP_HEADERS_ALLOWLIST_FILE` | `headers.allowlist_file` |
 | `GORP_TOKEN_CLOCK_SKEW` | `token.clock_skew` (Go duration string) |
 | `GORP_TOKEN_MAX_SIZE_BYTES` | `token.max_size_bytes` (positive integer) |
@@ -338,9 +340,9 @@ Reload is triggered by file-watch (about every 2s) or `SIGHUP` on Unix. See [Ope
 
 | Setting | Reloadable? |
 |---|---|
-| `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled` | **No** — reload rejected, old config stays active |
+| `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`, `logging.level` | **No** — reload rejected, old config stays active |
 | Everything else in `server` (limits, timeouts, drain delay, request ID header) | Yes |
-| `logging`, `token`, `headers`, `issuers`, `routes`, allowlist file | Yes |
+| `logging.access_log_sample_rate`, `token`, `headers`, `issuers`, `routes`, allowlist file | Yes |
 | Changing the allowlist file alone | Yes (watcher hashes its content too) |
 
 A reload requires strict config validation **and** a successful initial JWKS fetch for every configured issuer. If either fails, the previous state remains active and the error is exposed in logs, `gorp_config_reloads_total{result="error"}`, and `/admin/status`.
@@ -370,6 +372,7 @@ admin:
   pprof_enabled: false
 
 logging:
+  level: info
   access_log_sample_rate: 0.01
 
 token:

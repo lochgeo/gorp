@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/textproto"
@@ -87,9 +88,26 @@ type AdminConfig struct {
 	PprofEnabled bool   `yaml:"pprof_enabled"`
 }
 
-// LoggingConfig configures optional request logging.
+// LoggingConfig configures optional request logging and the startup log level.
 type LoggingConfig struct {
+	Level               string  `yaml:"level"`
 	AccessLogSampleRate float64 `yaml:"access_log_sample_rate"`
+}
+
+// ParseLogLevel parses a configured log level name into a slog.Level.
+func ParseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("invalid log level %q (expected debug, info, warn, or error)", raw)
+	}
 }
 
 // DefaultMinRSABits is the default minimum accepted RSA key size.
@@ -206,6 +224,7 @@ func Default() Config {
 			IdleTimeout:         Duration{Duration: 120 * time.Second},
 		},
 		Metrics: MetricsConfig{Listen: ":9090"},
+		Logging: LoggingConfig{Level: "info"},
 		Token: TokenConfig{
 			ClockSkew:    Duration{Duration: 30 * time.Second},
 			MaxSizeBytes: 12288,
@@ -423,6 +442,12 @@ func (c *Config) ApplyEnv() error {
 	if v, ok := os.LookupEnv("GORP_ADMIN_LISTEN"); ok {
 		c.Admin.Listen = v
 	}
+	if v, ok := os.LookupEnv("GORP_LOG_LEVEL"); ok {
+		if _, err := ParseLogLevel(v); err != nil {
+			return fmt.Errorf("GORP_LOG_LEVEL: %w", err)
+		}
+		c.Logging.Level = v
+	}
 	if v, ok := os.LookupEnv("GORP_HEADERS_ALLOWLIST_FILE"); ok {
 		c.Headers.AllowlistFile = v
 	}
@@ -516,6 +541,10 @@ func (c *Config) Validate() error {
 	} else if c.Admin.PprofEnabled {
 		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
 	}
+	if _, err := ParseLogLevel(c.Logging.Level); err != nil {
+		return fmt.Errorf("logging.level: %w", err)
+	}
+	c.Logging.Level = strings.ToLower(strings.TrimSpace(c.Logging.Level))
 	if c.Logging.AccessLogSampleRate < 0 || c.Logging.AccessLogSampleRate > 1 {
 		return fmt.Errorf("logging.access_log_sample_rate must be between 0 and 1")
 	}

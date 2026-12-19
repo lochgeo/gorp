@@ -60,12 +60,20 @@ type App struct {
 
 // New loads the initial configuration and builds the active runtime state.
 func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *metrics.Metrics) (*App, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return nil, err
+	}
+	return NewWithConfig(cfg, configPath, version, commit, buildDate, logger, m)
+}
+
+// NewWithConfig builds the active runtime state from an already loaded
+// configuration. Callers that need configuration-derived settings (such as the
+// startup log level) before constructing the runtime logger can load the
+// config once and pass it here.
+func NewWithConfig(cfg *config.Config, configPath, version, commit, buildDate string, logger *slog.Logger, m *metrics.Metrics) (*App, error) {
+	if logger == nil {
+		logger = slog.Default()
 	}
 	a := &App{
 		configPath:    configPath,
@@ -232,7 +240,7 @@ func (a *App) reloadLocked() error {
 		return err
 	}
 	if !sameImmutableConfig(old.Config, cfg) {
-		err = fmt.Errorf("reload cannot change listeners or admin.pprof_enabled")
+		err = fmt.Errorf("reload cannot change listeners, admin.pprof_enabled, or logging.level")
 		a.recordReload(err)
 		return err
 	}
@@ -270,7 +278,8 @@ func sameImmutableConfig(a, b *config.Config) bool {
 	return a.Server.Listen == b.Server.Listen &&
 		a.Metrics.Listen == b.Metrics.Listen &&
 		a.Admin.Listen == b.Admin.Listen &&
-		a.Admin.PprofEnabled == b.Admin.PprofEnabled
+		a.Admin.PprofEnabled == b.Admin.PprofEnabled &&
+		a.Logging.Level == b.Logging.Level
 }
 
 // ReloadAndLog reloads configuration and logs the result.

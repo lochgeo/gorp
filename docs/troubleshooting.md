@@ -31,6 +31,7 @@ On Kubernetes, port-forward the admin port (`kubectl port-forward deploy/gorp 90
 | `field ... not found` | Unknown YAML key or typo | Compare with [Configuration reference](configuration.md); unknown fields are rejected |
 | `multiple YAML documents are not supported` | Config or allowlist file contains a second document after `---` | Merge the content into a single YAML document; trailing documents are rejected rather than ignored |
 | `invalid duration` | Duration not in Go syntax (`30`, `3000ms` is valid, `30` is not) | Use `30s`, `500ms`, `5m` |
+| `invalid log level ...` | `logging.level` or `GORP_LOG_LEVEL` not one of the supported names | Use `debug`, `info`, `warn`, or `error` |
 | `... is not supported` | Algorithm not in supported set (or `none`/`HS*`/`RS1`/`PS512`) | Use one of the nine supported algorithms |
 | `... which is not in token.algorithms` | Issuer allows an algorithm missing from global list | Add it to `token.algorithms` or remove from issuer |
 | `... is not a configured issuer` | Route `allowed_issuers` value doesn't exactly match any `issuers[].issuer` | Copy the exact issuer string (scheme, port, path, trailing slash) |

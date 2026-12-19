@@ -59,6 +59,7 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/heade
 - `GORP_SERVER_LISTEN`
 - `GORP_METRICS_LISTEN`
 - `GORP_ADMIN_LISTEN`
+- `GORP_LOG_LEVEL`
 - `GORP_TOKEN_CLOCK_SKEW`
 - `GORP_TOKEN_MAX_SIZE_BYTES`
 - `GORP_HEADERS_ALLOWLIST_FILE`
@@ -66,7 +67,7 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/heade
 ### Hot reload and graceful shutdown
 
 - Configuration is reloaded atomically when the main config file or referenced allowlist file changes (polled about every 2s) or on `SIGHUP` on Unix.
-- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`) and `admin.pprof_enabled` are immutable on reload; changes are rejected and the active config remains in place.
+- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`), `admin.pprof_enabled`, and `logging.level` are immutable on reload; changes are rejected and the active config remains in place.
 - On reload, the new config must pass validation and initial JWKS fetches; on failure the previous state stays active. The result is logged and exposed via `gorp_config_reloads_total{result=...}`, `gorp_config_generation`, and `/admin/status`.
 - On shutdown signal, readiness immediately returns `503 {"status":"not_ready","reason":"draining"}`, Gorp waits `server.drain_delay`, then gracefully shuts down within `server.shutdown_timeout`.
 
@@ -92,6 +93,7 @@ admin:
   listen: "127.0.0.1:9091"           # optional; empty disables the admin listener
   pprof_enabled: false                # requires admin.listen; immutable on reload
 logging:
+  level: info                         # debug, info, warn, error; startup-only (not reloadable)
   access_log_sample_rate: 0           # 0 disables; 1 logs every request; sampled otherwise
 ```
 

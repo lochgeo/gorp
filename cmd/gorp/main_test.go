@@ -352,3 +352,23 @@ func TestServerErrorLogUsesStructuredLogger(t *testing.T) {
 		t.Fatalf("WARN-level server error log was emitted to an ERROR-level handler: %q", quiet.String())
 	}
 }
+
+func TestNewLoggerRespectsConfiguredLevel(t *testing.T) {
+	var buf bytes.Buffer
+	logger, err := newLogger(&buf, "warn")
+	if err != nil {
+		t.Fatalf("newLogger: %v", err)
+	}
+	logger.Info("info suppressed")
+	logger.Warn("warn emitted")
+	out := buf.String()
+	if strings.Contains(out, "info suppressed") {
+		t.Fatalf("warn-level logger emitted info record: %q", out)
+	}
+	if !strings.Contains(out, `"level":"WARN"`) || !strings.Contains(out, "warn emitted") {
+		t.Fatalf("warn-level logger did not emit warn record: %q", out)
+	}
+	if _, err := newLogger(&buf, "verbose"); err == nil || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("newLogger(verbose) error = %v, want invalid log level", err)
+	}
+}

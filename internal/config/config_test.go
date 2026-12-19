@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -711,6 +712,68 @@ func TestServerReadWriteTimeoutConfig(t *testing.T) {
 			t.Fatalf("expected %s negative error containing %q, got %v", tc.edit, tc.want, err)
 		}
 	}
+}
+
+func TestLogLevelConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Logging.Level != "info" {
+		t.Fatalf("default logging.level = %q, want info", cfg.Logging.Level)
+	}
+
+	for raw, want := range map[string]slog.Level{
+		"debug":     slog.LevelDebug,
+		"info":      slog.LevelInfo,
+		"warn":      slog.LevelWarn,
+		"error":     slog.LevelError,
+		"WARN":      slog.LevelWarn,
+		"  Debug  ": slog.LevelDebug,
+	} {
+		got, err := ParseLogLevel(raw)
+		if err != nil {
+			t.Fatalf("ParseLogLevel(%q): %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("ParseLogLevel(%q) = %v, want %v", raw, got, want)
+		}
+	}
+	if _, err := ParseLogLevel("verbose"); err == nil || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("ParseLogLevel(verbose) error = %v, want invalid log level", err)
+	}
+
+	content := strings.Replace(validYAML, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nlogging:\n  level: WARN", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load logging.level=WARN: %v", err)
+	}
+	if cfg.Logging.Level != "warn" {
+		t.Fatalf("logging.level = %q, want normalized warn", cfg.Logging.Level)
+	}
+
+	bad := strings.Replace(validYAML, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nlogging:\n  level: verbose", 1)
+	if _, err := Load(writeTempConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "logging.level") || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("expected logging.level validation error, got %v", err)
+	}
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("GORP_LOG_LEVEL", "debug")
+		cfg, err := Load(writeTempConfig(t, content))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Logging.Level != "debug" {
+			t.Fatalf("env logging.level = %q, want debug", cfg.Logging.Level)
+		}
+	})
+	t.Run("env invalid", func(t *testing.T) {
+		t.Setenv("GORP_LOG_LEVEL", "loud")
+		_, err := Load(writeTempConfig(t, validYAML))
+		if err == nil || !strings.Contains(err.Error(), "GORP_LOG_LEVEL") || !strings.Contains(err.Error(), "invalid log level") {
+			t.Fatalf("expected GORP_LOG_LEVEL validation error, got %v", err)
+		}
+	})
 }
 
 func TestRouteAllowedIssuerMustBeConfigured(t *testing.T) {
