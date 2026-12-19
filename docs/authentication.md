@@ -152,7 +152,7 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
 | Condition | Status | `error` | `reason` |
 |---|---:|---|---|
 | No `Authorization` header | 401 | `unauthorized` | `missing_token` |
-| Malformed `Authorization` scheme / empty bearer / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
+| Malformed `Authorization` scheme / empty bearer / multiple `Authorization` values / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
 | Token longer than `token.max_size_bytes` | 401 | `unauthorized` | `token_too_large` |
 | `iss` does not match any configured issuer | 401 | `unauthorized` | `unknown_issuer` |
 | Post-claim issuer mismatch (defensive) | 401 | `unauthorized` | `wrong_issuer` |
