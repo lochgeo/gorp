@@ -42,6 +42,7 @@ Consequences worth knowing:
 - **`forward_authorization` bypasses the allowlist for `Authorization` only.** Other non-allowlisted client headers are still dropped, and `Proxy-Authorization` is always stripped.
 - **Request ID bypasses the allowlist** because it is set after pruning. A valid incoming `X-Request-Id` is reused even if `X-Request-Id` is not on the allowlist; otherwise one is generated.
 - **Header names are matched case-insensitively** and canonicalized (`x-request-id` becomes `X-Request-Id`).
+- **`Host` is not in the header map.** By default (`preserve_host: true`) the client's `Host` is forwarded to upstreams; set route `preserve_host: false` to set `Host` to the selected upstream URL's host and avoid virtual-host confusion on shared upstreams. See [Routing and resilience](routing-and-resilience.md#upstreams).
 - Go's reverse proxy/transport still adds `X-Forwarded-For` (and may add default `User-Agent`/`Accept-Encoding` when absent), because those are generated on the outbound request rather than passed through from the client.
 
 ## Inbound header allowlist

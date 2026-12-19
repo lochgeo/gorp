@@ -84,6 +84,7 @@ routes:
       - "https://api-2.internal.example"
     auth: true
     forward_authorization: false   # set true only if the upstream needs the original bearer token
+    preserve_host: true             # set false to send the upstream URL host as Host (blocks vhost confusion)
     required_scopes:
       - read
     allowed_issuers:

@@ -39,7 +39,7 @@ Setting both `upstream` and `upstreams` is a validation error.
 - Scheme and host come from the selected upstream URL.
 - If the upstream URL has a non-root path (for example `http://svc:9000/v2`), it is joined with the incoming path: incoming `/orders/42` → `/v2/orders/42`.
 - If the upstream URL has a query string, it is merged with the incoming query: upstream `?tenant=internal` + incoming `?page=2` → `tenant=internal&page=2`.
-- The **incoming `Host` header is forwarded unchanged**. The upstream connection is opened to the upstream host, but the HTTP `Host` header seen upstream is the client's `Host`. If your upstream routes by virtual host, configure it for the client-facing hostname or rewrite Host at an outer proxy/ingress.
+- The **incoming `Host` header is forwarded unchanged by default** (`routes[].preserve_host: true`). The upstream connection is opened to the upstream host, but the HTTP `Host` header seen upstream is the client's `Host`. If your upstream routes by virtual host, configure it for the client-facing hostname or rewrite Host at an outer proxy/ingress. Security note: on shared multi-vhost or catch-all upstreams, a client with a token for this route could set `Host` to address another virtual host; set `preserve_host: false` on such routes to send the selected upstream URL's host (`host:port`) as `Host` instead (works for both single-upstream and multi-upstream routes).
 - `X-Forwarded-For` is added/appended by Go's reverse proxy.
 - Upstream HTTPS uses Go's standard system trust store; custom CA bundles, client certificates, and upstream mTLS are not configurable in v0.1.
 
