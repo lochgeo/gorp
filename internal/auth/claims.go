@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -210,36 +209,44 @@ func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudien
 }
 
 func claimValueToString(raw json.RawMessage) (string, bool) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
 		return "", false
 	}
-	return claimScalar(value)
-}
-
-func claimScalar(value any) (string, bool) {
-	switch v := value.(type) {
-	case string:
-		return v, true
-	case json.Number:
-		return v.String(), true
-	case bool:
-		return strconv.FormatBool(v), true
-	case []any:
-		parts := make([]string, 0, len(v))
-		for _, item := range v {
-			s, ok := claimScalar(item)
+	switch raw[0] {
+	case '"':
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", false
+		}
+		return value, true
+	case '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return "", false
+		}
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
+			value, ok := claimValueToString(item)
 			if !ok {
 				return "", false
 			}
-			parts = append(parts, s)
+			parts = append(parts, value)
 		}
 		return strings.Join(parts, " "), true
-	default:
-		return "", false
+	case 't':
+		if string(raw) == "true" {
+			return "true", true
+		}
+	case 'f':
+		if string(raw) == "false" {
+			return "false", true
+		}
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		// json.Number preserves the original numeric literal.
+		return string(raw), true
 	}
+	return "", false
 }
 
 func hasControl(s string) bool {
@@ -261,60 +268,110 @@ func numericDate(v float64) (time.Time, bool) {
 }
 
 func parseAudiences(raw json.RawMessage) ([]string, bool) {
+	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return nil, false
 	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
-		if single == "" {
+	switch raw[0] {
+	case '"':
+		var single string
+		if err := json.Unmarshal(raw, &single); err != nil || single == "" {
 			return nil, false
 		}
 		return []string{single}, true
-	}
-	var many []string
-	if err := json.Unmarshal(raw, &many); err != nil || len(many) == 0 {
-		return nil, false
-	}
-	for _, aud := range many {
-		if aud == "" {
+	case '[':
+		var many []string
+		if err := json.Unmarshal(raw, &many); err != nil || len(many) == 0 {
 			return nil, false
 		}
+		for _, aud := range many {
+			if aud == "" {
+				return nil, false
+			}
+		}
+		return many, true
+	default:
+		return nil, false
 	}
-	return many, true
 }
 
 func parseScopes(raw json.RawMessage) ([]string, bool) {
-	if len(raw) == 0 || string(raw) == "null" {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, true
 	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
+	switch raw[0] {
+	case '"':
+		var single string
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return nil, false
+		}
 		return splitScopes(single), true
-	}
-	var many []string
-	if err := json.Unmarshal(raw, &many); err != nil {
+	case '[':
+		var many []string
+		if err := json.Unmarshal(raw, &many); err != nil {
+			return nil, false
+		}
+		var out []string
+		for _, item := range many {
+			out = appendScopeFields(out, item)
+		}
+		return dedupe(out), true
+	default:
 		return nil, false
 	}
-	var out []string
-	for _, item := range many {
-		out = append(out, splitScopes(item)...)
-	}
-	return dedupe(out), true
 }
 
 func splitScopes(s string) []string {
-	fields := strings.FieldsFunc(s, func(r rune) bool {
-		return r == ' ' || r == ',' || r == '\t'
-	})
-	return dedupe(fields)
+	return dedupe(appendScopeFields(nil, s))
+}
+
+func appendScopeFields(out []string, s string) []string {
+	start := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', ',', '\t':
+			if start >= 0 {
+				out = append(out, s[start:i])
+				start = -1
+			}
+		default:
+			if start < 0 {
+				start = i
+			}
+		}
+	}
+	if start >= 0 {
+		out = append(out, s[start:])
+	}
+	return out
 }
 
 func dedupe(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
+	if len(in) <= 8 {
+		for _, s := range in {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			duplicate := false
+			for _, existing := range out {
+				if existing == s {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	seen := make(map[string]struct{}, len(in))
 	for _, s := range in {
 		s = strings.TrimSpace(s)
 		if s == "" {
