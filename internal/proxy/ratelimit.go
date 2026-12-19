@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"hash/fnv"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -11,18 +13,34 @@ const (
 	defaultRateLimiterMaxEntries    = 65536
 	defaultRateLimiterIdleTTL       = 10 * time.Minute
 	defaultRateLimiterSweepInterval = time.Minute
+	rateLimiterShards               = 64
+	evictionSampleSize              = 8
 )
 
-type ipRateLimiter struct {
-	mu            sync.Mutex
-	ratePerSecond float64
-	burst         float64
+// limiterConfig is the shiftable rate/burst pair. It is stored atomically so
+// reloads can reconfigure a live limiter without dropping its buckets.
+type limiterConfig struct {
+	rate  float64
+	burst float64
+}
+
+// IPRateLimiter is a sharded per-IP token bucket limiter. Distinct IPs hash to
+// different shards, so unrelated clients do not serialize on one mutex. It is
+// owned by app.App so buckets survive hot reloads.
+type IPRateLimiter struct {
+	config        atomic.Pointer[limiterConfig]
 	maxEntries    int
 	idleTTL       time.Duration
 	sweepInterval time.Duration
 	now           func() time.Time
-	entries       map[string]*tokenBucket
-	lastSweep     time.Time
+	shards        []limiterShard
+}
+
+type limiterShard struct {
+	mu        sync.Mutex
+	entries   map[netip.Addr]*tokenBucket
+	lastSweep time.Time
+	capacity  int
 }
 
 type tokenBucket struct {
@@ -31,48 +49,85 @@ type tokenBucket struct {
 	lastSeen time.Time
 }
 
-func newIPRateLimiter(ratePerSecond, burst float64, maxEntries int, now func() time.Time) *ipRateLimiter {
+// NewIPRateLimiter builds a limiter with the default bounded entry count. A
+// nil now uses time.Now.
+func NewIPRateLimiter(ratePerSecond, burst float64, now func() time.Time) *IPRateLimiter {
+	return newIPRateLimiter(ratePerSecond, burst, defaultRateLimiterMaxEntries, now)
+}
+
+func newIPRateLimiter(ratePerSecond, burst float64, maxEntries int, now func() time.Time) *IPRateLimiter {
 	if maxEntries <= 0 {
 		maxEntries = defaultRateLimiterMaxEntries
 	}
 	if now == nil {
 		now = time.Now
 	}
-	return &ipRateLimiter{
-		ratePerSecond: ratePerSecond,
-		burst:         burst,
+	// Small configurations get fewer shards so the global bound stays exact;
+	// large ones get the full shard count for contention relief.
+	shardCount := rateLimiterShards
+	if maxEntries < shardCount {
+		shardCount = maxEntries
+	}
+	l := &IPRateLimiter{
 		maxEntries:    maxEntries,
 		idleTTL:       defaultRateLimiterIdleTTL,
 		sweepInterval: defaultRateLimiterSweepInterval,
 		now:           now,
-		entries:       make(map[string]*tokenBucket),
+		shards:        make([]limiterShard, shardCount),
 	}
+	l.config.Store(&limiterConfig{rate: ratePerSecond, burst: burst})
+	base, remainder := maxEntries/shardCount, maxEntries%shardCount
+	for i := range l.shards {
+		capacity := base
+		if i < remainder {
+			capacity++
+		}
+		l.shards[i] = limiterShard{
+			entries:  make(map[netip.Addr]*tokenBucket),
+			capacity: capacity,
+		}
+	}
+	return l
 }
 
-func (l *ipRateLimiter) allow(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// Reconfigure updates the rate and burst on a live limiter without clearing
+// existing buckets. Tokens above the new burst are clamped on the next check.
+func (l *IPRateLimiter) Reconfigure(ratePerSecond, burst float64) {
+	l.config.Store(&limiterConfig{rate: ratePerSecond, burst: burst})
+}
 
+// Allow consumes one token for ip. Unparseable addresses share a single
+// bucket; clientIP returns a zero Addr for unparseable peers.
+func (l *IPRateLimiter) Allow(ip netip.Addr) bool {
+	cfg := l.config.Load()
+	if cfg == nil || cfg.rate <= 0 {
+		return true
+	}
+	shard := &l.shards[shardIndex(ip, len(l.shards))]
 	now := l.now()
-	if l.lastSweep.IsZero() {
-		l.lastSweep = now
-	} else if l.sweepInterval > 0 && now.Sub(l.lastSweep) >= l.sweepInterval {
-		l.sweepLocked(now)
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if shard.lastSweep.IsZero() {
+		shard.lastSweep = now
+	} else if l.sweepInterval > 0 && now.Sub(shard.lastSweep) >= l.sweepInterval {
+		shard.sweepLocked(now, l.idleTTL)
 	}
 
-	b, ok := l.entries[ip]
+	b, ok := shard.entries[ip]
 	if !ok {
-		if len(l.entries) >= l.maxEntries {
-			l.evictOldestLocked()
+		if len(shard.entries) >= shard.capacity {
+			shard.evictSampleLocked()
 		}
-		b = &tokenBucket{tokens: l.burst, last: now}
-		l.entries[ip] = b
+		b = &tokenBucket{tokens: cfg.burst, last: now}
+		shard.entries[ip] = b
 	}
 
 	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
-		b.tokens += elapsed * l.ratePerSecond
-		if b.tokens > l.burst {
-			b.tokens = l.burst
+		b.tokens += elapsed * cfg.rate
+		if b.tokens > cfg.burst {
+			b.tokens = cfg.burst
 		}
 	}
 	b.last = now
@@ -84,41 +139,82 @@ func (l *ipRateLimiter) allow(ip string) bool {
 	return false
 }
 
-func (l *ipRateLimiter) sweepLocked(now time.Time) {
-	l.lastSweep = now
-	for ip, b := range l.entries {
-		if now.Sub(b.lastSeen) > l.idleTTL {
-			delete(l.entries, ip)
+// allow is a convenience wrapper for tests that use string addresses. The
+// request path uses Allow with a netip.Addr to avoid a per-request allocation.
+func (l *IPRateLimiter) allow(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		addr = netip.Addr{}
+	}
+	return l.Allow(addr)
+}
+
+func shardIndex(ip netip.Addr, shards int) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write(ip.AsSlice())
+	return h.Sum32() % uint32(shards)
+}
+
+func (s *limiterShard) sweepLocked(now time.Time, idleTTL time.Duration) {
+	s.lastSweep = now
+	for ip, b := range s.entries {
+		if now.Sub(b.lastSeen) > idleTTL {
+			delete(s.entries, ip)
 		}
 	}
 }
 
-func (l *ipRateLimiter) evictOldestLocked() {
-	var oldestIP string
-	var oldestSeen time.Time
-	for ip, b := range l.entries {
-		if oldestIP == "" || b.lastSeen.Before(oldestSeen) {
-			oldestIP = ip
-			oldestSeen = b.lastSeen
+// evictSampleLocked evicts the oldest of a small random sample rather than
+// scanning the whole shard. Go randomizes map iteration order, so repeatedly
+// sampling a few entries approximates LRU without an O(N) cost per insertion.
+func (s *limiterShard) evictSampleLocked() {
+	var victim netip.Addr
+	var oldest time.Time
+	n := 0
+	for ip, b := range s.entries {
+		if n == 0 || b.lastSeen.Before(oldest) {
+			victim, oldest = ip, b.lastSeen
+		}
+		n++
+		if n >= evictionSampleSize {
+			break
 		}
 	}
-	if oldestIP != "" {
-		delete(l.entries, oldestIP)
+	if n > 0 {
+		delete(s.entries, victim)
 	}
+}
+
+// bucket returns the bucket for ip, if one exists (tests).
+func (l *IPRateLimiter) bucket(ip netip.Addr) (*tokenBucket, bool) {
+	shard := &l.shards[shardIndex(ip, len(l.shards))]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	b, ok := shard.entries[ip]
+	return b, ok
+}
+
+// entryCount reports the number of live buckets across all shards (tests).
+func (l *IPRateLimiter) entryCount() int {
+	total := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		total += len(l.shards[i].entries)
+		l.shards[i].mu.Unlock()
+	}
+	return total
 }
 
 // clientIP extracts the direct TCP peer IP from RemoteAddr. It deliberately
 // ignores X-Forwarded-For and other client-controlled forwarding headers.
-func clientIP(remoteAddr string) string {
+// The zero netip.Addr represents an unparseable peer (shared bucket).
+func clientIP(remoteAddr string) netip.Addr {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Unmap().String()
+		return addr.Unmap()
 	}
-	if host == "" {
-		return "unknown"
-	}
-	return host
+	return netip.Addr{}
 }

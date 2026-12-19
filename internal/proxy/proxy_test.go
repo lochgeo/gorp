@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"runtime"
@@ -1062,6 +1063,45 @@ func TestPerIPRateLimiting(t *testing.T) {
 	}
 }
 
+func TestUnmatchedRequestsAreRateLimited(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	cfg := &config.Config{
+		Server: config.ServerConfig{RateLimitPerSecond: 1, Burst: 1},
+		Routes: []config.RouteConfig{{Path: "/api", Upstream: upstream.server.URL}},
+	}
+	m := metrics.New("test")
+	h, err := New(cfg, &stubVerifier{}, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := "203.0.113.10:40000"
+
+	// An unmatched path consumes a token like any other request.
+	rec := doProxyRequestFrom(t, h, peer, http.MethodGet, "/does-not-exist", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("first unmatched status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Once the bucket is empty, both an unmatched path and a dot-segment path
+	// are rejected before route handling.
+	for _, path := range []string{"/does-not-exist", "/../secret"} {
+		rec = doProxyRequestFrom(t, h, peer, http.MethodGet, path, nil)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		if decodeJSONMap(t, rec)["reason"] != "rate_limited" {
+			t.Fatalf("%s body=%s", path, rec.Body.String())
+		}
+	}
+
+	metricsRec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metricsRec.Body.String(), `gorp_requests_rejected_total{reason="rate_limited",route="unmatched"} 2`) {
+		t.Fatalf("missing unmatched rate_limited metric:\n%s", metricsRec.Body.String())
+	}
+}
+
 func TestIPRateLimiterBoundedMapAndSweep(t *testing.T) {
 	now := time.Now()
 	l := newIPRateLimiter(10, 1, 3, func() time.Time { return now })
@@ -1070,19 +1110,48 @@ func TestIPRateLimiterBoundedMapAndSweep(t *testing.T) {
 
 	for i := 0; i < 20; i++ {
 		l.allow(fmt.Sprintf("198.51.100.%d", i))
-		if len(l.entries) > 3 {
-			t.Fatalf("bucket map grew beyond cap: %d", len(l.entries))
+		if got := l.entryCount(); got > 3 {
+			t.Fatalf("bucket map grew beyond cap: %d", got)
 		}
 	}
-	if len(l.entries) != 3 {
-		t.Fatalf("entries = %d, want 3", len(l.entries))
+	if got := l.entryCount(); got != 3 {
+		t.Fatalf("entries = %d, want 3", got)
 	}
 
-	// After the idle TTL + sweep interval, old buckets are swept.
+	// Pick a bucket that is still live after the sampled evictions.
+	var stale netip.Addr
+	for i := 0; i < 20; i++ {
+		addr := netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", i))
+		if _, ok := l.bucket(addr); ok {
+			stale = addr
+			break
+		}
+	}
+	if !stale.IsValid() {
+		t.Fatal("no bucket survived the initial insertions")
+	}
+
+	// After the idle TTL + sweep interval, touching each shard sweeps its
+	// stale buckets. Use a different /24 so the fresh IPs cannot collide with
+	// the originals.
 	now = now.Add(11 * time.Minute)
-	l.allow("203.0.113.1")
-	if len(l.entries) != 1 {
-		t.Fatalf("entries after sweep = %d, want 1", len(l.entries))
+	for i := range l.shards {
+		for j := 0; ; j++ {
+			addr := netip.MustParseAddr(fmt.Sprintf("203.0.113.%d", j))
+			if int(shardIndex(addr, len(l.shards))) != i {
+				continue
+			}
+			if !l.allow(addr.String()) {
+				t.Fatalf("fresh bucket for %s was rejected", addr)
+			}
+			break
+		}
+	}
+	if got := l.entryCount(); got != 3 {
+		t.Fatalf("entries after sweep = %d, want 3", got)
+	}
+	if b, ok := l.bucket(stale); ok {
+		t.Fatalf("stale bucket for %s survived sweep (lastSeen %v)", stale, b.lastSeen)
 	}
 }
 

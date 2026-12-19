@@ -154,7 +154,7 @@ type Handler struct {
 	unmatchedMetrics    *metrics.RouteMetrics
 	logger              *slog.Logger
 	allowedHeaders      map[string]struct{} // global allowlist; nil when disabled
-	rateLimiter         *ipRateLimiter
+	rateLimiter         *IPRateLimiter
 	globalMaxInFlight   int64
 	globalInflight      atomic.Int64
 	maxRequestBodyBytes int64
@@ -179,7 +179,7 @@ type Handler struct {
 // New builds a proxy handler from configuration. Each route gets a fresh
 // http.Transport owned by the handler.
 func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger) (*Handler, error) {
-	return newHandler(cfg, verifier, m, logger, nil)
+	return newHandler(cfg, verifier, m, logger, nil, nil)
 }
 
 // NewWithTransportCache builds a proxy handler whose route transports are
@@ -187,10 +187,17 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 // hot reloads when transport-relevant route config is unchanged. A nil
 // cache behaves like New.
 func NewWithTransportCache(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache) (*Handler, error) {
-	return newHandler(cfg, verifier, m, logger, cache)
+	return newHandler(cfg, verifier, m, logger, cache, nil)
 }
 
-func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache) (*Handler, error) {
+// NewWithRuntimeCache builds a handler that reuses both the transport cache
+// and the per-IP rate limiter across hot reloads, so pooled connections and
+// rate-limit buckets survive a generation swap.
+func NewWithRuntimeCache(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache, limiter *IPRateLimiter) (*Handler, error) {
+	return newHandler(cfg, verifier, m, logger, cache, limiter)
+}
+
+func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache, limiter *IPRateLimiter) (*Handler, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -335,9 +342,14 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 		}
 	}
 
-	var rateLimiter *ipRateLimiter
+	var rateLimiter *IPRateLimiter
 	if cfg.Server.RateLimitPerSecond > 0 {
-		rateLimiter = newIPRateLimiter(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), defaultRateLimiterMaxEntries, time.Now)
+		if limiter != nil {
+			limiter.Reconfigure(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst))
+			rateLimiter = limiter
+		} else {
+			rateLimiter = NewIPRateLimiter(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), time.Now)
+		}
 	}
 
 	return &Handler{
@@ -388,6 +400,43 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID:       requestID,
 	}
 
+	// Match up front so the limiter can be applied to every request, including
+	// unmatched and dot-segment floods. The match is only used for metrics
+	// labeling here; no route work is performed until after the limiter gate.
+	var route *compiledRoute
+	if !hasDotSegment(r.URL.Path) {
+		route = h.match(r.URL.Path)
+	}
+
+	if route != nil {
+		routePath := route.path
+		defer func() {
+			duration := time.Since(start)
+			status := rec.statusCode()
+			route.metrics.ObserveRequest(r.Method, status, duration)
+			route.metrics.AddResponseBytes(rec.bytes)
+			h.maybeLogAccess(routePath, r, requestID, status, duration, rec.bytes)
+		}()
+	}
+
+	// Rate limiting is a server-level control: it runs before route rejection,
+	// authentication and upstream work, keyed by the direct TCP peer IP (never
+	// client-supplied X-Forwarded-For). Unmatched floods are counted under the
+	// "unmatched" route label.
+	if h.rateLimiter != nil && !h.rateLimiter.Allow(clientIP(r.RemoteAddr)) {
+		limitedMetrics := h.unmatchedMetrics
+		if route != nil {
+			limitedMetrics = route.metrics
+		}
+		limitedMetrics.IncRejected("rate_limited")
+		rec.Header().Set("Retry-After", "1")
+		writeJSON(rec, http.StatusTooManyRequests, map[string]string{
+			"error":  "too_many_requests",
+			"reason": "rate_limited",
+		})
+		return
+	}
+
 	if hasDotSegment(r.URL.Path) {
 		writeJSON(rec, http.StatusBadRequest, map[string]string{"error": "bad_request", "reason": "dot_segment"})
 		h.unmatchedMetrics.ObserveRequest(r.Method, rec.statusCode(), time.Since(start))
@@ -395,32 +444,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	route := h.match(r.URL.Path)
 	if route == nil {
 		writeJSON(rec, http.StatusNotFound, map[string]string{"error": "not_found"})
 		h.unmatchedMetrics.ObserveRequest(r.Method, rec.statusCode(), time.Since(start))
 		h.maybeLogAccess("unmatched", r, requestID, rec.statusCode(), time.Since(start), rec.bytes)
-		return
-	}
-	routePath := route.path
-
-	defer func() {
-		duration := time.Since(start)
-		status := rec.statusCode()
-		route.metrics.ObserveRequest(r.Method, status, duration)
-		route.metrics.AddResponseBytes(rec.bytes)
-		h.maybeLogAccess(routePath, r, requestID, status, duration, rec.bytes)
-	}()
-
-	// Rate limiting runs before authentication and upstream work, keyed by the
-	// direct TCP peer IP (never client-supplied X-Forwarded-For).
-	if h.rateLimiter != nil && !h.rateLimiter.allow(clientIP(r.RemoteAddr)) {
-		route.metrics.IncRejected("rate_limited")
-		rec.Header().Set("Retry-After", "1")
-		writeJSON(rec, http.StatusTooManyRequests, map[string]string{
-			"error":  "too_many_requests",
-			"reason": "rate_limited",
-		})
 		return
 	}
 

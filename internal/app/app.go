@@ -47,6 +47,9 @@ type App struct {
 	metrics    *metrics.Metrics
 	source     *auth.HTTPJWKSSource
 	transports *proxy.TransportCache
+	// rateLimiter is owned by App so token buckets survive hot reloads; a
+	// nil value means rate limiting is disabled.
+	rateLimiter *proxy.IPRateLimiter
 
 	state    atomic.Pointer[State]
 	draining atomic.Bool
@@ -79,6 +82,11 @@ func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *
 		watchInterval: 2 * time.Second,
 	}
 	a.lastReloadErr.Store("")
+	if cfg.Server.RateLimitPerSecond > 0 {
+		a.rateLimiter = proxy.NewIPRateLimiter(
+			cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), time.Now,
+		)
+	}
 	state, err := a.buildState(cfg, 1, false)
 	if err != nil {
 		return nil, err
@@ -120,7 +128,7 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		a.transports = proxy.NewTransportCache()
 	}
 	preBuildTransports := a.transports.Snapshot()
-	proxyHandler, err := proxy.NewWithTransportCache(cfg, verifier, a.metrics, a.logger, a.transports)
+	proxyHandler, err := proxy.NewWithRuntimeCache(cfg, verifier, a.metrics, a.logger, a.transports, a.rateLimiter)
 	if err != nil {
 		// Roll back any transports created by the failed build so reload
 		// failure paths do not leak them; the old generation is untouched.
