@@ -54,7 +54,7 @@ func TestLoadValidConfig(t *testing.T) {
 	if cfg.Token.MaxSizeBytes != 12288 {
 		t.Fatalf("max size = %d", cfg.Token.MaxSizeBytes)
 	}
-	if cfg.Token.MinRSABits != DefaultMinRSABits || cfg.Token.EffectiveMinRSABits() != 3072 {
+	if cfg.Token.MinRSABits != DefaultMinRSABits || cfg.Token.EffectiveMinRSABits() != 2048 {
 		t.Fatalf("min rsa bits = %d (effective %d), want default %d", cfg.Token.MinRSABits, cfg.Token.EffectiveMinRSABits(), DefaultMinRSABits)
 	}
 	if len(cfg.Issuers) != 1 || len(cfg.Routes) != 2 {

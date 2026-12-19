@@ -675,7 +675,7 @@ func TestReloadAppliesMinRSABits(t *testing.T) {
 	allowConfig := strings.Replace(
 		env.configYAML("v1", time.Second),
 		"  algorithms: [PS256]\nheaders:",
-		"  min_rsa_bits: 2048\n  algorithms: [PS256]\nheaders:", 1)
+		"  min_rsa_bits: 3072\n  algorithms: [PS256]\nheaders:", 1)
 	if err := os.WriteFile(env.configPath, []byte(allowConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -692,36 +692,37 @@ func TestReloadAppliesMinRSABits(t *testing.T) {
 		return rec
 	}
 
-	if rec := request(); rec.Code != http.StatusOK {
-		t.Fatalf("initial min_rsa_bits=2048 request status=%d body=%s", rec.Code, rec.Body.String())
+	rec := request()
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"weak_key"`) {
+		t.Fatalf("initial min_rsa_bits=3072 request status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Reload without min_rsa_bits restores the default 3072-bit floor.
+	// Reload without min_rsa_bits restores the default 2048-bit floor.
 	env.writeConfig(t, "v2", time.Second)
 	if err := a.Reload(); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
-	if got := a.State().Config.Token.EffectiveMinRSABits(); got != 3072 {
-		t.Fatalf("reloaded effective min_rsa_bits = %d, want 3072", got)
+	if got := a.State().Config.Token.EffectiveMinRSABits(); got != 2048 {
+		t.Fatalf("reloaded effective min_rsa_bits = %d, want 2048", got)
 	}
-	rec := request()
-	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"weak_key"`) {
+	if rec := request(); rec.Code != http.StatusOK {
 		t.Fatalf("reloaded default floor request status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Reload with an explicit 2048 floor accepts the key again.
+	// Reload with an explicit 3072 floor rejects the key again.
 	allowConfig = strings.Replace(
 		env.configYAML("v3", time.Second),
 		"  algorithms: [PS256]\nheaders:",
-		"  min_rsa_bits: 2048\n  algorithms: [PS256]\nheaders:", 1)
+		"  min_rsa_bits: 3072\n  algorithms: [PS256]\nheaders:", 1)
 	if err := os.WriteFile(env.configPath, []byte(allowConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Reload(); err != nil {
-		t.Fatalf("Reload explicit 2048: %v", err)
+		t.Fatalf("Reload explicit 3072: %v", err)
 	}
-	if rec := request(); rec.Code != http.StatusOK {
-		t.Fatalf("reloaded min_rsa_bits=2048 request status=%d body=%s", rec.Code, rec.Body.String())
+	rec = request()
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"weak_key"`) {
+		t.Fatalf("reloaded min_rsa_bits=3072 request status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

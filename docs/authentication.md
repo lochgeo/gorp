@@ -22,9 +22,9 @@ Gorp verifies compact JWS access tokens locally using public keys fetched from e
 
 | JWS `alg` | Key type and requirements | Notes |
 |---|---|---|
-| `PS256` | RSA ≥ `token.min_rsa_bits` (default 3072) | RSASSA-PSS with SHA-256. Common default for workforce/OIDC IdPs. |
-| `PS384` | RSA ≥ `token.min_rsa_bits` (default 3072) | RSASSA-PSS with SHA-384. |
-| `RS256` | RSA ≥ `token.min_rsa_bits` (default 3072) | RSASSA-PKCS1-v1_5 with SHA-256; compatibility option. |
+| `PS256` | RSA ≥ `token.min_rsa_bits` (default 2048) | RSASSA-PSS with SHA-256. Common default for workforce/OIDC IdPs. |
+| `PS384` | RSA ≥ `token.min_rsa_bits` (default 2048) | RSASSA-PSS with SHA-384. |
+| `RS256` | RSA ≥ `token.min_rsa_bits` (default 2048) | RSASSA-PKCS1-v1_5 with SHA-256; compatibility option. |
 | `ES256` | ECDSA P-256 | Compact tokens, fast verification, common default. |
 | `ES384` | ECDSA P-384 | Larger signature; slightly more CPU than ES256. |
 | `ML-DSA-44` | `crypto/mldsa` ML-DSA-44 (`kty: "AKP"`, RFC 9964) | FIPS 204 post-quantum; requires Go 1.27+ (Gorp is built/tested with Go 1.27.5). |
@@ -34,7 +34,7 @@ Gorp verifies compact JWS access tokens locally using public keys fetched from e
 
 Rejected regardless of configuration: `none`, `HS256`/`HS384`/`HS512` and any HMAC algorithm, `RS1`, weak RSA keys (below `token.min_rsa_bits`), unknown algorithms, and algorithms absent from the effective issuer policy.
 
-> **Upgrade note - RSA floor tightened to 3072 bits:** the default minimum RSA key size is **3072 bits** (`token.min_rsa_bits`, allowed range 2048+). Deployments whose issuer still publishes 2048-bit RSA keys must set `token.min_rsa_bits: 2048` explicitly; otherwise requests signed with those keys fail closed with `401 weak_key`.
+> **Note - RSA floor:** the default minimum RSA key size is **2048 bits** (`token.min_rsa_bits`, allowed range 2048+). Set `token.min_rsa_bits: 3072` explicitly to require stronger issuer keys; requests signed with keys below the configured floor fail closed with `401 weak_key`.
 
 > Gorp supports EdDSA in code and tests, but the local `gorp-lab` key generator currently ships the original eight algorithms (RSA/ECDSA/ML-DSA). Use your own issuer keys or extend the lab if you want to exercise EdDSA locally.
 
@@ -110,7 +110,7 @@ Gorp fetches a standard `{"keys":[...]}` JWKS document. During refresh:
 - Keys without a `kid` are ignored (if no usable keys remain, the refresh fails).
 - Duplicate `kid`s fail the refresh.
 - For each key, Gorp precomputes whether it is valid for its declared `alg` (or all compatible algorithms if `alg` is omitted):
-  - RSA keys need at least `token.min_rsa_bits` bits (default 3072; `weak_key` otherwise)
+  - RSA keys need at least `token.min_rsa_bits` bits (default 2048; `weak_key` otherwise)
   - `ES256` requires a P-256 key; `ES384` requires P-384
   - `ML-DSA-*` requires matching parameter set
   - `EdDSA` requires an Ed25519 public key
@@ -163,7 +163,7 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
 | `alg` not allowed for this issuer (including `none`, HMAC, unknown) | 401 | `unauthorized` | `unsupported_alg` |
 | `kid` not found in issuer's cached JWKS (after one allowed refresh) | 401 | `unauthorized` | `unknown_kid` |
 | JWK `alg` does not equal token `alg` | 401 | `unauthorized` | `key_algorithm_mismatch` |
-| RSA key below `token.min_rsa_bits` (default 3072 bits; lowest configurable 2048) | 401 | `unauthorized` | `weak_key` |
+| RSA key below `token.min_rsa_bits` (default 2048 bits; lowest configurable 2048) | 401 | `unauthorized` | `weak_key` |
 | Key type/curve/parameters do not match `alg` | 401 | `unauthorized` | `invalid_token` |
 | Signature verification fails | 401 | `unauthorized` | `bad_signature` |
 | Token expired beyond clock skew | 401 | `unauthorized` | `expired` |

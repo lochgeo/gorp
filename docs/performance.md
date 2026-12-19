@@ -65,7 +65,7 @@ These numbers include the full Gorp process work: HTTP proxy, metrics label obse
 
 ### Verifier microbenchmarks
 
-`make bench` (Go benchmarks, `-benchmem`) isolates `auth.Verifier.Verify` including parsing, JWKS lookup, prepared key validation, signature verification, and claims checks. The table below is from a fresh local `go test -run '^$' -bench BenchmarkVerify -benchmem ./internal/auth` run on 2026-12-19 against the go-jose-based verifier on the laptop above, using the test-harness key sizes: RSA **3072-bit** (`token.min_rsa_bits` default) for PS256/PS384/RS256, ECDSA P-256 (ES256) / P-384 (ES384), Ed25519 (EdDSA), and the ML-DSA parameter sets for ML-DSA-44/65/87.
+`make bench` (Go benchmarks, `-benchmem`) isolates `auth.Verifier.Verify` including parsing, JWKS lookup, prepared key validation, signature verification, and claims checks. The table below is from a fresh local `go test -run '^$' -bench BenchmarkVerify -benchmem ./internal/auth` run on 2026-12-19 against the go-jose-based verifier on the laptop above, using the test-harness key sizes: RSA **3072-bit** (the harness size at measurement time; the `token.min_rsa_bits` default has since returned to 2048) for PS256/PS384/RS256, ECDSA P-256 (ES256) / P-384 (ES384), Ed25519 (EdDSA), and the ML-DSA parameter sets for ML-DSA-44/65/87.
 
 | Algorithm | Time per verify | Bytes allocated | Allocations |
 |---|---:|---:|---:|
@@ -79,7 +79,7 @@ These numbers include the full Gorp process work: HTTP proxy, metrics label obse
 | ML-DSA-87 | ~393.6 µs | ~19,523 B | 110 |
 | EdDSA | ~87.3 µs | ~8,361 B | 110 |
 
-(ES384 uses P-384, which is noticeably slower than P-256 on this CPU. RSA rows are larger than in older 2048-bit-key releases because the default RSA floor is now 3072-bit and verification goes through go-jose. These microbenchmarks run in isolation; full proxy CPU per request above includes HTTP, metrics, and copy overhead. Absolute times vary with hardware and load; use the regression workflow below for commit-to-commit comparisons.)
+(ES384 uses P-384, which is noticeably slower than P-256 on this CPU. RSA rows are larger than in older 2048-bit-key releases because these rows were measured with 3072-bit harness keys and verification goes through go-jose (the default RSA floor has since returned to 2048-bit). These microbenchmarks run in isolation; full proxy CPU per request above includes HTTP, metrics, and copy overhead. Absolute times vary with hardware and load; use the regression workflow below for commit-to-commit comparisons.)
 
 Run them yourself:
 

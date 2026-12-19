@@ -21,7 +21,7 @@ A bounded cache of *successful* verifications in front of `auth.Verifier.Verify`
 
 Isolated saturation profiling at 10K/15K RPS from issue #44 is not yet available: the current 10,000 RPS offered-load experiment ran Gorp, the load generator, and the upstream on the same 6-core/12-thread laptop and peaked around ~3,400 RPS. That run cannot attribute CPU share to verification at the saturation knee, so the numbers below are local microbenchmarks and end-to-end spot checks, not an isolated saturation profile.
 
-Verifier microbenchmarks from [Performance and sizing](performance.md#verifier-microbenchmarks) (2026-12-19, AMD Ryzen 5 4600H, Go 1.27.5, go-jose verifier; RSA keys are the current 3072-bit default):
+Verifier microbenchmarks from [Performance and sizing](performance.md#verifier-microbenchmarks) (2026-12-19, AMD Ryzen 5 4600H, Go 1.27.5, go-jose verifier; RSA keys were the then-default 3072-bit):
 
 | Algorithm | Time per verify | Bytes allocated | Allocations | Verify-only CPU at 10K RPS |
 |---|---:|---:|---:|---:|

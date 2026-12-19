@@ -496,9 +496,9 @@ func TestDeepCheckConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if cfg.Token.EffectiveMinRSABits() != 3072 {
-			t.Fatalf("test expects default RSA floor 3072, got %d", cfg.Token.EffectiveMinRSABits())
-		}
+		// The 2048-bit key is weak only under a floor above 2048; the default
+		// floor is 2048, so configure 3072 explicitly for this scenario.
+		cfg.Token.MinRSABits = 3072
 		var out bytes.Buffer
 		err = deepCheckConfig(&out, path, cfg)
 		if err == nil || !strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "weak_key") {

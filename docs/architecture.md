@@ -99,7 +99,7 @@ Every failure increments `gorp_auth_failures_total{issuer,alg,reason}` with the 
 
 At JWKS refresh, Gorp parses a `jose.JSONWebKeySet`, rejects the whole document if it contains non-public keys, invalid keys, duplicate `kid`s, or no usable keys with a `kid`. For each usable key it precomputes validation for its declared `alg`, or for all compatible supported algorithms when the JWK omits `alg`:
 
-- RSA: minimum modulus depends on `token.min_rsa_bits` (default 3072-bit modulus; `weak_key` otherwise)
+- RSA: minimum modulus depends on `token.min_rsa_bits` (default 2048-bit modulus; `weak_key` otherwise)
 - ECDSA: P-256 only for ES256, P-384 only for ES384
 - ML-DSA: public key parameters must match ML-DSA-44 / 65 / 87
 - EdDSA: Ed25519 public key
