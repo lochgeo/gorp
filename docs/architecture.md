@@ -10,9 +10,9 @@ This page explains how Gorp is put together so you can reason about behavior und
 | `internal/config` | Strict YAML loading, defaults, environment overrides, validation, allowlist file loading/normalization |
 | `internal/algset` | The supported algorithm names and their `go-jose` counterparts |
 | `internal/auth` | JWKS HTTP source, conditional refresh, prepared key cache, token verification, claims validation, auth error reasons |
-| `internal/proxy` | Route compilation, request limits, concurrency admission, auth policy enforcement, header handling, reverse proxy transport with balancing/retries, response header application, access logging |
+| `internal/proxy` | Route compilation and first-segment route index, request limits, concurrency admission, per-IP rate limiting, auth policy enforcement, header handling, reverse proxy transport with pooling/balancing/retries/half-open probe, shared transport cache, response header application, access logging |
 | `internal/metrics` | Prometheus registry, counters/gauges/histograms, exposition handler |
-| `internal/app` | Immutable runtime `State` (config + JWKS manager + verifier + proxy handler), atomic swap, file-watch reload, admin endpoints, readiness/drain state |
+| `internal/app` | Immutable runtime `State` (config + JWKS manager + verifier + proxy handler), App-owned transport cache shared across reloads, atomic swap, file-watch reload, admin endpoints, readiness/drain state |
 | `tests` | Black-box integration test: compiles the binary, starts it with a temporary config, exercises auth, headers, limits, admin, and hot reload |
 
 ## Immutable runtime state and hot reload
@@ -35,31 +35,36 @@ app.State
 On reload:
 
 1. The config file is read and validated again (including reloading the allowlist file).
-2. Listener settings and `admin.pprof_enabled` must be unchanged; reload cannot rebind sockets or swap admin mux registration.
+2. Listener settings, `admin.pprof_enabled`, and `logging.level` must be unchanged; reload cannot rebind sockets, swap admin mux registration, or change the startup log level.
 3. A new `JWKSManager`, `Verifier`, and `proxy.Handler` are built. During reload, **every issuer's initial JWKS fetch must succeed** (10s startup window) or the reload is rejected.
-4. On success the pointer is swapped, the generation increments, the old JWKS refresher is cancelled, and the old proxy handler's idle upstream connections are closed. In-flight requests finish against the old state they started on.
+4. On success the pointer is swapped, the generation increments, and the old JWKS refresher is cancelled. In-flight requests finish against the old state they started on. Route base `http.Transport`s live in an App-owned `TransportCache` keyed by transport-relevant route config (effective upstream URLs, `upstream_timeout`, pool sizes): unchanged routes keep their transport and pooled idle connections across reloads, while transports whose key disappears are evicted and their idle connections closed. Transports created by a failed state build are rolled back to the pre-build cache snapshot.
 5. On failure the old state stays active, the error is logged, and `gorp_config_reloads_total{result="error"}` increments.
 
 The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest differs from the last signature recorded in shared app state. On Unix, `SIGHUP` calls the same reload path; every reload attempt (successful or failed, from any source) updates that shared signature, so a SIGHUP reload is not repeated by the next watcher tick and a failed external reload is not retried by the watcher until the watched files change again. Reload rules and operational details are in [Operations](operations.md#hot-reload).
 
 ## Request lifecycle in the proxy handler
 
-The compiled `proxy.Handler` holds routes sorted by path length (longest prefix first). For a request:
+The compiled `proxy.Handler` holds routes sorted by path length (longest prefix first) plus a first-segment index (`routesBySegment`) mapping each first path segment to the routes that begin with it (root/fallback and `/`-prefixed single-segment routes live in the `""` bucket). Requests are handled in this order:
 
-1. **Route match.** A route matches when the request path equals the route path (or starts with `route.path + "/"`), with `/` matching everything. No match returns `404 {"error":"not_found"}`. Route label in metrics is the configured route path or `unmatched`.
-2. **Request ID.** If `server.request_id_header` is set, a valid incoming value is reused (trimmed, non-empty, at most 128 characters, no control characters); otherwise Gorp generates `<random4bytehex>-<counterhex>` per process. The value is attached to the upstream request after header filtering, echoed on the response, and used in sampled access logs. If `request_id_header` is empty, none of this happens.
-3. **Request limits.** URL length (`server.max_url_length`) is checked against the request target and returns `414`. If `max_request_body_bytes` is set, a larger `Content-Length` is rejected immediately with `413`; unknown-length or chunked bodies are wrapped in `http.MaxBytesReader` and a read overflow becomes `413` through the proxy error handler.
-4. **Admission control.** Global `server.max_in_flight` then per-route `max_in_flight` are acquired with compare-and-swap loops; rejection returns `503` with `Retry-After: 1` and reason `overloaded`. Gauge metrics and in-flight counters are updated around the request.
-5. **Request timeout.** If `routes[].request_timeout` is set, the request context gets a deadline for the rest of the request (auth, upstream round trip, response copy).
-6. **Authentication (if `auth` is true, the default).**
+1. **Request ID capture.** If `server.request_id_header` is set, a valid incoming value is reused (trimmed, non-empty, at most 128 characters, no control characters); otherwise Gorp generates `<random4bytehex>-<counterhex>` per process. The value is attached to the upstream request after header filtering, echoed on the response, and used in sampled access logs. If `request_id_header` is empty, none of this happens.
+2. **Dot-segment rejection and route match.** Paths containing `.` or `..` segments (including encoded/backslash and `;`-suffixed variants) return `400 {"error":"bad_request","reason":"dot_segment"}` before route matching. `Handler.match` computes the first path segment, scans only that segment's bucket in longest-first order (a route matches when the path equals the route path or starts with `route.path + "/"`), and finally scans the `""` root/fallback bucket. No match returns `404 {"error":"not_found"}`. The route label in metrics is the configured route path or `unmatched`.
+3. **Per-IP rate limiting.** If `server.rate_limit_per_second` / `server.burst` are configured, the matched route's request is checked against an in-memory token bucket keyed by the direct TCP peer IP (`RemoteAddr`, never `X-Forwarded-For`). It runs after route matching and before request limits and authentication, returning `429 {"error":"too_many_requests","reason":"rate_limited"}` with `Retry-After: 1` and incrementing `gorp_requests_rejected_total{route,reason="rate_limited"}`. Unmatched paths return `404` before this check. Bucket state is bounded to 65,536 entries (10-minute idle TTL, swept at most once per minute, oldest-entry eviction at capacity) and is rebuilt with each handler generation on reload (see [Per-IP rate limiter](#per-ip-rate-limiter)).
+4. **Request limits.** URL length (`server.max_url_length`) is checked against the request target and returns `414`. If `max_request_body_bytes` is set, a larger `Content-Length` is rejected immediately with `413`; unknown-length or chunked bodies are wrapped in `http.MaxBytesReader` and a read overflow becomes `413` through the proxy error handler. Server-level `read_header_timeout`, `idle_timeout`, `read_timeout`, and `write_timeout` are applied on the `http.Server`s in `cmd/gorp`.
+5. **Admission control.** Global `server.max_in_flight` then per-route `max_in_flight` are acquired with compare-and-swap loops; rejection returns `503` with `Retry-After: 1` and reason `overloaded`. Gauge metrics and in-flight counters are updated around the request.
+6. **Request timeout.** If `routes[].request_timeout` is set, the request context gets a deadline for the rest of the request (auth, upstream round trip, response copy).
+7. **Authentication (if `auth` is true, the default).**
    - `Authorization` must be `Bearer <token>` (scheme case-insensitive, exactly two fields).
    - `auth.Verifier.Verify` performs the steps described in [Token verification pipeline](#token-verification-pipeline).
    - Route policies are checked next: `allowed_issuers` exact membership, `allowed_audiences` intersection with the token's `aud` list, `required_scopes` containment. Violations return `403` with `issuer_not_allowed`, `audience_not_allowed`, or `insufficient_scope`.
-7. **Header processing.** Reserved headers are stripped (`X-Gorp-*`, `Authorization`, `Proxy-Authorization`, all configured identity and extra-claim header names), then the effective allowlist removes every inbound header not listed. If the route sets `forward_authorization: true`, the original `Authorization` header values are captured before stripping and restored after allowlist pruning (`Proxy-Authorization` is still stripped). Request ID is set next, followed by identity headers (including configured extra claims). See [Headers](headers.md).
-8. **Proxy.** `httputil.ReverseProxy` handles hop-by-hop removal, `X-Forwarded-For`, and response copying. Its `Transport` is a per-route `routeTransport` (see below). The response writer is a `statusRecorder` that applies response strip/set headers and the request ID just before the first `WriteHeader`, counts body bytes, and preserves `Flush` and `Unwrap` for `http.ResponseController`.
-9. **Observation.** Request count, duration histogram, response byte counter, and optional sampled access log are recorded.
+8. **Header processing.** Reserved headers are stripped (`X-Gorp-*`, `Authorization`, `Proxy-Authorization`, all configured identity and extra-claim header names, plus dash/underscore-folded variants of these and reserved names), then the effective allowlist (global or route override) removes every inbound header not listed. In pass-through mode (no allowlist), all non-reserved client headers are forwarded, including ordinary tracing headers such as `traceparent`/`tracestate`; with an allowlist those headers are dropped unless explicitly listed. If the route sets `forward_authorization: true`, the original `Authorization` header values are captured before stripping and restored after allowlist pruning (`Proxy-Authorization` is still stripped). Request ID is set next, followed by identity headers (including configured extra claims). See [Headers](headers.md).
+9. **Proxy.** `httputil.ReverseProxy` handles hop-by-hop removal, `X-Forwarded-For`, response copying, and protocol upgrades (a `101 Switching Protocols` handshake is hijacked via `http.ResponseController` and tunneled to the upstream when `Connection`/`Upgrade` reach the handler, i.e. in pass-through header mode). Its `Transport` is a per-route `routeTransport` (see below); `preserve_host` (default `true`) forwards the client's incoming `Host`, while `false` rewrites `Host` to the selected upstream URL host. The response writer is a `statusRecorder` that applies response strip/set headers and the request ID just before the first `WriteHeader`, counts body bytes, and preserves `Flush` and `Unwrap` so `http.ResponseController` can flush and hijack upgraded connections.
+10. **Observation.** Request count, duration histogram, response byte counter, and optional sampled access log are recorded.
 
 Health endpoints (`/health/live`, `/health/ready`) are served by the main mux before the proxy handler; they are not subject to route limits, header hygiene, or access logs. Metrics and admin listeners are separate HTTP servers with their own muxes.
+
+### Per-IP rate limiter
+
+`server.rate_limit_per_second` and `server.burst` configure an in-memory token bucket per direct peer IP (`internal/proxy/ratelimit.go`). Each allowed request consumes one token; buckets refill at `rate_limit_per_second` and start with capacity `burst`. The limiter is rebuilt inside each new `proxy.Handler` generation, so reloads start with fresh buckets, and the map is bounded to 65,536 entries with oldest-entry eviction when full. Requests for unmatched paths are rejected with `404` before the limiter runs.
 
 ## Token verification pipeline
 
@@ -125,6 +130,10 @@ Each route has its own `routeTransport` wrapping an `http.Transport` cloned from
 - `MaxIdleConns` (default 256), `MaxIdleConnsPerHost` (default 128), `MaxConnsPerHost` (default 0 = unlimited)
 - Go defaults for dial/TLS/idle timeouts remain in effect
 
+Base transports are shared through the App-owned `proxy.TransportCache`, keyed by `TransportKey(route)` (effective upstream URLs, `upstream_timeout`, and pool sizes). Routes with identical transport-relevant config reuse one base `http.Transport` (and its connection pool); retry/cooldown and passive-health state stay on the per-route `routeTransport` wrapper. `app.New` creates the cache once and passes it to every generation via `proxy.NewWithTransportCache`, so unchanged routes keep pooled connections across hot reloads (see [Immutable runtime state and hot reload](#immutable-runtime-state-and-hot-reload)). A failed reload rolls the cache back to its pre-build snapshot.
+
+`preserve_host` controls the upstream `Host` header in both the fast path and `rewriteTarget`: the default `true` keeps the incoming client `Host`, while `false` sets `Host` to the selected upstream URL's host (`host:port`).
+
 Single-upstream routes with `retries: 0` and simple upstream URLs take a fast path: the `ReverseProxy` director sets scheme/host directly and the transport calls `base.RoundTrip(req)` without cloning the request or URL.
 
 Routes with multiple upstreams or retries use the balancing path:
@@ -145,7 +154,7 @@ Upstream latency is observed per round-trip attempt (`gorp_upstream_request_dura
 
 ## Concurrency and performance characteristics
 
-- Route matching is a linear scan over routes sorted longest-first. It is intentionally simple; route counts are expected to be modest (tens, not thousands).
+- Route matching uses the first-segment index (`routesBySegment`): each bucket preserves longest-first order and the `""` root/fallback bucket is checked last, so only the request segment's bucket plus the root bucket are scanned while preserving longest-prefix-wins semantics (`TestMatchIndexedEquivalence`).
 - Header allowlists are compiled into maps once; filtering is O(number of incoming headers).
 - Identity header extraction and extra-claim decoding cost depends on whether `extra_claims` is configured; with none configured the payload is decoded once into the claims struct.
 - JWKS refresh happens outside the request path except for first-time unknown `kid` lookups after cooldown.

@@ -13,15 +13,22 @@ Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens b
 - Claims validation (`iss`, `aud`, `exp`, `nbf`, `iat`, clock skew) and required scopes per route
 - Configurable inbound header allowlist (global or per-route), YAML/JSON list or `allowed_headers` object
 - Configurable identity header names, extra claim-to-header mappings, and response header strip/set hygiene
-- Protocol limits: max header bytes, max URL length, max request body size, request ID propagation/generation
-- Multiple upstreams per route with round-robin balancing, passive health tracking, pooled transports, and bounded retries for bodyless idempotent requests
-- Global and per-route max-in-flight limits with `503` + `Retry-After`
+- Protocol limits: max header bytes, max URL length, max request body size, read/write timeouts, request ID propagation/generation
+- Multiple upstreams per route with round-robin balancing, passive health tracking, half-open all-down probe gate, pooled transports shared across reloads, and bounded retries for bodyless idempotent requests
+- Global and per-route max-in-flight limits with `503` + `Retry-After`, plus optional per-client-IP rate limiting
 - Atomic hot reload via `SIGHUP` (Unix) or config file watcher (~2s), with last-good config retained on errors
 - Graceful drain: readiness flips to `503` on shutdown, optional `drain_delay` before shutdown
 - Prometheus metrics, optional admin/control listener, opt-in pprof, sampled access logs
 - YAML configuration with `GORP_*` environment overrides; static (`CGO_ENABLED=0`) builds for Linux, macOS, and Windows on `amd64`/`arm64`; Go 1.27.5+ toolchain required
 
 > **FIPS note:** ML-DSA support implements the FIPS 204 algorithm; Gorp itself is not a FIPS 140-3 validated cryptographic module.
+
+## Protocol scope (v0.1)
+
+- Listeners are plain HTTP/1.1 (cleartext); terminate TLS at an ingress, load balancer, or service mesh.
+- WebSocket `Upgrade` passthrough is supported in pass-through header mode (no header allowlist) and covered by a 101 Switching Protocols echo test; a configured allowlist strips the non-allowlistable hop-by-hop `Connection`/`Upgrade` headers, so WebSocket upgrades require pass-through in v0.1.
+- No HTTP/2, h2c, or gRPC ingress in v0.1; gRPC requires HTTP/2 end-to-end and is out of scope.
+- `traceparent`/`tracestate` are forwarded in pass-through mode and stripped in allowlist mode unless explicitly allowlisted.
 
 ## Documentation
 

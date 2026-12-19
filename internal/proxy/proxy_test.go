@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -1861,6 +1862,90 @@ func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
 	}
 	if !strings.Contains(string(rest), "data: two") {
 		t.Fatalf("second SSE event missing: %q", string(rest))
+	}
+}
+
+func TestWebSocketUpgradePassthrough(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+			http.Error(w, "missing upgrade headers", http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+		if err := rw.Flush(); err != nil {
+			return
+		}
+		// Echo one line of tunneled post-upgrade bytes.
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(rw, "echo:"+line)
+		_ = rw.Flush()
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/ws", Upstream: upstream.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	front := httptest.NewServer(h)
+	defer front.Close()
+
+	frontURL, err := url.Parse(front.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", frontURL.Host, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	handshake := "GET /ws/chat HTTP/1.1\r\n" +
+		"Host: " + frontURL.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := io.WriteString(conn, handshake); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status line: %v", err)
+	}
+	if !strings.Contains(statusLine, "101") || !strings.Contains(strings.ToLower(statusLine), "switching protocols") {
+		t.Fatalf("upgrade status line = %q, want 101 Switching Protocols", statusLine)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read upgrade headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if _, err := io.WriteString(conn, "hello-websocket\n"); err != nil {
+		t.Fatalf("write tunneled data: %v", err)
+	}
+	echoed, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read tunneled echo: %v", err)
+	}
+	if echoed != "echo:hello-websocket\n" {
+		t.Fatalf("tunneled echo = %q, want %q", echoed, "echo:hello-websocket\n")
 	}
 }
 
