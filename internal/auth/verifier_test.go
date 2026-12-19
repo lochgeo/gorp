@@ -230,6 +230,13 @@ func TestTokenStructureAndSignatureFailures(t *testing.T) {
 		_, err := h.verifier.Verify(context.Background(), tamperSignature(t, valid))
 		requireAuthError(t, err, ReasonBadSignature)
 	})
+	t.Run("tampered signature all algorithms", func(t *testing.T) {
+		for _, alg := range algset.Supported {
+			token := tamperSignature(t, signToken(t, h.keys[alg], baseClaims(h.issuer())))
+			_, err := h.verifier.Verify(context.Background(), token)
+			requireAuthError(t, err, ReasonBadSignature)
+		}
+	})
 	t.Run("tampered payload", func(t *testing.T) {
 		_, err := h.verifier.Verify(context.Background(), tamperPayload(t, valid))
 		requireAuthError(t, err, ReasonBadSignature)
