@@ -2087,7 +2087,7 @@ func TestHalfOpenProbeGateConcurrent(t *testing.T) {
 	rt, err := newRouteTransport("/", config.RouteConfig{
 		Upstreams:        []string{upstream.URL},
 		UpstreamCooldown: config.Duration{Duration: time.Hour},
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

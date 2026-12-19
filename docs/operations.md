@@ -58,7 +58,7 @@ A reload:
 1. Re-reads and strictly validates the config, reapplies environment overrides, and reloads the allowlist file.
 2. Rejects the reload if any **immutable** field changed: `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`.
 3. Builds a new runtime state. This includes a fresh JWKS fetch for every issuer; **all** issuers must fetch successfully or the reload is rejected (old state remains active).
-4. Atomically swaps the active state, increments `generation`, closes the old proxy transports' idle connections, cancels the old JWKS refresher, and logs `config reloaded` with source (`file-watch` or `sighup`) and generation.
+4. Atomically swaps the active state, increments `generation`, cancels the old JWKS refresher, and logs `config reloaded` with source (`file-watch` or `sighup`) and generation. Route `http.Transport`s are cached across reloads keyed by their transport-relevant config (upstream URLs, pool sizes, upstream timeout): unchanged routes keep their transport and pooled idle connections, while transports for removed/changed routes are evicted and their idle connections closed.
 5. On any failure: logs `config reload failed`, increments `gorp_config_reloads_total{result="error"}`, keeps the previous state serving, and records `last_reload_error` for `/admin/status`.
 
 What reloads cleanly:

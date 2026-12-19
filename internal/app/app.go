@@ -46,6 +46,7 @@ type App struct {
 	logger     *slog.Logger
 	metrics    *metrics.Metrics
 	source     *auth.HTTPJWKSSource
+	transports *proxy.TransportCache
 
 	state    atomic.Pointer[State]
 	draining atomic.Bool
@@ -74,6 +75,7 @@ func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *
 		logger:        logger,
 		metrics:       m,
 		source:        &auth.HTTPJWKSSource{Client: auth.NewJWKSHTTPClient(15 * time.Second)},
+		transports:    proxy.NewTransportCache(),
 		watchInterval: 2 * time.Second,
 	}
 	a.lastReloadErr.Store("")
@@ -114,8 +116,15 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		}
 	}
 	verifier := auth.NewVerifier(cfg, mgr, time.Now, a.metrics)
-	proxyHandler, err := proxy.New(cfg, verifier, a.metrics, a.logger)
+	if a.transports == nil {
+		a.transports = proxy.NewTransportCache()
+	}
+	preBuildTransports := a.transports.Snapshot()
+	proxyHandler, err := proxy.NewWithTransportCache(cfg, verifier, a.metrics, a.logger, a.transports)
 	if err != nil {
+		// Roll back any transports created by the failed build so reload
+		// failure paths do not leak them; the old generation is untouched.
+		a.transports.Retain(preBuildTransports)
 		return nil, err
 	}
 	if !cfg.HeaderAllowlistConfigured {
@@ -145,6 +154,14 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		LoadedAt:   time.Now().UTC(),
 		cancel:     bgCancel,
 	}, nil
+}
+
+func transportKeysForConfig(cfg *config.Config) map[string]struct{} {
+	keys := make(map[string]struct{}, len(cfg.Routes))
+	for _, rc := range cfg.Routes {
+		keys[proxy.TransportKey(rc)] = struct{}{}
+	}
+	return keys
 }
 
 // isPlaintextNonLoopbackURL reports whether raw is an http URL whose host is
@@ -219,6 +236,11 @@ func (a *App) Reload() error {
 	}
 	if old.Proxy != nil {
 		old.Proxy.CloseIdleConnections()
+	}
+	// Evict transports whose routes changed or disappeared; transports for
+	// unchanged routes stay cached with their pooled connections intact.
+	if a.transports != nil {
+		a.transports.Retain(transportKeysForConfig(next.Config))
 	}
 	a.metrics.IncConfigReload(true)
 	a.metrics.SetConfigGeneration(float64(next.Generation))

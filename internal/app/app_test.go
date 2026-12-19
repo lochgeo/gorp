@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -166,6 +167,78 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestTransportsReusedAcrossReload(t *testing.T) {
+	env := newTestEnv(t)
+	var conns atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	upstream.Start()
+	defer upstream.Close()
+
+	writeVariant := func(version string, poolChange bool) {
+		content := env.configYAML(version, time.Second)
+		content = strings.Replace(content, fmt.Sprintf("upstream: %q", env.upstream.URL), fmt.Sprintf("upstream: %q", upstream.URL), 1)
+		if poolChange {
+			content = strings.Replace(content, "    retries: 1\n", "    retries: 1\n    max_idle_conns: 7\n", 1)
+		}
+		if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeVariant("v1", false)
+	logs := &lockedBuffer{}
+	a, err := New(env.configPath, "testver", "commit1", "date1", slog.New(slog.NewTextHandler(logs, nil)), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	serve := func() {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+env.token(t))
+		rec := httptest.NewRecorder()
+		a.State().Proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	serve()
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("upstream connections after first request = %d, want 1", got)
+	}
+
+	// Unrelated reload (response header version only): transport and its
+	// pooled idle connection survive, so no new upstream connection.
+	writeVariant("v2", false)
+	if err := a.Reload(); err != nil {
+		t.Fatalf("unrelated Reload: %v", err)
+	}
+	serve()
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("upstream connections after unrelated reload = %d, want 1 (transport reused)", got)
+	}
+
+	// Pool-size change: a new transport is created (old one evicted and its
+	// idle connections closed), so the next request dials a new connection.
+	writeVariant("v3", true)
+	if err := a.Reload(); err != nil {
+		t.Fatalf("pool-change Reload: %v", err)
+	}
+	if got := len(a.transports.Snapshot()); got != 1 {
+		t.Fatalf("cached transports after pool change = %d, want 1 (old evicted)", got)
+	}
+	serve()
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("upstream connections after pool change = %d, want 2 (new transport)", got)
+	}
 }
 
 func TestPassThroughHeaderModeWarning(t *testing.T) {
