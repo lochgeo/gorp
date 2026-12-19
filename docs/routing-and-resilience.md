@@ -49,7 +49,7 @@ When `upstreams` has two or more entries, Gorp balances per route:
 
 - **Selection:** atomic round-robin over the list, skipping upstreams currently marked down (passive health).
 - **Passive health:** a transport error (connection refused/reset, DNS failure, timeout awaiting response headers, etc.) marks that upstream down for `upstream_cooldown` (default 5s). Any HTTP response from the upstream — including `4xx`/`5xx` — marks it healthy again. There are no active health probes.
-- **All targets down:** Gorp still tries the next target in round-robin order so a recovered upstream can receive traffic immediately (half-open behavior). If it succeeds, its cooldown clears.
+- **All targets down:** Gorp admits a single half-open probe per route per `upstream_cooldown` window (one in-flight trial attempt); concurrent or immediately-following requests fail fast with `502 bad_gateway` instead of each attempting a dead upstream. A successful probe marks the target healthy and normal rotation resumes immediately.
 - **Pools:** each route owns one `http.Transport` and connection pool shared across its upstreams (Go's transport pools per host:port). This keeps connections warm and bounds memory.
 - **No weights or least-connections:** selection is equal round-robin in v0.1. To split traffic by weight, use separate routes or upstream capacity controls.
 

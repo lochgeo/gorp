@@ -991,6 +991,10 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 
 // routeTransport load-balances across route upstreams with passive health
 // tracking and bounded retries for bodyless idempotent requests.
+// errAllUpstreamsDown is returned (surfacing as 502 bad_gateway) when all
+// targets are down and no half-open probe is currently admitted.
+var errAllUpstreamsDown = errors.New("all upstream targets are down")
+
 type routeTransport struct {
 	routePath    string
 	targets      []*upstreamTarget
@@ -1001,6 +1005,9 @@ type routeTransport struct {
 	metrics      *metrics.RouteMetrics
 	preserveHost bool
 	fastTarget   *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
+	// Half-open probe gate state, used only when every target is down.
+	probeInFlight atomic.Bool
+	lastProbeNano atomic.Int64
 }
 
 type upstreamTarget struct {
@@ -1093,7 +1100,82 @@ func (t *routeTransport) pickTarget(now time.Time) *upstreamTarget {
 	return t.targets[start]
 }
 
+func (t *routeTransport) allTargetsDown(now time.Time) bool {
+	for _, target := range t.targets {
+		if target.healthy(now) {
+			return false
+		}
+	}
+	return true
+}
+
+// tryAcquireProbe admits a single half-open probe attempt when all targets
+// are down, at most one per cooldown window. It returns false quickly when a
+// probe is already in flight or the window since the last probe has not
+// elapsed, so concurrent requests fail fast instead of piling half-open
+// attempts onto dead upstreams.
+func (t *routeTransport) tryAcquireProbe(now time.Time) bool {
+	if t.probeInFlight.Load() {
+		return false
+	}
+	if last := t.lastProbeNano.Load(); last != 0 && t.cooldown > 0 && now.Sub(time.Unix(0, last)) < t.cooldown {
+		return false
+	}
+	if !t.probeInFlight.CompareAndSwap(false, true) {
+		return false
+	}
+	// Re-check the window after acquiring: a previous probe holder may have
+	// recorded its start between our first check and the CAS.
+	if last := t.lastProbeNano.Load(); last != 0 && t.cooldown > 0 && now.Sub(time.Unix(0, last)) < t.cooldown {
+		t.probeInFlight.Store(false)
+		return false
+	}
+	t.lastProbeNano.Store(now.UnixNano())
+	return true
+}
+
+func (t *routeTransport) releaseProbe() {
+	t.probeInFlight.Store(false)
+}
+
+// probeRoundTrip makes the single admitted half-open attempt. A successful
+// attempt marks the target up and normal rotation resumes.
+func (t *routeTransport) probeRoundTrip(req *http.Request) (*http.Response, error) {
+	if t.fastTarget != nil {
+		start := time.Now()
+		resp, err := t.base.RoundTrip(req)
+		t.metrics.ObserveUpstream(time.Since(start))
+		if err != nil {
+			t.fastTarget.markDown(time.Now(), t.cooldown)
+			return nil, err
+		}
+		t.fastTarget.markUp()
+		return resp, nil
+	}
+	target := t.pickTarget(time.Now())
+	outreq := rewriteTarget(req, target.url, t.preserveHost)
+	start := time.Now()
+	resp, err := t.base.RoundTrip(outreq)
+	t.metrics.ObserveUpstream(time.Since(start))
+	if err != nil {
+		target.markDown(time.Now(), t.cooldown)
+		return nil, err
+	}
+	target.markUp()
+	return resp, nil
+}
+
 func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if len(t.targets) == 0 {
+		return nil, errAllUpstreamsDown
+	}
+	if t.allTargetsDown(time.Now()) {
+		if !t.tryAcquireProbe(time.Now()) {
+			return nil, errAllUpstreamsDown
+		}
+		defer t.releaseProbe()
+		return t.probeRoundTrip(req)
+	}
 	if t.fastTarget != nil {
 		start := time.Now()
 		resp, err := t.base.RoundTrip(req)

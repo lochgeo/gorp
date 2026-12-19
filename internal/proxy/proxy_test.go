@@ -2069,3 +2069,130 @@ func TestDotSegmentPathsRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestHalfOpenProbeGateConcurrent(t *testing.T) {
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-gate
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	rt, err := newRouteTransport("/", config.RouteConfig{
+		Upstreams:        []string{upstream.URL},
+		UpstreamCooldown: config.Duration{Duration: time.Hour},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.targets[0].markDown(time.Now(), time.Hour)
+
+	const n = 8
+	results := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, upstream.URL+"/", nil)
+			resp, err := rt.RoundTrip(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			results <- err
+		}()
+	}
+
+	// Exactly one probe reaches the upstream; all others fail fast.
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits while probe blocked = %d, want 1", hits.Load())
+	}
+	time.Sleep(100 * time.Millisecond)
+	fastFailures := 0
+drain:
+	for {
+		select {
+		case err := <-results:
+			if !errors.Is(err, errAllUpstreamsDown) {
+				t.Fatalf("concurrent request error = %v, want errAllUpstreamsDown", err)
+			}
+			fastFailures++
+		default:
+			break drain
+		}
+	}
+	if fastFailures != n-1 {
+		t.Fatalf("fast failures before probe release = %d, want %d", fastFailures, n-1)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits before release = %d, want exactly 1 probe", hits.Load())
+	}
+
+	release()
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("probe successes = %d, want 1", successes)
+	}
+
+	// Recovery: the successful probe marked the target up, so subsequent
+	// requests are proxied normally without waiting out the cooldown.
+	if !rt.targets[0].healthy(time.Now()) {
+		t.Fatal("target should be marked up after successful probe")
+	}
+	req := httptest.NewRequest(http.MethodGet, upstream.URL+"/", nil)
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("post-recovery RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("post-recovery status=%d hits=%d, want 200/2", resp.StatusCode, hits.Load())
+	}
+}
+
+func TestHalfOpenProbeWindowAfterFailure(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	u, _ := url.Parse(deadURL)
+	rt := &routeTransport{
+		targets:  []*upstreamTarget{{url: u}},
+		base:     http.DefaultTransport.(*http.Transport).Clone(),
+		cooldown: 150 * time.Millisecond,
+	}
+	rt.targets[0].markDown(time.Now(), time.Hour)
+
+	newReq := func() *http.Request { return httptest.NewRequest(http.MethodGet, deadURL+"/", nil) }
+
+	// First request probes (and fails against the dead upstream).
+	if _, err := rt.RoundTrip(newReq()); err == nil || errors.Is(err, errAllUpstreamsDown) {
+		t.Fatalf("first probe error = %v, want dial failure", err)
+	}
+	// Immediate retry is gated: no new upstream attempt within the window.
+	if _, err := rt.RoundTrip(newReq()); !errors.Is(err, errAllUpstreamsDown) {
+		t.Fatalf("gated error = %v, want errAllUpstreamsDown", err)
+	}
+	// After the window, a new probe is admitted (and fails again).
+	time.Sleep(200 * time.Millisecond)
+	if _, err := rt.RoundTrip(newReq()); err == nil || errors.Is(err, errAllUpstreamsDown) {
+		t.Fatalf("probe after window error = %v, want dial failure", err)
+	}
+}
