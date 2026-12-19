@@ -196,7 +196,7 @@ JSON:
 {"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
 ```
 
-Rules: entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected. An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
+Rules: the file must contain exactly one YAML/JSON document (trailing documents after `---` are rejected); entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected. An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
 
 ---
 
@@ -306,7 +306,7 @@ routes:
 
 Any violation fails `--check-config` and startup:
 
-- **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`.
+- **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`; files must contain exactly one YAML document (a second document after `---` is rejected).
 - **Server:** non-empty listener; non-negative limits/durations; `shutdown_timeout > 0`, `read_header_timeout > 0`; request ID header rules.
 - **Admin:** listener must parse as `host:port`; `pprof_enabled` requires a non-empty listener.
 - **Logging:** sample rate in `[0,1]`.

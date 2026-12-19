@@ -1,18 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lochgeo/gorp/internal/config"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/lochgeo/gorp/internal/config"
 )
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 func testTimeoutConfig() *config.Config {
 	return &config.Config{Server: config.ServerConfig{
@@ -28,7 +34,8 @@ func TestServerTimeoutHelpers(t *testing.T) {
 	cfg := testTimeoutConfig()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 
-	proxy := proxyHTTPServer(cfg, handler)
+	logger := discardLogger()
+	proxy := proxyHTTPServer(cfg, handler, logger)
 	if proxy.ReadTimeout != 300*time.Millisecond || proxy.WriteTimeout != 11*time.Second {
 		t.Fatalf("proxy read/write timeouts = %v/%v", proxy.ReadTimeout, proxy.WriteTimeout)
 	}
@@ -40,8 +47,8 @@ func TestServerTimeoutHelpers(t *testing.T) {
 	}
 
 	for name, srv := range map[string]*http.Server{
-		"admin":   adminHTTPServer(cfg, handler),
-		"metrics": metricsHTTPServer(cfg, handler),
+		"admin":   adminHTTPServer(cfg, handler, logger),
+		"metrics": metricsHTTPServer(cfg, handler, logger),
 	} {
 		if srv.ReadHeaderTimeout != 3*time.Second || srv.IdleTimeout != 7*time.Second {
 			t.Fatalf("%s header/idle timeouts = %v/%v, want configured 3s/7s", name, srv.ReadHeaderTimeout, srv.IdleTimeout)
@@ -51,7 +58,7 @@ func TestServerTimeoutHelpers(t *testing.T) {
 	// Unset (0) read/write timeouts stay disabled.
 	cfg.Server.ReadTimeout.Duration = 0
 	cfg.Server.WriteTimeout.Duration = 0
-	proxy = proxyHTTPServer(cfg, handler)
+	proxy = proxyHTTPServer(cfg, handler, logger)
 	if proxy.ReadTimeout != 0 || proxy.WriteTimeout != 0 {
 		t.Fatalf("zero config should disable proxy read/write timeouts, got %v/%v", proxy.ReadTimeout, proxy.WriteTimeout)
 	}
@@ -67,7 +74,7 @@ func TestSlowTrickleBodyCutOffByReadTimeout(t *testing.T) {
 			_, _ = io.WriteString(w, "ok")
 		}
 	})
-	srv := proxyHTTPServer(cfg, handler)
+	srv := proxyHTTPServer(cfg, handler, discardLogger())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -304,5 +311,44 @@ func TestShutdownServersBoundedByDeadline(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("in-flight proxy request did not complete after release")
+	}
+}
+
+func TestServerErrorLogUsesStructuredLogger(t *testing.T) {
+	cfg := testTimeoutConfig()
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	servers := map[string]*http.Server{
+		"proxy":   proxyHTTPServer(cfg, handler, logger),
+		"admin":   adminHTTPServer(cfg, handler, logger),
+		"metrics": metricsHTTPServer(cfg, handler, logger),
+	}
+	for name, srv := range servers {
+		if srv.ErrorLog == nil {
+			t.Fatalf("%s server ErrorLog is nil", name)
+		}
+		buf.Reset()
+		srv.ErrorLog.Printf("synthetic %s failure", name)
+		var record map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+			t.Fatalf("%s ErrorLog output is not structured JSON: %v (output %q)", name, err, buf.String())
+		}
+		if record["level"] != "WARN" {
+			t.Fatalf("%s ErrorLog level = %v, want WARN", name, record["level"])
+		}
+		msg, _ := record["msg"].(string)
+		if !strings.Contains(msg, "synthetic "+name+" failure") {
+			t.Fatalf("%s ErrorLog msg = %q, want synthetic failure text", name, msg)
+		}
+	}
+
+	// WARN-level records are filtered out when the handler's minimum level is ERROR.
+	var quiet bytes.Buffer
+	errorOnly := slog.New(slog.NewJSONHandler(&quiet, &slog.HandlerOptions{Level: slog.LevelError}))
+	proxyHTTPServer(cfg, handler, errorOnly).ErrorLog.Printf("should be suppressed")
+	if quiet.Len() != 0 {
+		t.Fatalf("WARN-level server error log was emitted to an ERROR-level handler: %q", quiet.String())
 	}
 }
