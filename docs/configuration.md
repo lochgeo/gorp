@@ -136,9 +136,11 @@ Token size guidance: typical RSA/ECDSA/EdDSA compact tokens are well under 2 KB;
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `allowlist_file` | string | `""` (allowlist disabled) | Path to YAML/JSON inbound header allowlist. Relative to the config file directory. If set, only listed client headers pass upstream. |
+| `allowlist_file` | string | `""` (allowlist disabled / pass-through) | Path to YAML/JSON inbound header allowlist. Relative to the config file directory. If set, only listed client headers pass upstream. When empty, global pass-through mode is active and Gorp logs a startup/reload warning recommending an allowlist for production. |
 | `identity` | object | defaults below | Names of injected identity headers and optional extra claim mappings. |
 | `response_headers` | object | empty | Response header strip/set hygiene applied by the proxy handler. |
+
+When `headers.allowlist_file` is not configured (and `GORP_HEADERS_ALLOWLIST_FILE` is unset), non-reserved client headers pass through upstream and Gorp emits one `WARN` log per successful state build (`"headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"`). Forwarding does not change; configure an allowlist for production. A future major release is planned to require either `headers.allowlist_file` or an explicit permissive opt-in (e.g. `headers.mode: passthrough`); see [Headers](headers.md#default-behavior-no-allowlist-configured).
 
 ### `headers.identity`
 

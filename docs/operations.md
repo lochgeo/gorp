@@ -23,6 +23,7 @@ gorp --version                                 # print version, commit, build da
 2. Build the initial `app.State`:
    - create `JWKSManager` and fetch every issuer's JWKS (sequential, overall 10s window, per-fetch `refresh_timeout`)
    - build verifier policies, proxy handler, and route transports
+   - if `headers.allowlist_file` is not configured, log a warning that non-reserved client headers are forwarded in pass-through mode and recommend an allowlist for production (the same warning is emitted on each successful reload)
    - start the background JWKS refresh loop (15s ticker)
 3. Bind proxy, metrics, and optional admin listeners.
 4. Start the config file watcher and signal handlers.

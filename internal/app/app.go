@@ -117,6 +117,12 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 	if err != nil {
 		return nil, err
 	}
+	if !cfg.HeaderAllowlistConfigured {
+		a.logger.Warn(
+			"headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production",
+			"generation", generation,
+		)
+	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	go mgr.Run(bgCtx, 15*time.Second)
 	return &State{

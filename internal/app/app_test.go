@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,6 +149,86 @@ func (e *testEnv) token(t *testing.T) string {
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestPassThroughHeaderModeWarning(t *testing.T) {
+	env := newTestEnv(t)
+	noAllowlist := func(version string) string {
+		return strings.Replace(env.configYAML(version, time.Second), "  allowlist_file: \"allowlist.yaml\"\n", "", 1)
+	}
+	if err := os.WriteFile(env.configPath, []byte(noAllowlist("v1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	a, err := New(env.configPath, "testver", "commit1", "date1", logger, metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	const warning = "headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"
+	if got := strings.Count(logs.String(), warning); got != 1 {
+		t.Fatalf("pass-through warning count after startup = %d, want 1\n%s", got, logs.String())
+	}
+
+	// A successful reload with an allowlist configured must not warn.
+	env.writeConfig(t, "v2", time.Second)
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload with allowlist: %v", err)
+	}
+	if got := strings.Count(logs.String(), warning); got != 1 {
+		t.Fatalf("pass-through warning count after allowlist reload = %d, want 1\n%s", got, logs.String())
+	}
+
+	// Removing the allowlist warns again on the next successful state build.
+	if err := os.WriteFile(env.configPath, []byte(noAllowlist("v3")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload without allowlist: %v", err)
+	}
+	if got := strings.Count(logs.String(), warning); got != 2 {
+		t.Fatalf("pass-through warning count after pass-through reload = %d, want 2\n%s", got, logs.String())
+	}
+
+	// A failed reload does not build a state and must not warn.
+	if err := os.WriteFile(env.configPath, []byte("not: [valid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err == nil {
+		t.Fatal("expected invalid reload error")
+	}
+	if got := strings.Count(logs.String(), warning); got != 2 {
+		t.Fatalf("pass-through warning count after failed reload = %d, want 2\n%s", got, logs.String())
+	}
+}
+
+func TestAllowlistConfiguredDoesNotWarnPassThrough(t *testing.T) {
+	env := newTestEnv(t)
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	if _, err := New(env.configPath, "testver", "commit1", "date1", logger, metrics.New("testver")); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if strings.Contains(logs.String(), "headers.allowlist_file not configured") {
+		t.Fatalf("unexpected pass-through warning with allowlist configured:\n%s", logs.String())
+	}
 }
 
 func TestAppReloadDrainAdminAndProxy(t *testing.T) {
