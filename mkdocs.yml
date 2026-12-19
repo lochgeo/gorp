@@ -61,6 +61,7 @@ nav:
       - Troubleshooting: troubleshooting.md
   - Performance:
       - Performance and sizing: performance.md
+      - What's coming in v0.2: roadmap.md
       - Comparing with other proxies: comparison.md
       - Verified-token cache evaluation: verified-token-cache-evaluation.md
   - Recipes:

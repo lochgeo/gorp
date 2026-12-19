@@ -51,7 +51,7 @@ Full multi-page documentation lives in [`docs/`](docs/README.md):
 
 - [Getting started](docs/getting-started.md), [Architecture](docs/architecture.md), [Configuration reference](docs/configuration.md)
 - [Authentication](docs/authentication.md), [Headers](docs/headers.md), [Routing and resilience](docs/routing-and-resilience.md)
-- [Operations](docs/operations.md), [Kubernetes](docs/kubernetes.md), [Performance and sizing](docs/performance.md), [Comparing Gorp with other reverse proxies](docs/comparison.md), [Troubleshooting](docs/troubleshooting.md)
+- [Operations](docs/operations.md), [Kubernetes](docs/kubernetes.md), [Performance and sizing](docs/performance.md), [What's coming in v0.2](docs/roadmap.md), [Comparing Gorp with other reverse proxies](docs/comparison.md), [Troubleshooting](docs/troubleshooting.md)
 - [Enterprise recipes](docs/enterprise-recipes.md) with validated example configs in [`docs/examples/`](docs/examples/)
 
 ## Build and test
