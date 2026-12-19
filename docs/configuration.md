@@ -47,6 +47,7 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 Notes:
 
 - `max_url_length` is checked against the raw request target (`RequestURI`, including query string) before auth.
+- Request paths containing `.` or `..` segments in the decoded path (after one round of percent-decoding, split on `/` or `\`, ignoring any `;` path-parameter suffix) are rejected before route matching with `400 {"error":"bad_request","reason":"dot_segment"}` and never reach an upstream. This covers encoded forms such as `%2e%2e/`, `%2e%2e%2f`, `..%2f`, `..;/`, and `%5c`; filenames containing dots (for example `/files/report..pdf`) are unaffected.
 - `server.rate_limit_per_second` + `server.burst` add an optional per-IP token bucket **before authentication** (`429`, `Retry-After: 1`, `reason: rate_limited`). It keys on the direct TCP peer IP from `RemoteAddr`, not `X-Forwarded-For`; when Gorp sits behind a load balancer/ingress, all clients may share the ingress IP, so place coarse or per-client limits at the ingress/L4 layer as well and size the Gorp limiter accordingly. The in-memory bucket map is bounded to 65,536 entries with a 10-minute idle sweep and oldest-entry eviction.
 - URL/body length rejections happen before concurrency slots are taken. `Content-Length` overflow is rejected before auth; chunked body overflow is detected while proxying and mapped to `413`.
 - Global/per-route concurrency limits cover the proxy handler only; `/health/live`, `/health/ready`, metrics, and admin endpoints are separate and stay responsive under load.
