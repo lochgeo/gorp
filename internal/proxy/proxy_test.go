@@ -1083,3 +1083,39 @@ func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
 		t.Fatalf("dead upstream body = %v", body)
 	}
 }
+
+func TestProxyRouteMetricsExposition(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	m := metrics.New("test")
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{{Path: "/api", Upstream: upstream.server.URL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := doProxyRequest(t, h, http.MethodGet, "/api/echo", nil); rec.Code != http.StatusOK {
+		t.Fatalf("route request status = %d", rec.Code)
+	}
+	if rec := doProxyRequest(t, h, http.MethodGet, "/nope", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("unmatched request status = %d", rec.Code)
+	}
+
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`gorp_http_requests_total{method="GET",route="/api",status="200"} 1`,
+		`gorp_http_request_duration_seconds_count{route="/api"} 1`,
+		`gorp_http_response_bytes_total{route="/api"}`,
+		`gorp_inflight_requests{route="/api"} 0`,
+		`gorp_upstream_request_duration_seconds_count{route="/api"} 1`,
+		`gorp_http_requests_total{method="GET",route="unmatched",status="404"} 1`,
+		`gorp_http_request_duration_seconds_count{route="unmatched"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q\n%s", want, body)
+		}
+	}
+}
