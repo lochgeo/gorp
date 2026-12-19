@@ -196,7 +196,7 @@ Metrics are exposed at `/metrics` on the metrics listener. Before scraping, Gorp
 | `gorp_inflight_requests` | gauge | `route` | Current in-flight proxy requests per route |
 | `gorp_inflight_requests_global` | gauge | — | Current in-flight proxy requests globally |
 | `gorp_auth_failures_total` | counter | `issuer`, `alg`, `reason` | Authentication/authorization failures (issuer/alg may be empty when unknown yet) |
-| `gorp_requests_rejected_total` | counter | `route`, `reason` | Pre-proxy rejections: `overloaded`, `body_too_large`, `uri_too_long` |
+| `gorp_requests_rejected_total` | counter | `route`, `reason` | Pre-proxy rejections: `overloaded`, `rate_limited`, `body_too_large`, `uri_too_long` |
 | `gorp_jwks_refreshes_total` | counter | `issuer`, `result` | JWKS refresh attempts: `success`, `not_modified`, `error` |
 | `gorp_jwks_cached_keys` | gauge | `issuer` | Public keys currently cached for an issuer |
 | `gorp_jwks_age_seconds` | gauge | `issuer` | Seconds since that issuer's last successful JWKS refresh |

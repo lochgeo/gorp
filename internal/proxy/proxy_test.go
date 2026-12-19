@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,20 @@ import (
 	"github.com/lochgeo/gorp/internal/config"
 	"github.com/lochgeo/gorp/internal/metrics"
 )
+
+type countingVerifier struct {
+	calls    atomic.Int32
+	identity *auth.Identity
+	err      error
+}
+
+func (c *countingVerifier) Verify(_ context.Context, _ string) (*auth.Identity, error) {
+	c.calls.Add(1)
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.identity, nil
+}
 
 type stubVerifier struct {
 	identities map[string]*auth.Identity
@@ -95,7 +111,13 @@ func newProxyForConfig(t *testing.T, cfg *config.Config, verifier TokenVerifier)
 
 func doProxyRequest(t *testing.T, h http.Handler, method, target string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doProxyRequestFrom(t, h, "192.0.2.1:1234", method, target, headers)
+}
+
+func doProxyRequestFrom(t *testing.T, h http.Handler, remoteAddr, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(method, target, nil)
+	req.RemoteAddr = remoteAddr
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -762,6 +784,110 @@ func TestIdentityHeaderCustomizationAndExtraClaims(t *testing.T) {
 	}
 }
 
+func TestPerIPRateLimiting(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &countingVerifier{identity: &auth.Identity{
+		Subject: "lochan", Issuer: "http://localhost:9001",
+		Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+		TokenExpiry: time.Now().Add(time.Minute), Algorithm: "PS256",
+	}}
+	cfg := &config.Config{
+		Server: config.ServerConfig{RateLimitPerSecond: 2, Burst: 2},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL}},
+	}
+	m := metrics.New("test")
+	h, err := New(cfg, verifier, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	h.rateLimiter.now = func() time.Time { return now }
+	headers := map[string]string{"Authorization": "Bearer valid-token"}
+	ipA := "203.0.113.10:40000"
+	ipB := "203.0.113.11:40000"
+
+	// Burst of two passes for IP A and reaches the verifier.
+	for i := 0; i < 2; i++ {
+		rec := doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("burst request %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if verifier.calls.Load() != 2 {
+		t.Fatalf("verifier calls after burst = %d, want 2", verifier.calls.Load())
+	}
+
+	// Sustained over-limit from IP A is rejected pre-auth with 429.
+	rec := doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-limit status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+	}
+	if decodeJSONMap(t, rec)["reason"] != "rate_limited" {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+	if verifier.calls.Load() != 2 {
+		t.Fatalf("verifier was called for rate-limited request: calls=%d", verifier.calls.Load())
+	}
+
+	// Another IP is unaffected.
+	rec = doProxyRequestFrom(t, h, ipB, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("other IP status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if verifier.calls.Load() != 3 {
+		t.Fatalf("verifier calls after other IP = %d, want 3", verifier.calls.Load())
+	}
+
+	// Tokens refill over time: 500ms at 2/s yields one token for IP A.
+	now = now.Add(500 * time.Millisecond)
+	rec = doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refilled request status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if verifier.calls.Load() != 4 {
+		t.Fatalf("verifier calls after refill = %d, want 4", verifier.calls.Load())
+	}
+	rec = doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("post-refill over-limit status=%d", rec.Code)
+	}
+
+	// Rejections are visible in metrics.
+	metricsRec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metricsRec.Body.String(), `gorp_requests_rejected_total{reason="rate_limited",route="/"} 2`) {
+		t.Fatalf("missing rate_limited metric:\n%s", metricsRec.Body.String())
+	}
+}
+
+func TestIPRateLimiterBoundedMapAndSweep(t *testing.T) {
+	now := time.Now()
+	l := newIPRateLimiter(10, 1, 3, func() time.Time { return now })
+	l.sweepInterval = time.Minute
+	l.idleTTL = 10 * time.Minute
+
+	for i := 0; i < 20; i++ {
+		l.allow(fmt.Sprintf("198.51.100.%d", i))
+		if len(l.entries) > 3 {
+			t.Fatalf("bucket map grew beyond cap: %d", len(l.entries))
+		}
+	}
+	if len(l.entries) != 3 {
+		t.Fatalf("entries = %d, want 3", len(l.entries))
+	}
+
+	// After the idle TTL + sweep interval, old buckets are swept.
+	now = now.Add(11 * time.Minute)
+	l.allow("203.0.113.1")
+	if len(l.entries) != 1 {
+		t.Fatalf("entries after sweep = %d, want 1", len(l.entries))
+	}
+}
+
 func TestForwardAuthorizationOption(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()
@@ -1151,6 +1277,119 @@ func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
 	body = decodeJSONMap(t, rec)
 	if body["error"] != "bad_gateway" {
 		t.Fatalf("dead upstream body = %v", body)
+	}
+}
+
+func TestInflightAdmissionBoundaryAndStress(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{MaxInFlight: 3},
+		Routes: []config.RouteConfig{{
+			Path: "/", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false), MaxInFlight: 2,
+		}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	route := &h.routes[0]
+
+	for i := 0; i < 3; i++ {
+		if !h.acquireGlobal() {
+			t.Fatalf("global acquire %d unexpectedly rejected", i)
+		}
+	}
+	if h.acquireGlobal() {
+		t.Fatal("global acquire succeeded above max")
+	}
+	if got := h.globalInflight.Load(); got != 3 {
+		t.Fatalf("global counter after rejected acquire = %d, want 3", got)
+	}
+	h.releaseGlobal()
+	if !h.acquireGlobal() {
+		t.Fatal("global acquire after release failed")
+	}
+	for i := 0; i < 3; i++ {
+		h.releaseGlobal()
+	}
+	if got := h.globalInflight.Load(); got != 0 {
+		t.Fatalf("global counter after releases = %d, want 0", got)
+	}
+
+	for i := 0; i < 2; i++ {
+		if !route.acquireInflight() {
+			t.Fatalf("route acquire %d unexpectedly rejected", i)
+		}
+	}
+	if route.acquireInflight() {
+		t.Fatal("route acquire succeeded above max")
+	}
+	if got := route.inflight.Load(); got != 2 {
+		t.Fatalf("route counter after rejected acquire = %d, want 2", got)
+	}
+	route.releaseInflight()
+	if !route.acquireInflight() {
+		t.Fatal("route acquire after release failed")
+	}
+	route.releaseInflight()
+	route.releaseInflight()
+	if got := route.inflight.Load(); got != 0 {
+		t.Fatalf("route counter after releases = %d, want 0", got)
+	}
+
+	const workers = 32
+	const iterations = 1000
+	var (
+		wg       sync.WaitGroup
+		current  atomic.Int64
+		maxSeen  atomic.Int64
+		admitted atomic.Int64
+		rejected atomic.Int64
+		negative atomic.Bool
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				if !h.acquireGlobal() {
+					rejected.Add(1)
+					continue
+				}
+				if !route.acquireInflight() {
+					h.releaseGlobal()
+					rejected.Add(1)
+					continue
+				}
+				n := current.Add(1)
+				for {
+					seen := maxSeen.Load()
+					if n <= seen || maxSeen.CompareAndSwap(seen, n) {
+						break
+					}
+				}
+				admitted.Add(1)
+				runtime.Gosched()
+				if current.Add(-1) < 0 {
+					negative.Store(true)
+				}
+				route.releaseInflight()
+				h.releaseGlobal()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if negative.Load() {
+		t.Fatal("concurrent admitted counter went negative")
+	}
+	if got := maxSeen.Load(); got > 2 {
+		t.Fatalf("max concurrent admitted = %d, want <= 2", got)
+	}
+	if admitted.Load() == 0 || rejected.Load() == 0 {
+		t.Fatalf("stress test did not exercise both outcomes: admitted=%d rejected=%d", admitted.Load(), rejected.Load())
+	}
+	if got := h.globalInflight.Load(); got != 0 {
+		t.Fatalf("global counter leaked: %d", got)
+	}
+	if got := route.inflight.Load(); got != 0 {
+		t.Fatalf("route counter leaked: %d", got)
 	}
 }
 
