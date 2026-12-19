@@ -25,6 +25,7 @@ This documentation describes the configuration and behavior of the Gorp code in 
 | [Operations](operations.md) | Process lifecycle, hot reload, graceful drain, health/admin endpoints, metrics reference, logging, security operations |
 | [Kubernetes](kubernetes.md) | Reference manifests, probes, termination flow, ConfigMap reloads, scaling, network policy, zero-downtime checklist |
 | [Performance and sizing](performance.md) | Measured CPU/latency data, capacity planning, Kubernetes sizing math, tuning guidance, benchmark methodology and regression tracking |
+| [Verified-token cache evaluation](verified-token-cache-evaluation.md) | Profile evidence, hit-rate/memory model, security trade-offs, and the v0.1 no-go decision for caching verification results |
 | [Troubleshooting](troubleshooting.md) | Failure reasons, status codes, startup errors, JWKS issues, reload problems, performance diagnosis |
 | [Enterprise recipes](enterprise-recipes.md) | Index and selection guide for the recipe library |
 | [Banking: tiered access](recipes/banking-tiered-access.md) | Separation of read/write payment routes, scopes, strict headers, idempotency keys, auditability |
