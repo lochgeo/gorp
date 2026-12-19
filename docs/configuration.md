@@ -199,6 +199,7 @@ Rules: entries must be valid HTTP header names; names are canonicalized and dedu
 | `algorithms` | list of strings | (required) | Non-empty unique supported algorithms allowed for this issuer; must be a subset of `token.algorithms`. |
 | `refresh_interval` | duration | `0s` → effective `5m` | Background refresh period (TTL) when the JWKS response has no positive `Cache-Control: max-age`. Must be ≥ 0. |
 | `refresh_timeout` | duration | `0s` → effective `5s` | Per-fetch timeout for JWKS HTTP requests. Must be ≥ 0. |
+| `max_key_age` | duration | `0s` (unbounded) | Optional cap on how long cached keys may be trusted after the last successful refresh (`now - lastSuccess`). When exceeded, keys fail closed: token lookup returns `401 unknown_kid` and readiness/admin status report not ready (`503 jwks_unavailable`) until a successful refresh. Must be ≥ 0. Recommended finite value: e.g. 24h–7d depending on refresh interval and token lifetime; bounds revoked-key staleness during JWKS outages. |
 
 Example with two issuers:
 

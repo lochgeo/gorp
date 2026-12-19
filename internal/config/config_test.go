@@ -462,6 +462,23 @@ func TestForwardAuthorizationConfig(t *testing.T) {
 	}
 }
 
+func TestIssuerMaxKeyAgeConfig(t *testing.T) {
+	content := strings.Replace(validYAML,
+		"    algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87]\nroutes:",
+		"    algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87]\n    max_key_age: 24h\nroutes:", 1)
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Issuers[0].MaxKeyAge.Duration != 24*time.Hour {
+		t.Fatalf("max_key_age = %v, want 24h", cfg.Issuers[0].MaxKeyAge.Duration)
+	}
+	bad := strings.Replace(content, "    max_key_age: 24h", "    max_key_age: -1s", 1)
+	if _, err := Load(writeTempConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "max_key_age") {
+		t.Fatalf("expected negative max_key_age error, got %v", err)
+	}
+}
+
 func TestRouteAllowedIssuerMustBeConfigured(t *testing.T) {
 	content := strings.Replace(validYAML, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    allowed_issuers: [\"http://unknown-issuer\"]", 1)
 	_, err := Load(writeTempConfig(t, content))

@@ -180,6 +180,7 @@ type IssuerSpec struct {
 	JWKSURL         string
 	RefreshInterval time.Duration
 	RefreshTimeout  time.Duration
+	MaxKeyAge       time.Duration
 }
 
 // PreparedKey holds a JWK plus precomputed algorithm validation results.
@@ -237,6 +238,8 @@ type IssuerJWKS struct {
 	opts    JWKSOptions
 	metrics *metrics.Metrics
 
+	maxKeyAge time.Duration
+
 	refreshMu sync.Mutex
 
 	mu          sync.RWMutex
@@ -260,24 +263,41 @@ func NewIssuerJWKS(spec IssuerSpec, source JWKSSource, opts JWKSOptions, m *metr
 	if spec.RefreshTimeout > 0 {
 		opts.FetchTimeout = spec.RefreshTimeout
 	}
+	maxKeyAge := spec.MaxKeyAge
+	if maxKeyAge < 0 {
+		maxKeyAge = 0
+	}
 	return &IssuerJWKS{
-		issuer:  spec.Issuer,
-		jwksURL: spec.JWKSURL,
-		source:  source,
-		opts:    opts.withDefaults(),
-		metrics: m,
-		keys:    make(map[string]PreparedKey),
+		issuer:    spec.Issuer,
+		jwksURL:   spec.JWKSURL,
+		source:    source,
+		opts:      opts.withDefaults(),
+		metrics:   m,
+		maxKeyAge: maxKeyAge,
+		keys:      make(map[string]PreparedKey),
 	}
 }
 
 // Issuer returns the issuer string.
 func (c *IssuerJWKS) Issuer() string { return c.issuer }
 
-// Ready reports whether this issuer has a loaded JWKS.
+// Ready reports whether this issuer has a loaded, non-stale JWKS.
 func (c *IssuerJWKS) Ready() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.loaded
+	return c.usableLocked(c.opts.Now())
+}
+
+// usableLocked reports whether cached keys may be used at now. A configured
+// maxKeyAge fails closed once the last successful refresh is too old.
+func (c *IssuerJWKS) usableLocked(now time.Time) bool {
+	if !c.loaded {
+		return false
+	}
+	if c.maxKeyAge > 0 && now.Sub(c.lastSuccess) > c.maxKeyAge {
+		return false
+	}
+	return true
 }
 
 // LastError returns the most recent refresh error, if any.
@@ -448,8 +468,15 @@ func (c *IssuerJWKS) refreshOnUnknownKid(ctx context.Context) error {
 }
 
 // Lookup returns the prepared cached key for kid, refreshing once on an unknown kid.
+// When maxKeyAge is configured and the cache is stale, lookups fail closed as
+// unknown until a successful refresh restores the cache.
 func (c *IssuerJWKS) Lookup(ctx context.Context, kid string) (PreparedKey, error) {
+	now := c.opts.Now()
 	c.mu.RLock()
+	if c.loaded && c.maxKeyAge > 0 && now.Sub(c.lastSuccess) > c.maxKeyAge {
+		c.mu.RUnlock()
+		return PreparedKey{}, ErrUnknownKey
+	}
 	key, ok := c.keys[kid]
 	c.mu.RUnlock()
 	if ok {
@@ -457,6 +484,11 @@ func (c *IssuerJWKS) Lookup(ctx context.Context, kid string) (PreparedKey, error
 	}
 	_ = c.refreshOnUnknownKid(ctx)
 	c.mu.RLock()
+	now = c.opts.Now()
+	if c.loaded && c.maxKeyAge > 0 && now.Sub(c.lastSuccess) > c.maxKeyAge {
+		c.mu.RUnlock()
+		return PreparedKey{}, ErrUnknownKey
+	}
 	key, ok = c.keys[kid]
 	c.mu.RUnlock()
 	if !ok {
@@ -473,7 +505,7 @@ func (c *IssuerJWKS) Status() IssuerStatus {
 	st := IssuerStatus{
 		Issuer:     c.issuer,
 		JWKSURL:    c.jwksURL,
-		Ready:      c.loaded,
+		Ready:      c.usableLocked(now),
 		KeyCount:   len(c.keys),
 		ETag:       c.etag != "",
 		LastResult: c.lastResult,

@@ -101,6 +101,7 @@ type IssuerConfig struct {
 	Algorithms      []string `yaml:"algorithms"`
 	RefreshInterval Duration `yaml:"refresh_interval"`
 	RefreshTimeout  Duration `yaml:"refresh_timeout"`
+	MaxKeyAge       Duration `yaml:"max_key_age"`
 }
 
 // RouteConfig configures one proxied route prefix.
@@ -501,6 +502,9 @@ func (c *Config) Validate() error {
 		}
 		if iss.RefreshTimeout.Duration < 0 {
 			return fmt.Errorf("%s.refresh_timeout must not be negative", prefix)
+		}
+		if iss.MaxKeyAge.Duration < 0 {
+			return fmt.Errorf("%s.max_key_age must not be negative", prefix)
 		}
 	}
 

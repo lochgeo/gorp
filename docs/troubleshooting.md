@@ -88,6 +88,7 @@ Notes:
 - Verify DNS, egress firewall/NetworkPolicy, TLS trust (internal CA?), HTTP proxy env vars, and that the URL returns a JSON object with `keys` array of public JWKs.
 - Common rejection reasons in logs: non-public/private key in JWKS, invalid JWK, duplicate `kid`, no keys with `kid`, response > 1 MiB, non-200 status, fetch timeout (`refresh_timeout`, default 5s).
 - `/admin/jwks` shows `ready`, `last_error`, `last_attempt`, `last_success`.
+- If an issuer has `max_key_age` configured and the last successful refresh is older than that cap, cached keys fail closed: requests return `401 unknown_kid` and readiness/admin status show not ready until a successful JWKS refresh restores service.
 - Gorp retries in the background every ~15s; no restart is needed once the issuer is fixed. On Kubernetes, startupProbe must allow enough time or the pod restarts.
 
 **Tokens get `unknown_kid` right after key rotation**
