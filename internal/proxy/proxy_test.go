@@ -1748,10 +1748,10 @@ func TestStripTrustedHeadersUnderscoreVariants(t *testing.T) {
 	h := newProxyForConfig(t, cfg, &stubVerifier{})
 
 	hdr := http.Header{
-		"X_Gorp_Subject":    {"evil"},
-		"x_gorp_subject":    {"evil"},
-		"X-Gorp_Subject":    {"evil"},
-		"X_Gorp_Anything":   {"evil"},
+		"X_Gorp_Subject":      {"evil"},
+		"x_gorp_subject":      {"evil"},
+		"X-Gorp_Subject":      {"evil"},
+		"X_Gorp_Anything":     {"evil"},
 		"Proxy_Authorization": {"evil"},
 		"proxy_authorization": {"evil"},
 		// Variants of the underscore-configured subject name, both directions.
@@ -1762,9 +1762,9 @@ func TestStripTrustedHeadersUnderscoreVariants(t *testing.T) {
 		// Underscore variant of a dash-configured extra-claim header name.
 		"X_Dept_Code": {"evil"},
 		// Unrelated headers are kept, including ones containing underscores.
-		"X-Normal":       {"keep"},
-		"x-normal_lone":  {"keep"},
-		"Content-Type":   {"application/json"},
+		"X-Normal":      {"keep"},
+		"x-normal_lone": {"keep"},
+		"Content-Type":  {"application/json"},
 	}
 	h.stripTrustedHeaders(hdr)
 	for _, gone := range []string{

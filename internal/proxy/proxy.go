@@ -144,25 +144,25 @@ type compiledRoute struct {
 
 // Handler routes and authenticates incoming requests before proxying them upstream.
 type Handler struct {
-	routes               []compiledRoute
-	verifier             TokenVerifier
-	metrics              *metrics.Metrics
-	unmatchedMetrics     *metrics.RouteMetrics
-	logger               *slog.Logger
-	allowedHeaders       map[string]struct{} // global allowlist; nil when disabled
-	rateLimiter          *ipRateLimiter
-	globalMaxInFlight    int64
-	globalInflight       atomic.Int64
-	maxRequestBodyBytes  int64
-	maxURLLength         int
-	requestIDHeader      string
-	identity             identityHeaderNames
-	reservedHeaders      map[string]struct{}
+	routes              []compiledRoute
+	verifier            TokenVerifier
+	metrics             *metrics.Metrics
+	unmatchedMetrics    *metrics.RouteMetrics
+	logger              *slog.Logger
+	allowedHeaders      map[string]struct{} // global allowlist; nil when disabled
+	rateLimiter         *ipRateLimiter
+	globalMaxInFlight   int64
+	globalInflight      atomic.Int64
+	maxRequestBodyBytes int64
+	maxURLLength        int
+	requestIDHeader     string
+	identity            identityHeaderNames
+	reservedHeaders     map[string]struct{}
 	// reservedNormalized holds reserved names lowercased with '_' folded to
 	// '-', so underscore/dash variants (which collide under CGI-style env
 	// normalization at upstreams) are stripped too.
-	reservedNormalized map[string]struct{}
-	extraHeaderNames   map[string]struct{}
+	reservedNormalized   map[string]struct{}
+	extraHeaderNames     map[string]struct{}
 	responseStrip        []string
 	responseSet          []headerKV
 	bufferPool           *copyBufferPool
