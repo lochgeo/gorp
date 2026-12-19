@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -59,6 +60,41 @@ func metricsHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 	}
+}
+
+// namedServer pairs an http.Server with its role for shutdown error messages.
+type namedServer struct {
+	name   string
+	server *http.Server
+}
+
+// shutdownServers drains all non-nil servers concurrently under a single
+// overall deadline. Running the Shutdown calls in parallel keeps a slow proxy
+// drain from consuming the time budget of the metrics and admin servers, while
+// the combined shutdown still respects the shared deadline. It returns the
+// first error in server order, if any.
+func shutdownServers(ctx context.Context, servers ...namedServer) error {
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, ns := range servers {
+		if ns.server == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, ns namedServer) {
+			defer wg.Done()
+			if err := ns.server.Shutdown(ctx); err != nil {
+				errs[i] = fmt.Errorf("shutdown %s server: %w", ns.name, err)
+			}
+		}(i, ns)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -216,16 +252,12 @@ func run() error {
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
-	if err := proxyServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-		shutdownErr = fmt.Errorf("shutdown proxy server: %w", err)
-	}
-	if err := metricsServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-		shutdownErr = fmt.Errorf("shutdown metrics server: %w", err)
-	}
-	if adminServer != nil {
-		if err := adminServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-			shutdownErr = fmt.Errorf("shutdown admin server: %w", err)
-		}
+	if err := shutdownServers(shutdownCtx,
+		namedServer{name: "proxy", server: proxyServer},
+		namedServer{name: "metrics", server: metricsServer},
+		namedServer{name: "admin", server: adminServer},
+	); err != nil && shutdownErr == nil {
+		shutdownErr = err
 	}
 	logger.Info("gorp stopped")
 	return shutdownErr

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -97,5 +99,210 @@ func TestSlowTrickleBodyCutOffByReadTimeout(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler never finished reading the trickled body")
+	}
+}
+
+func startTestHTTPServer(t *testing.T, handler http.Handler) (*http.Server, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv, "http://" + ln.Addr().String()
+}
+
+func TestShutdownServersDrainsConcurrently(t *testing.T) {
+	proxyRelease := make(chan struct{})
+	proxyClosed := false
+	defer func() {
+		if !proxyClosed {
+			close(proxyRelease)
+		}
+	}()
+	otherRelease := make(chan struct{})
+	otherClosed := false
+	defer func() {
+		if !otherClosed {
+			close(otherRelease)
+		}
+	}()
+
+	started := make(chan string, 3)
+	blockingHandler := func(name, body string, release <-chan struct{}) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- name
+			<-release
+			_, _ = io.WriteString(w, body)
+		})
+	}
+	proxy, proxyURL := startTestHTTPServer(t, blockingHandler("proxy", "proxy ok", proxyRelease))
+	metrics, metricsURL := startTestHTTPServer(t, blockingHandler("metrics", "metrics ok", otherRelease))
+	admin, adminURL := startTestHTTPServer(t, blockingHandler("admin", "admin ok", otherRelease))
+	wantBodies := map[string]string{proxyURL: "proxy ok", metricsURL: "metrics ok", adminURL: "admin ok"}
+
+	type result struct {
+		url  string
+		body string
+		err  error
+	}
+	results := make(chan result, 3)
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, url := range []string{proxyURL, metricsURL, adminURL} {
+		go func(url string) {
+			resp, err := client.Get(url)
+			if err != nil {
+				results <- result{url: url, err: err}
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			results <- result{url: url, body: string(body), err: err}
+		}(url)
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight request did not reach handler")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- shutdownServers(ctx,
+			namedServer{name: "proxy", server: proxy},
+			namedServer{name: "metrics", server: metrics},
+			namedServer{name: "admin", server: admin},
+		)
+	}()
+
+	// While the proxy handler is still blocked, metrics and admin must already
+	// be shutting down (listeners closed) because all drains run concurrently.
+	// A sequential shutdown would leave them accepting connections until the
+	// proxy drain completes.
+	waitListenerClosed := func(url string) bool {
+		addr := strings.TrimPrefix(url, "http://")
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+			if err != nil {
+				return true
+			}
+			_ = conn.Close()
+			time.Sleep(5 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitListenerClosed(metricsURL) {
+		t.Fatal("metrics listener stayed open while proxy drain was still in progress")
+	}
+	if !waitListenerClosed(adminURL) {
+		t.Fatal("admin listener stayed open while proxy drain was still in progress")
+	}
+
+	close(proxyRelease)
+	proxyClosed = true
+	close(otherRelease)
+	otherClosed = true
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("shutdownServers returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not complete after releasing in-flight handlers")
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("in-flight request %s failed: %v", res.url, res.err)
+			}
+			if res.body != wantBodies[res.url] {
+				t.Fatalf("request %s body = %q, want %q", res.url, res.body, wantBodies[res.url])
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight request did not complete after shutdown")
+		}
+	}
+}
+
+func TestShutdownServersBoundedByDeadline(t *testing.T) {
+	release := make(chan struct{})
+	closed := false
+	defer func() {
+		if !closed {
+			close(release)
+		}
+	}()
+	proxyStarted := make(chan struct{}, 1)
+	proxy, proxyURL := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyStarted <- struct{}{}
+		<-release
+		_, _ = io.WriteString(w, "proxy done")
+	}))
+	metrics, metricsURL := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "metrics ok")
+	}))
+
+	// Keep one request in flight on the proxy server for the whole shutdown window.
+	proxyResult := make(chan error, 1)
+	go func() {
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get(proxyURL)
+		if err != nil {
+			proxyResult <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		proxyResult <- nil
+	}()
+	select {
+	case <-proxyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy request did not reach handler")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := shutdownServers(ctx,
+		namedServer{name: "proxy", server: proxy},
+		namedServer{name: "metrics", server: metrics},
+		namedServer{name: "admin", server: nil},
+	)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected shutdown error from timed-out proxy drain")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "shutdown proxy server") {
+		t.Fatalf("shutdown error = %v, want proxy context deadline exceeded", err)
+	}
+	if elapsed < 150*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("shutdown elapsed = %v, want bounded by ~200ms deadline", elapsed)
+	}
+
+	// The metrics listener closes even though the proxy drain is still active.
+	metricsClient := &http.Client{Timeout: time.Second}
+	if resp, err := metricsClient.Get(metricsURL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("metrics listener still accepting connections after shutdown")
+	}
+
+	close(release)
+	closed = true
+	select {
+	case err := <-proxyResult:
+		if err != nil {
+			t.Fatalf("in-flight proxy request failed after release: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight proxy request did not complete after release")
 	}
 }
