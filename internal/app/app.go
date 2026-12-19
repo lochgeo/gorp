@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"net/netip"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -123,6 +124,16 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 			"generation", generation,
 		)
 	}
+	for _, iss := range cfg.Issuers {
+		if isPlaintextNonLoopbackURL(iss.JWKSURL) {
+			a.logger.Warn(
+				"issuer JWKS URL uses plaintext http with a non-loopback host; use https for remote JWKS endpoints",
+				"issuer", iss.Issuer,
+				"jwks_url", redactedURL(iss.JWKSURL),
+				"generation", generation,
+			)
+		}
+	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	go mgr.Run(bgCtx, 15*time.Second)
 	return &State{
@@ -134,6 +145,33 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		LoadedAt:   time.Now().UTC(),
 		cancel:     bgCancel,
 	}, nil
+}
+
+// isPlaintextNonLoopbackURL reports whether raw is an http URL whose host is
+// not loopback (IP literal or localhost name), where on-path attackers could
+// substitute signing keys.
+func isPlaintextNonLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		// A non-IP hostname cannot be proven loopback.
+		return true
+	}
+	return !addr.Unmap().IsLoopback()
+}
+
+func redactedURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return u.Redacted()
+	}
+	return raw
 }
 
 func formatFetchErrors(errs map[string]error) string {
