@@ -88,6 +88,7 @@ type LoggingConfig struct {
 // TokenConfig configures token verification limits and the global algorithm allowlist.
 type TokenConfig struct {
 	ClockSkew    Duration `yaml:"clock_skew"`
+	MaxLifetime  Duration `yaml:"max_lifetime"`
 	MaxSizeBytes int      `yaml:"max_size_bytes"`
 	Algorithms   []string `yaml:"algorithms"`
 }
@@ -443,6 +444,9 @@ func (c *Config) Validate() error {
 
 	if c.Token.ClockSkew.Duration < 0 {
 		return fmt.Errorf("token.clock_skew must not be negative")
+	}
+	if c.Token.MaxLifetime.Duration < 0 {
+		return fmt.Errorf("token.max_lifetime must not be negative")
 	}
 	if c.Token.MaxSizeBytes <= 0 {
 		return fmt.Errorf("token.max_size_bytes must be positive")

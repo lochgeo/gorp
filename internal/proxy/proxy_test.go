@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1030,6 +1032,74 @@ func TestUpstreamAndRequestTimeouts(t *testing.T) {
 	})
 }
 
+func TestUpstreamErrorLoggingRateLimited(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	m := metrics.New("test")
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{{Path: "/", Upstream: deadURL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, m, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := h.routes[0].errorLogLimiter
+	now := time.Now()
+	limiter.window = 10 * time.Second
+	limiter.now = func() time.Time { return now }
+
+	for i := 0; i < 5; i++ {
+		rec := doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("request %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 warning line for 5 errors in window, got %d:\n%s", len(lines), buf.String())
+	}
+	var first map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first["msg"] != "upstream proxy error" || first["route"] != "/" {
+		t.Fatalf("unexpected warning line: %v", first)
+	}
+	if _, ok := first["suppressed"]; ok {
+		t.Fatalf("first warning should not have suppressed count: %v", first)
+	}
+
+	// After the window, the next error logs again and accounts for the 4
+	// suppressed errors since the previous line.
+	now = now.Add(11 * time.Second)
+	rec := doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("post-window status=%d", rec.Code)
+	}
+	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 warning lines after window, got %d:\n%s", len(lines), buf.String())
+	}
+	var second map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if second["suppressed"] != float64(4) {
+		t.Fatalf("suppressed = %v, want 4", second["suppressed"])
+	}
+
+	// Metrics and client-visible statuses are unaffected by log rate limiting.
+	rec = httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), `gorp_upstream_errors_total{route="/"} 6`) {
+		t.Fatalf("metrics count mismatch:\n%s", rec.Body.String())
+	}
+}
+
 func TestAccessLogSampling(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()
@@ -1144,5 +1214,127 @@ func TestPruneHeadersCanonicalAndNonCanonical(t *testing.T) {
 	}
 	if len(hdr) != 2 {
 		t.Fatalf("unexpected remaining headers: %v", hdr)
+	}
+}
+
+func TestCopyBufferPool(t *testing.T) {
+	var nilPool *copyBufferPool
+	if got := len(nilPool.Get()); got != proxyCopyBufferSize {
+		t.Fatalf("nil pool Get len = %d, want %d", got, proxyCopyBufferSize)
+	}
+	nilPool.Put(make([]byte, proxyCopyBufferSize))
+
+	p := newCopyBufferPool()
+	buf := p.Get()
+	if len(buf) != proxyCopyBufferSize || cap(buf) != proxyCopyBufferSize {
+		t.Fatalf("Get returned len=%d cap=%d, want %d", len(buf), cap(buf), proxyCopyBufferSize)
+	}
+	p.Put(buf[:proxyCopyBufferSize-1])
+	p.Put(buf)
+	if got := len(p.Get()); got != proxyCopyBufferSize {
+		t.Fatalf("pooled Get len = %d, want %d", got, proxyCopyBufferSize)
+	}
+}
+
+func TestReverseProxyUsesBufferPool(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdef", 8192)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/a", Upstream: upstream.URL, Auth: boolPtr(false)},
+		{Path: "/b", Upstream: upstream.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	if h.bufferPool == nil {
+		t.Fatal("handler bufferPool is nil")
+	}
+	for i := range h.routes {
+		if h.routes[i].proxy.BufferPool != h.bufferPool {
+			t.Fatalf("route %d ReverseProxy.BufferPool not wired to handler pool", i)
+		}
+	}
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/a", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if rec.Body.String() != payload {
+		t.Fatalf("body length = %d, want %d", rec.Body.Len(), len(payload))
+	}
+}
+
+func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: two\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/events", Upstream: upstream.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	firstLine := make(chan string, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			firstErr <- err
+			return
+		}
+		firstLine <- line
+	}()
+	select {
+	case line := <-firstLine:
+		if line != "data: one\n" {
+			t.Fatalf("first event line = %q", line)
+		}
+	case err := <-firstErr:
+		t.Fatalf("read first event: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("first SSE event was not flushed through proxy")
+	}
+
+	unblock()
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rest), "data: two") {
+		t.Fatalf("second SSE event missing: %q", string(rest))
 	}
 }

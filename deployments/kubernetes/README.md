@@ -12,6 +12,20 @@
 kubectl apply -f gorp.yaml
 ```
 
+## Hardening checklist
+
+- [x] Non-root UID/GID `65532` with `runAsNonRoot: true`
+- [x] Read-only root filesystem, `allowPrivilegeEscalation: false`, all capabilities dropped
+- [x] `seccompProfile.type: RuntimeDefault` on the pod security context
+- [x] `automountServiceAccountToken: false` (Gorp needs no Kubernetes API access)
+- [x] Admin listener on `127.0.0.1:9091` only; pprof disabled by default
+- [x] Startup/readiness/liveness probes wired to the correct health endpoints
+- [x] `preStop` + `drain_delay` + `terminationGracePeriodSeconds` aligned for zero-downtime termination
+- [x] Pod anti-affinity, topology spread, and PodDisruptionBudget (`minAvailable: 1`)
+- [ ] Restrict ingress/egress with the NetworkPolicy example: see [`networkpolicy.yaml.example`](networkpolicy.yaml.example) (proxy port 8080 from the ingress namespace, metrics port 9090 from the monitoring namespace, DNS egress, upstream egress, and HTTPS egress for issuer JWKS; tighten HTTPS CIDRs or use an FQDN-aware egress gateway in production)
+
+The NetworkPolicy example is a separate `.example` file so `kubectl apply -f gorp.yaml` does not create it implicitly; review and rename/copy it to `networkpolicy.yaml` before applying.
+
 ## Lifecycle behavior
 
 - **Startup probe:** `GET /health/ready` returns 200 only after every configured issuer's JWKS has been fetched. While JWKS is unavailable it returns 503 with `{"status":"not_ready","reason":"jwks_unavailable"}`.
