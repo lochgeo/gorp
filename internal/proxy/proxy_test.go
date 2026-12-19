@@ -1731,3 +1731,60 @@ func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
 		t.Fatalf("second SSE event missing: %q", string(rest))
 	}
 }
+
+func TestDotSegmentPathsRejected(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/api", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+		{Path: "/files", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+		{Path: "/v1.2", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+
+	// Bare handler: encoded and plain dot segments never reach the upstream.
+	rejected := []string{
+		"/api/../admin",
+		"/api/./admin",
+		"/api/%2e%2e/admin",
+		"/api/%2e%2e%2fadmin",
+		"/api/..%2fadmin",
+		"/api/..;/admin",
+		"/api/%2e%2e%5cadmin",
+		"/api/..\\admin",
+	}
+	for _, target := range rejected {
+		rec := doProxyRequest(t, h, http.MethodGet, target, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("target %q status=%d body=%s, want 400", target, rec.Code, rec.Body.String())
+		}
+		if decodeJSONMap(t, rec)["reason"] != "dot_segment" {
+			t.Fatalf("target %q body=%s, want dot_segment reason", target, rec.Body.String())
+		}
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called %d times for dot-segment paths", upstream.calls.Load())
+	}
+
+	// Same forms through a ServeMux wired like cmd/gorp ("/" -> proxy handler):
+	// the mux only redirects literal dot segments, so encoded forms reach the
+	// handler and must be rejected there.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", h.ServeHTTP)
+	for _, target := range []string{"/api/%2e%2e/admin", "/api/%2e%2e%2fadmin", "/api/..%2fadmin", "/api/..;/admin"} {
+		rec := doProxyRequest(t, mux, http.MethodGet, target, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("mux target %q status=%d body=%s, want 400", target, rec.Code, rec.Body.String())
+		}
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called %d times via mux for dot-segment paths", upstream.calls.Load())
+	}
+
+	// Benign paths with dots in filenames still proxy.
+	for _, target := range []string{"/files/report..pdf", "/v1.2/items", "/api/normal"} {
+		rec := doProxyRequest(t, h, http.MethodGet, target, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("benign target %q status=%d body=%s, want 200", target, rec.Code, rec.Body.String())
+		}
+	}
+}

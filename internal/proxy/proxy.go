@@ -355,6 +355,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID:       requestID,
 	}
 
+	if hasDotSegment(r.URL.Path) {
+		writeJSON(rec, http.StatusBadRequest, map[string]string{"error": "bad_request", "reason": "dot_segment"})
+		h.unmatchedMetrics.ObserveRequest(r.Method, rec.statusCode(), time.Since(start))
+		h.maybeLogAccess("unmatched", r, requestID, rec.statusCode(), time.Since(start), rec.bytes)
+		return
+	}
+
 	route := h.match(r.URL.Path)
 	if route == nil {
 		writeJSON(rec, http.StatusNotFound, map[string]string{"error": "not_found"})
@@ -516,6 +523,27 @@ func (h *Handler) applyRequestLimits(rec *statusRecorder, r *http.Request, route
 		}
 	}
 	return r
+}
+
+// hasDotSegment reports whether the decoded request path contains a "." or
+// ".." segment. Segments are split on '/' and '\' (for Windows-flavored
+// upstreams), and any ";..." path-parameter suffix is ignored so forms like
+// "..;" are caught. Filenames such as "report..pdf" are not dot segments.
+func hasDotSegment(path string) bool {
+	start := 0
+	for i := 0; i <= len(path); i++ {
+		if i == len(path) || path[i] == '/' || path[i] == '\\' {
+			seg := path[start:i]
+			if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+				seg = seg[:semi]
+			}
+			if seg == "." || seg == ".." {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return false
 }
 
 func (h *Handler) match(path string) *compiledRoute {
