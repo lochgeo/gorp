@@ -3,7 +3,9 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/textproto"
@@ -246,6 +248,9 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
+	if err := ensureSingleYAMLDocument(dec); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
 	if err := cfg.ApplyEnv(); err != nil {
 		return nil, err
 	}
@@ -263,15 +268,37 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// errMultipleYAMLDocuments is returned when a YAML file contains a second
+// document after the first one.
+var errMultipleYAMLDocuments = errors.New("multiple YAML documents are not supported; remove the extra document after ---")
+
+// ensureSingleYAMLDocument verifies that dec contains no document after the
+// one already decoded. It returns nil when the stream is exhausted (io.EOF).
+func ensureSingleYAMLDocument(dec *yaml.Decoder) error {
+	var trailing yaml.Node
+	switch err := dec.Decode(&trailing); {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err != nil:
+		return fmt.Errorf("trailing YAML document: %w", err)
+	default:
+		return errMultipleYAMLDocuments
+	}
+}
+
 func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, error) {
 	resolved := ResolveAllowlistPath(configPath, allowlistPath)
 	data, err := os.ReadFile(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
 	}
+	rootDec := yaml.NewDecoder(bytes.NewReader(data))
 	var root yaml.Node
-	if err := yaml.Unmarshal(data, &root); err != nil {
+	if err := rootDec.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+	}
+	if err := ensureSingleYAMLDocument(rootDec); err != nil {
+		return nil, fmt.Errorf("allowlist %q: %w", resolved, err)
 	}
 	if len(root.Content) == 0 {
 		return nil, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
