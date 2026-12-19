@@ -172,8 +172,21 @@ type Handler struct {
 	accessLogCounter     atomic.Uint64
 }
 
-// New builds a proxy handler from configuration.
+// New builds a proxy handler from configuration. Each route gets a fresh
+// http.Transport owned by the handler.
 func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger) (*Handler, error) {
+	return newHandler(cfg, verifier, m, logger, nil)
+}
+
+// NewWithTransportCache builds a proxy handler whose route transports are
+// obtained from cache, so transports (and their pooled connections) survive
+// hot reloads when transport-relevant route config is unchanged. A nil
+// cache behaves like New.
+func NewWithTransportCache(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache) (*Handler, error) {
+	return newHandler(cfg, verifier, m, logger, cache)
+}
+
+func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache) (*Handler, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -224,7 +237,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 	for _, rc := range cfg.Routes {
 		routePath := rc.Path
 		routeMetrics := m.Route(routePath)
-		transport, err := newRouteTransport(routePath, rc, routeMetrics)
+		transport, err := newRouteTransport(routePath, rc, routeMetrics, cache)
 		if err != nil {
 			return nil, err
 		}
@@ -950,7 +963,11 @@ type routeTransport struct {
 	cooldown     time.Duration
 	metrics      *metrics.RouteMetrics
 	preserveHost bool
-	fastTarget   *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
+	// baseShared reports whether base is owned by a TransportCache (shared
+	// across routes/generations); shared transports are not closed by
+	// CloseIdleConnections — the cache evicts and closes them.
+	baseShared bool
+	fastTarget *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
 }
 
 type upstreamTarget struct {
@@ -974,7 +991,7 @@ func (u *upstreamTarget) healthy(now time.Time) bool {
 	return down == 0 || now.UnixNano() >= down
 }
 
-func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.RouteMetrics) (*routeTransport, error) {
+func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.RouteMetrics, cache *TransportCache) (*routeTransport, error) {
 	upstreamURLs := rc.EffectiveUpstreams()
 	targets := make([]*upstreamTarget, 0, len(upstreamURLs))
 	for _, raw := range upstreamURLs {
@@ -984,21 +1001,21 @@ func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.Route
 		}
 		targets = append(targets, &upstreamTarget{url: u})
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	upstreamTimeout := rc.UpstreamTimeout.Duration
-	if upstreamTimeout <= 0 {
-		upstreamTimeout = defaultUpstreamTimeout
+	makeBase := func() *http.Transport {
+		base := http.DefaultTransport.(*http.Transport).Clone()
+		base.ResponseHeaderTimeout = upstreamTimeoutOrDefault(rc)
+		base.MaxIdleConns = maxIdleConnsOrDefault(rc)
+		base.MaxIdleConnsPerHost = maxIdleConnsPerHostOrDefault(rc)
+		base.MaxConnsPerHost = rc.MaxConnsPerHost
+		return base
 	}
-	base.ResponseHeaderTimeout = upstreamTimeout
-	base.MaxIdleConns = rc.MaxIdleConns
-	if base.MaxIdleConns <= 0 {
-		base.MaxIdleConns = defaultMaxIdleConns
+	var base *http.Transport
+	sharedBase := cache != nil
+	if sharedBase {
+		base = cache.getOrCreate(TransportKey(rc), makeBase)
+	} else {
+		base = makeBase()
 	}
-	base.MaxIdleConnsPerHost = rc.MaxIdleConnsHost
-	if base.MaxIdleConnsPerHost <= 0 {
-		base.MaxIdleConnsPerHost = defaultMaxIdlePerHost
-	}
-	base.MaxConnsPerHost = rc.MaxConnsPerHost
 	cooldown := rc.UpstreamCooldown.Duration
 	if cooldown <= 0 {
 		cooldown = defaultUpstreamCooldown
@@ -1018,6 +1035,7 @@ func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.Route
 		cooldown:     cooldown,
 		metrics:      m,
 		preserveHost: rc.PreservesHost(),
+		baseShared:   sharedBase,
 	}
 	if len(targets) == 1 && retries == 0 && (targets[0].url.Path == "" || targets[0].url.Path == "/") && targets[0].url.RawQuery == "" {
 		rt.fastTarget = targets[0]
@@ -1026,7 +1044,7 @@ func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.Route
 }
 
 func (t *routeTransport) CloseIdleConnections() {
-	if t != nil && t.base != nil {
+	if t != nil && t.base != nil && !t.baseShared {
 		t.base.CloseIdleConnections()
 	}
 }
