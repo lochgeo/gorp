@@ -1266,7 +1266,6 @@ func TestInflightAdmissionBoundaryAndStress(t *testing.T) {
 	if got := route.inflight.Load(); got != 0 {
 		t.Fatalf("route counter leaked: %d", got)
 	}
-	}
 }
 
 func TestProxyRouteMetricsExposition(t *testing.T) {
