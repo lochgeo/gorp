@@ -144,7 +144,11 @@ type compiledRoute struct {
 
 // Handler routes and authenticates incoming requests before proxying them upstream.
 type Handler struct {
-	routes              []compiledRoute
+	routes []compiledRoute
+	// routesBySegment indexes routes by first path segment ("" holds the
+	// root/fallback routes). Each bucket preserves the global
+	// length-descending order, so match results are unchanged.
+	routesBySegment     map[string][]*compiledRoute
 	verifier            TokenVerifier
 	metrics             *metrics.Metrics
 	unmatchedMetrics    *metrics.RouteMetrics
@@ -295,6 +299,11 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 	sort.SliceStable(routes, func(i, j int) bool {
 		return len(routes[i].path) > len(routes[j].path)
 	})
+	routesBySegment := make(map[string][]*compiledRoute)
+	for i := range routes {
+		seg := firstPathSegment(routes[i].path)
+		routesBySegment[seg] = append(routesBySegment[seg], &routes[i])
+	}
 
 	var prefix [4]byte
 	if _, err := rand.Read(prefix[:]); err != nil {
@@ -320,6 +329,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 
 	return &Handler{
 		routes:               routes,
+		routesBySegment:      routesBySegment,
 		verifier:             verifier,
 		metrics:              m,
 		unmatchedMetrics:     m.Route("unmatched"),
@@ -541,6 +551,20 @@ func (h *Handler) applyRequestLimits(rec *statusRecorder, r *http.Request, route
 	return r
 }
 
+// firstPathSegment returns the first segment of a slash-rooted path
+// ("" for "/" or "").
+func firstPathSegment(path string) string {
+	rest := strings.TrimPrefix(path, "/")
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[:i]
+	}
+	return rest
+}
+
+func routeMatches(r *compiledRoute, path string) bool {
+	return r.path == "/" || path == r.path || strings.HasPrefix(path, r.path+"/")
+}
+
 // hasDotSegment reports whether the decoded request path contains a "." or
 // ".." segment. Segments are split on '/' and '\' (for Windows-flavored
 // upstreams), and any ";..." path-parameter suffix is ignored so forms like
@@ -563,10 +587,30 @@ func hasDotSegment(path string) bool {
 }
 
 func (h *Handler) match(path string) *compiledRoute {
-	for i := range h.routes {
-		r := &h.routes[i]
-		if r.path == "/" || path == r.path || strings.HasPrefix(path, r.path+"/") {
+	if h.routesBySegment == nil {
+		// Defensive fallback for handlers not built via New.
+		for i := range h.routes {
+			if routeMatches(&h.routes[i], path) {
+				return &h.routes[i]
+			}
+		}
+		return nil
+	}
+	// Any non-root matching route shares the path's first segment (exact
+	// match, or prefix ending at a segment boundary), so only that bucket
+	// needs scanning; the "" bucket (root/fallback routes) is checked last,
+	// preserving longest-prefix-wins overall.
+	seg := firstPathSegment(path)
+	for _, r := range h.routesBySegment[seg] {
+		if routeMatches(r, path) {
 			return r
+		}
+	}
+	if seg != "" {
+		for _, r := range h.routesBySegment[""] {
+			if routeMatches(r, path) {
+				return r
+			}
 		}
 	}
 	return nil
