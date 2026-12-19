@@ -36,6 +36,8 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | `max_request_body_bytes` | int64 | `10485760` (10 MiB) | Maximum request body forwarded. `0` = unlimited. Larger `Content-Length` gets immediate `413`; chunked/unknown-length bodies are limited while reading (`413`). Must be ≥ 0. |
 | `max_url_length` | int | `8192` | Maximum request-target length (path + query). Exceeding returns `414`. `0` = unlimited. Must be ≥ 0. |
 | `max_in_flight` | int | `0` | Global max concurrent requests inside the proxy handler. Exceeding returns `503` + `Retry-After: 1` (`reason: overloaded`). `0` = unlimited. Must be ≥ 0. |
+| `rate_limit_per_second` | float | `0` (disabled) | Per-client-IP token bucket refill rate, enforced **before authentication** in the proxy handler. Must be finite and ≥ 0. `0` disables. Exceeding returns `429` + `Retry-After: 1` (`reason: rate_limited`) and `gorp_requests_rejected_total{reason="rate_limited"}`. Keyed by the direct TCP peer IP (`RemoteAddr`), never `X-Forwarded-For`. Bucket map is bounded (65,536 entries, 10-minute idle sweep, oldest eviction at cap). |
+| `burst` | int | `0` | Token bucket burst size when `rate_limit_per_second` > 0. Must be > 0 when rate limiting is enabled; ignored otherwise. Must be ≥ 0. |
 | `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names, not hop-by-hop/authorization headers, and not start with `X-Gorp-` (case-insensitive). |
 | `drain_delay` | duration | `0s` | On shutdown signal, readiness flips to `503 draining`, then Gorp waits this long before starting graceful shutdown. Must be ≥ 0. |
 | `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for listeners/connections. Must be > 0. |
@@ -45,6 +47,7 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 Notes:
 
 - `max_url_length` is checked against the raw request target (`RequestURI`, including query string) before auth.
+- `server.rate_limit_per_second` + `server.burst` add an optional per-IP token bucket **before authentication** (`429`, `Retry-After: 1`, `reason: rate_limited`). It keys on the direct TCP peer IP from `RemoteAddr`, not `X-Forwarded-For`; when Gorp sits behind a load balancer/ingress, all clients may share the ingress IP, so place coarse or per-client limits at the ingress/L4 layer as well and size the Gorp limiter accordingly. The in-memory bucket map is bounded to 65,536 entries with a 10-minute idle sweep and oldest-entry eviction.
 - URL/body length rejections happen before concurrency slots are taken. `Content-Length` overflow is rejected before auth; chunked body overflow is detected while proxying and mapped to `413`.
 - Global/per-route concurrency limits cover the proxy handler only; `/health/live`, `/health/ready`, metrics, and admin endpoints are separate and stay responsive under load.
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,20 @@ import (
 	"github.com/lochgeo/gorp/internal/config"
 	"github.com/lochgeo/gorp/internal/metrics"
 )
+
+type countingVerifier struct {
+	calls    atomic.Int32
+	identity *auth.Identity
+	err      error
+}
+
+func (c *countingVerifier) Verify(_ context.Context, _ string) (*auth.Identity, error) {
+	c.calls.Add(1)
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.identity, nil
+}
 
 type stubVerifier struct {
 	identities map[string]*auth.Identity
@@ -96,7 +111,13 @@ func newProxyForConfig(t *testing.T, cfg *config.Config, verifier TokenVerifier)
 
 func doProxyRequest(t *testing.T, h http.Handler, method, target string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doProxyRequestFrom(t, h, "192.0.2.1:1234", method, target, headers)
+}
+
+func doProxyRequestFrom(t *testing.T, h http.Handler, remoteAddr, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(method, target, nil)
+	req.RemoteAddr = remoteAddr
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -823,6 +844,110 @@ func TestDuplicateAuthorizationHeaders(t *testing.T) {
 		if strings.HasPrefix(strings.ToLower(k), "x-gorp-") {
 			t.Fatalf("public route should not inject identity header %s", k)
 		}
+	}
+}
+
+func TestPerIPRateLimiting(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &countingVerifier{identity: &auth.Identity{
+		Subject: "lochan", Issuer: "http://localhost:9001",
+		Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+		TokenExpiry: time.Now().Add(time.Minute), Algorithm: "PS256",
+	}}
+	cfg := &config.Config{
+		Server: config.ServerConfig{RateLimitPerSecond: 2, Burst: 2},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL}},
+	}
+	m := metrics.New("test")
+	h, err := New(cfg, verifier, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	h.rateLimiter.now = func() time.Time { return now }
+	headers := map[string]string{"Authorization": "Bearer valid-token"}
+	ipA := "203.0.113.10:40000"
+	ipB := "203.0.113.11:40000"
+
+	// Burst of two passes for IP A and reaches the verifier.
+	for i := 0; i < 2; i++ {
+		rec := doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("burst request %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if verifier.calls.Load() != 2 {
+		t.Fatalf("verifier calls after burst = %d, want 2", verifier.calls.Load())
+	}
+
+	// Sustained over-limit from IP A is rejected pre-auth with 429.
+	rec := doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-limit status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+	}
+	if decodeJSONMap(t, rec)["reason"] != "rate_limited" {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+	if verifier.calls.Load() != 2 {
+		t.Fatalf("verifier was called for rate-limited request: calls=%d", verifier.calls.Load())
+	}
+
+	// Another IP is unaffected.
+	rec = doProxyRequestFrom(t, h, ipB, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("other IP status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if verifier.calls.Load() != 3 {
+		t.Fatalf("verifier calls after other IP = %d, want 3", verifier.calls.Load())
+	}
+
+	// Tokens refill over time: 500ms at 2/s yields one token for IP A.
+	now = now.Add(500 * time.Millisecond)
+	rec = doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refilled request status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if verifier.calls.Load() != 4 {
+		t.Fatalf("verifier calls after refill = %d, want 4", verifier.calls.Load())
+	}
+	rec = doProxyRequestFrom(t, h, ipA, http.MethodGet, "/", headers)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("post-refill over-limit status=%d", rec.Code)
+	}
+
+	// Rejections are visible in metrics.
+	metricsRec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metricsRec.Body.String(), `gorp_requests_rejected_total{reason="rate_limited",route="/"} 2`) {
+		t.Fatalf("missing rate_limited metric:\n%s", metricsRec.Body.String())
+	}
+}
+
+func TestIPRateLimiterBoundedMapAndSweep(t *testing.T) {
+	now := time.Now()
+	l := newIPRateLimiter(10, 1, 3, func() time.Time { return now })
+	l.sweepInterval = time.Minute
+	l.idleTTL = 10 * time.Minute
+
+	for i := 0; i < 20; i++ {
+		l.allow(fmt.Sprintf("198.51.100.%d", i))
+		if len(l.entries) > 3 {
+			t.Fatalf("bucket map grew beyond cap: %d", len(l.entries))
+		}
+	}
+	if len(l.entries) != 3 {
+		t.Fatalf("entries = %d, want 3", len(l.entries))
+	}
+
+	// After the idle TTL + sweep interval, old buckets are swept.
+	now = now.Add(11 * time.Minute)
+	l.allow("203.0.113.1")
+	if len(l.entries) != 1 {
+		t.Fatalf("entries after sweep = %d, want 1", len(l.entries))
 	}
 }
 

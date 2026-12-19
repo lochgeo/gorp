@@ -150,6 +150,7 @@ type Handler struct {
 	unmatchedMetrics     *metrics.RouteMetrics
 	logger               *slog.Logger
 	allowedHeaders       map[string]struct{} // global allowlist; nil when disabled
+	rateLimiter          *ipRateLimiter
 	globalMaxInFlight    int64
 	globalInflight       atomic.Int64
 	maxRequestBodyBytes  int64
@@ -299,6 +300,11 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		}
 	}
 
+	var rateLimiter *ipRateLimiter
+	if cfg.Server.RateLimitPerSecond > 0 {
+		rateLimiter = newIPRateLimiter(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), defaultRateLimiterMaxEntries, time.Now)
+	}
+
 	return &Handler{
 		routes:               routes,
 		verifier:             verifier,
@@ -306,6 +312,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		unmatchedMetrics:     m.Route("unmatched"),
 		logger:               logger,
 		allowedHeaders:       globalAllowed,
+		rateLimiter:          rateLimiter,
 		globalMaxInFlight:    int64(cfg.Server.MaxInFlight),
 		maxRequestBodyBytes:  cfg.Server.MaxRequestBodyBytes,
 		maxURLLength:         cfg.Server.MaxURLLength,
@@ -360,6 +367,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		route.metrics.AddResponseBytes(rec.bytes)
 		h.maybeLogAccess(routePath, r, requestID, status, duration, rec.bytes)
 	}()
+
+	// Rate limiting runs before authentication and upstream work, keyed by the
+	// direct TCP peer IP (never client-supplied X-Forwarded-For).
+	if h.rateLimiter != nil && !h.rateLimiter.allow(clientIP(r.RemoteAddr)) {
+		route.metrics.IncRejected("rate_limited")
+		rec.Header().Set("Retry-After", "1")
+		writeJSON(rec, http.StatusTooManyRequests, map[string]string{
+			"error":  "too_many_requests",
+			"reason": "rate_limited",
+		})
+		return
+	}
 
 	limited := h.applyRequestLimits(rec, r, route.metrics)
 	if limited == nil {
