@@ -295,6 +295,41 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 - **Version and build identity:** inject version via `-ldflags "-X main.version=... -X main.commit=... -X main.buildDate=..."`; verify `/admin/status` and `gorp_build_info`.
 - **Config management:** keep `gorp.yaml` and allowlists in version control, review changes like code, and run `--check-config` in CI for every proposed config.
 
+## Release process
+
+Gorp uses pre-1.0 (`0.x`) semantic versioning: minor releases may include breaking changes, and patch releases contain fixes. Releases are cut from `main` as Git tags named `vX.Y.Z` (for example `v0.1.0`).
+
+### Cutting a release
+
+1. Update `CHANGELOG.md`: move entries from `[Unreleased]` into a new `## [vX.Y.Z] - YYYY-MM-DD` section and leave an empty `[Unreleased]` section for future changes.
+2. Run the checks locally: `go test ./...`, `go vet ./...`, and `gorp --check-config` on the example configs.
+3. Commit the changelog update to `main` and push it.
+4. Tag the commit and push the tag:
+
+   ```sh
+   git tag -a v0.1.0 -m "v0.1.0"
+   git push origin v0.1.0
+   ```
+
+5. The `Release` workflow (`.github/workflows/release.yml`, triggered by `v*` tags) runs `go vet` and `go test`, builds static (`CGO_ENABLED=0`) binaries for `linux`, `darwin`, and `windows` on `amd64` and `arm64` with version/commit/date ldflags, writes `SHA256SUMS`, verifies that the `linux/amd64` binary reports the tag from `gorp --version`, and creates a GitHub Release on the tag with generated notes and all binary/checksum assets.
+
+### Release assets
+
+Each release publishes:
+
+- `gorp_vX.Y.Z_linux_amd64`, `gorp_vX.Y.Z_linux_arm64`
+- `gorp_vX.Y.Z_darwin_amd64`, `gorp_vX.Y.Z_darwin_arm64`
+- `gorp_vX.Y.Z_windows_amd64.exe`, `gorp_vX.Y.Z_windows_arm64.exe`
+- `SHA256SUMS` (SHA-256 checksums for the six binaries)
+
+Verify downloaded assets from the directory containing them with `sha256sum -c SHA256SUMS --ignore-missing` on Linux/macOS, or compare the hashes manually on Windows.
+
+### Supported versions and container images
+
+- Security fixes target the latest tagged `0.x` release and `main`; older tags are not maintained. See [SECURITY.md](https://github.com/lochgeo/gorp/blob/main/SECURITY.md).
+- Gorp does not ship a Dockerfile, and the release workflow does **not** publish container images. The `ghcr.io/lochgeo/gorp:0.1.0` image referenced in `deployments/kubernetes/gorp.yaml` is a placeholder: build and publish your own image from the released binary (see [Kubernetes → Before you apply](kubernetes.md#before-you-apply)).
+- The Go toolchain floor for building from source is Go 1.27.5 (`go.mod`).
+
 ## Incident checklist
 
 1. `GET /health/live` and `/health/ready` on one pod and through the Service.
