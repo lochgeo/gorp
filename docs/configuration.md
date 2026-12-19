@@ -197,7 +197,7 @@ Rules: entries must be valid HTTP header names; names are canonicalized and dedu
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
 | `issuer` | string | (required) | Exact expected `iss` claim. Non-empty, unique across issuers. Matching is exact string comparison (scheme/host/port/path/trailing slash matter). |
-| `jwks_url` | string | (required) | Absolute `http://` or `https://` JWKS URL fetched by Gorp. |
+| `jwks_url` | string | (required) | Absolute `http://` or `https://` JWKS URL fetched by Gorp. JWKS fetches follow at most 3 same-origin redirects (scheme+host+port match); cross-origin redirects and `https -> http` downgrades are rejected. |
 | `audiences` | list of strings | (required) | Non-empty unique non-empty audience values accepted in `aud`. The token must contain at least one of these. |
 | `algorithms` | list of strings | (required) | Non-empty unique supported algorithms allowed for this issuer; must be a subset of `token.algorithms`. |
 | `refresh_interval` | duration | `0s` → effective `5m` | Background refresh period (TTL) when the JWKS response has no positive `Cache-Control: max-age`. Must be ≥ 0. |
