@@ -62,7 +62,7 @@ Each response includes `reason`. Match it here, then check `gorp_auth_failures_t
 | `token_too_large` | Token longer than `token.max_size_bytes` (ML-DSA tokens are several KB) | Raise `max_size_bytes` with headroom, e.g. 16384–32768 |
 | `unknown_issuer` | Configured `issuer` differs from token `iss` (scheme, host, port, trailing slash), or token from unexpected IdP | Compare exact strings; inspect token `iss`; add issuer and include in route `allowed_issuers` if needed |
 | `unsupported_alg` | Token `alg` not in the issuer list or global list (includes `none`, HMAC, `PS512`, etc.) | Add algorithm to both `token.algorithms` and `issuers[].algorithms`; confirm header `alg` |
-| `unknown_kid` | Key rotation not picked up, wrong `kid`, JWKS URL stale, cooldown blocked refresh, key rotated in/out too fast | Check `/admin/jwks` `kids` and `last_success`, curl `jwks_url`, wait for refresh or unknown-kid cooldown (10s), verify issuer publishes new key |
+| `unknown_kid` | Key rotation not picked up, wrong `kid`, JWKS URL stale, cooldown blocked refresh, another refresh already in flight, key rotated in/out too fast | Check `/admin/jwks` `kids` and `last_success`, curl `jwks_url`, wait for refresh or unknown-kid cooldown (10s), verify issuer publishes new key |
 | `key_algorithm_mismatch` | JWKS key has `alg` different from token header `alg` (e.g. key says PS256, token says PS384) | Sign with the matching key/alg or fix the JWK `alg` |
 | `weak_key` | RSA key smaller than `token.min_rsa_bits` (default 3072; minimum configurable 2048) | Rotate issuer key to at least the configured floor (default ≥ 3072), or explicitly set `token.min_rsa_bits: 2048` if the issuer cannot be upgraded |
 | `bad_signature` | Tampered token, wrong key for `kid`, corrupted header/payload, issuer signing mismatch | Verify issuer uses the private key matching the published JWK for `kid`; check gateway/proxy didn't modify Authorization header |
@@ -95,7 +95,7 @@ Notes:
 
 - Gorp caches JWKS by `kid`; new keys are discovered on the next scheduled refresh or on first use if the 10s unknown-kid cooldown has elapsed.
 - Check `/admin/jwks` for the missing `kid` and `seconds_until_refresh`. Ensure the issuer's JWKS includes both old and new keys during overlap. Save a config change (or wait for refresh) to trigger a reload/refresh.
-- If you had repeated unknown-kid traffic within the last 10s, wait for the cooldown; Gorp intentionally does not fetch per request.
+- If you had repeated unknown-kid traffic within the last 10s, wait for the cooldown; Gorp intentionally does not fetch per request. Unknown-kid lookups that arrive while another JWKS refresh is already in flight fail fast with `unknown_kid` instead of waiting; retry after that refresh completes.
 
 **Keys not removed after rotation**
 

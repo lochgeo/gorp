@@ -9,7 +9,7 @@ Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens b
 - HTTP reverse proxy with longest-prefix routing
 - Compact JWS verification: `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`
 - Per-issuer algorithm and audience policy, plus optional route-level `allowed_issuers` / `allowed_audiences`
-- JWKS discovery with conditional refresh (`ETag` / `If-None-Match`, `Last-Modified`, `Cache-Control: max-age`), background refresh, unknown-`kid` refresh with cooldown, pre-validated key cache, and admin/metrics visibility
+- JWKS discovery with conditional refresh (`ETag` / `If-None-Match`, `Last-Modified`, `Cache-Control: max-age` capped at TTL), background refresh, non-blocking unknown-`kid` refresh with cooldown, pre-validated key cache, and admin/metrics visibility
 - Claims validation (`iss`, `aud`, `exp`, `nbf`, `iat`, clock skew) and required scopes per route
 - Configurable inbound header allowlist (global or per-route), YAML/JSON list or `allowed_headers` object
 - Configurable identity header names, extra claim-to-header mappings, and response header strip/set hygiene
