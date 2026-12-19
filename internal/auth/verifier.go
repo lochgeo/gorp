@@ -132,7 +132,12 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	if err != nil {
 		return nil, v.failure("", "", ReasonInvalidToken, "token header is not valid base64url")
 	}
-	var header jwsHeader
+	var header struct {
+		Algorithm string          `json:"alg"`
+		KeyID     string          `json:"kid"`
+		Critical  json.RawMessage `json:"crit"`
+		B64       json.RawMessage `json:"b64"`
+	}
 	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Algorithm == "" {
 		return nil, v.failure("", header.Algorithm, ReasonInvalidToken, "token header is invalid")
 	}
@@ -156,15 +161,47 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
 	}
 
-	signature, err := base64.RawURLEncoding.DecodeString(token[dot2+1:])
+	// RFC 7797 unencoded-payload (b64) and crit extensions are not
+	// supported: fail closed on their presence instead of interpreting
+	// them under divergent signing-input semantics. go-jose independently
+	// rejects unsupported crit values at ParseSigned; this gate also
+	// covers crit:["b64"] forms go-jose would otherwise process.
+	if len(header.Critical) > 0 || len(header.B64) > 0 {
+		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "unsupported crit/b64 header extension")
+	}
+	// Reject non-canonical base64url segments (non-zero trailing bits in
+	// the final character). The signature covers the exact received
+	// encoding (RFC 7515 Section 5.2); go-jose re-encodes decoded bytes
+	// when verifying, which would otherwise accept malleated segments
+	// that decode to the same header/payload.
+	if base64.RawURLEncoding.EncodeToString(headerBytes) != token[:dot1] ||
+		base64.RawURLEncoding.EncodeToString(payloadBytes) != token[dot1+1:dot2] {
+		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token segments are not canonically encoded")
+	}
+
+	// Parse and sanitize the JWS with go-jose (per-issuer alg allowlist,
+	// crit handling, header validation). The peek above only selected the
+	// issuer policy from untrusted claims; ParseSigned is the authoritative
+	// parse, and Verify below is the only signature-verification path.
+	jwsObj, err := jose.ParseSigned(token, policy.allowedJOSE)
 	if err != nil {
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token JWS is invalid")
 	}
-	alg := header.Algorithm
+	if len(jwsObj.Signatures) != 1 {
+		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token must contain exactly one signature")
+	}
+	hdr := jwsObj.Signatures[0].Header
+	alg := hdr.Algorithm
+	if alg == "" {
+		alg = header.Algorithm
+	}
 	if _, ok := policy.allowed[alg]; !ok {
 		return nil, v.failure(policy.issuer, alg, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
 	}
-	kid := header.KeyID
+	kid := hdr.KeyID
+	if kid == "" {
+		kid = header.KeyID
+	}
 	if kid == "" {
 		return nil, v.failure(policy.issuer, alg, ReasonInvalidToken, "token key id is missing")
 	}
@@ -187,12 +224,12 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, alg, keyErr.Reason, keyErr.Message)
 	}
 
-	b64, critOK := jwsHeaderB64(&header)
-	if !critOK || !verifyJWS(alg, prepared.Key, headerBytes, payloadBytes, signature, b64) {
+	payload, err := jwsObj.Verify(prepared.Key)
+	if err != nil {
 		return nil, v.failure(policy.issuer, alg, ReasonBadSignature, "token signature verification failed")
 	}
 
-	identity, claimErr := parseAndValidateClaims(payloadBytes, policy.issuer, policy.audiences, v.skew, v.maxLifetime, v.now(), v.extraClaims)
+	identity, claimErr := parseAndValidateClaims(payload, policy.issuer, policy.audiences, v.skew, v.maxLifetime, v.now(), v.extraClaims)
 	if claimErr != nil {
 		claimErr.Algorithm = alg
 		v.metrics.IncAuthFailure(policy.issuer, alg, claimErr.Reason)
