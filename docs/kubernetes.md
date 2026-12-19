@@ -172,8 +172,8 @@ Reference resources (`100m` request / `400m` limit CPU, `1Gi`/`4Gi` memory) are 
 
 - `requests.cpu` is the scheduler reservation; `limits.cpu` is a hard CFS quota (0.4 CPU per pod). Pods can burst up to 0.4 CPU when the node has capacity.
 - Two pods at 400m limit provide at most **0.8 CPU** of Gorp capacity. Memory is not a constraint: measured Gorp memory is roughly 22 MB working set / 56 MB private after benchmarks; 1Gi request is generous headroom.
-- Local CPU measurements per verified request: roughly 0.6 ms for ES256, 0.8 ms for PS256, 0.9–1.0 ms for ML-DSA-65, 1.3–1.6 ms for ML-DSA-87, and ~1.3 ms for equal-weight mixed traffic in the latest spot check. See [Performance and sizing](performance.md) for the full table and methodology.
-- **With 2 pods × 400m limit, plan around 400–600 mixed RPS with headroom** (theoretical ceiling ~650–700). ES256-heavy traffic can reach roughly 800–1,200 RPS across two pods; ML-DSA-87-heavy traffic is closer to 400–600 RPS. Validate with a load test in your cluster and node class.
+- Local CPU measurements per verified request: roughly 0.57 ms for ES256, 1.1 ms for PS256 (lab RSA-3072 key), 1.05 ms for ML-DSA-65, 1.25 ms for ML-DSA-87, and ~1.06 ms for equal-weight mixed traffic in the latest spot check. See [Performance and sizing](performance.md) for the full table and methodology.
+- **With 2 pods × 400m limit, plan around 450–530 mixed RPS with headroom** (theoretical ceiling ~750). ES256-heavy traffic can reach roughly 850–1,000 RPS across two pods; ML-DSA-87-heavy traffic is closer to 390–450 RPS. Validate with a load test in your cluster and node class.
 - HPA guidance: use CPU utilization with a target below 70% against **requests** (if request is 100m, 70% is 70m, which may trigger scaling early; many teams set requests closer to their sustained usage, e.g. 200–300m, and keep limits higher). Scaling pods only helps if upstreams and IdPs scale too.
 - For ~3,000+ mixed RPS, budget roughly 4+ vCPU of Gorp capacity across replicas (for example 4 pods × 1 CPU, or more pods with lower CPU each) and ensure node capacity for ingress/network overhead. Re-run the load test with your algorithm mix.
 

@@ -40,4 +40,4 @@ The NetworkPolicy example is a separate `.example` file so `kubectl apply -f gor
 
 ## CPU sizing note
 
-From local measurements Gorp uses roughly 0.6–1.6 ms of CPU per verified request depending on the algorithm mix. At 2 pods × 400m limit, plan for roughly 400–550 mixed RPS with headroom; benchmark in your cluster before raising traffic. See the main `gorp` README and `docs/performance.md` for configuration details.
+From local measurements Gorp uses roughly 0.57–1.25 ms of CPU per verified request depending on the algorithm mix (~1.06 ms equal-weight mixed). At 2 pods × 400m limit, plan for roughly 450–530 mixed RPS with headroom; benchmark in your cluster before raising traffic. See the main `gorp` README and `docs/performance.md` for configuration details.

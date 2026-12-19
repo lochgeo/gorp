@@ -20,7 +20,7 @@ The measurements on this page were taken on:
 - Windows development laptop, AMD Ryzen 5 4600H (6 cores / 12 logical processors), Go 1.27.5
 - `gorp` proxy + [`gorp-lab`](https://github.com/lochgeo/gorp-lab) resource server + `gorp-lab` load generator on the same machine over loopback
 - Plain HTTP (no TLS), synthetic small claims, pre-generated token pools (tokens are **not** signed per request)
-- Latest code includes all 13 operational enhancements (metrics, request IDs, allowlists, admin, etc.)
+- Gorp at v0.1.0 (December 2026): go-jose based verifier, sharded per-IP rate limiter, deep `--check-config` — tables below were refreshed with runs against this code
 
 Because all three processes share CPU, these numbers are conservative relative to a dedicated Gorp pod with remote load generator and upstreams — but they also exclude real network/CNI/TLS costs.
 
@@ -30,56 +30,56 @@ From `make benchmark` (`results/benchmark.csv` in the `gorp-lab` repository), wi
 
 | Scenario | Algorithm | RPS | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---:|---:|---:|---:|
-| baseline-no-token (`/health`) | NONE | 999.94 | 0.519 | 0.596 | 1.085 |
-| PS256 | PS256 | 999.95 | 0.531 | 1.074 | 1.591 |
-| PS384 | PS384 | 1000.05 | 0.531 | 1.563 | 1.695 |
-| RS256 | RS256 | 999.99 | 0.529 | 1.063 | 1.579 |
-| ES256 | ES256 | 1000.07 | 0.530 | 1.051 | 1.226 |
-| ES384 | ES384 | 999.92 | 1.107 | 2.130 | 2.684 |
-| ML-DSA-44 | ML-DSA-44 | 1000.04 | 0.532 | 1.115 | 1.637 |
-| ML-DSA-65 | ML-DSA-65 | 999.98 | 0.531 | 1.126 | 1.635 |
-| ML-DSA-87 | ML-DSA-87 | 999.94 | 1.046 | 1.621 | 2.181 |
-| mixed (8 algorithms) | MIXED | 1000.04 | 0.544 | 1.588 | 2.102 |
-| mixed, concurrency 100 | MIXED | 1000.06 | 0.535 | 1.579 | 2.096 |
-| mixed, concurrency 500 | MIXED | 999.90 | 0.539 | 1.606 | 2.163 |
-| mixed, concurrency 1000 | MIXED | 999.92 | 0.535 | 1.576 | 2.087 |
-| mixed, max conns/host 50 | MIXED | 1000.05 | 0.540 | 1.604 | 2.163 |
-| mixed, max conns/host 200 | MIXED | 999.97 | 0.535 | 1.583 | 2.107 |
+| baseline-no-token (`/health`) | NONE | 1000.11 | 0.000 | 0.573 | 0.768 |
+| PS256 | PS256 | 1000.02 | 0.530 | 1.071 | 1.587 |
+| PS384 | PS384 | 1000.02 | 0.532 | 1.296 | 1.656 |
+| RS256 | RS256 | 1000.01 | 0.532 | 1.082 | 1.599 |
+| ES256 | ES256 | 1000.01 | 0.531 | 1.050 | 1.117 |
+| ES384 | ES384 | 999.99 | 1.145 | 2.083 | 2.465 |
+| ML-DSA-44 | ML-DSA-44 | 1000.07 | 0.530 | 1.078 | 1.596 |
+| ML-DSA-65 | ML-DSA-65 | 999.91 | 0.536 | 1.115 | 1.621 |
+| ML-DSA-87 | ML-DSA-87 | 999.92 | 1.051 | 1.639 | 2.163 |
+| mixed (9 algorithms) | MIXED | 1000.05 | 0.541 | 1.606 | 2.139 |
+| mixed, concurrency 100 | MIXED | 999.83 | 0.541 | 1.592 | 2.108 |
+| mixed, concurrency 500 | MIXED | 1000.00 | 0.538 | 1.592 | 2.101 |
+| mixed, concurrency 1000 | MIXED | 999.89 | 0.539 | 1.590 | 2.103 |
+| mixed, max conns/host 50 | MIXED | 1000.05 | 0.534 | 1.564 | 1.645 |
+| mixed, max conns/host 200 | MIXED | 1000.05 | 0.535 | 1.572 | 1.779 |
 
 At 1,000 RPS the gateway is far from saturation; latency is dominated by HTTP/loopback/token verification and stays in the low milliseconds even with 1,000 concurrent requests (because the generator only keeps as many requests in flight as the arrival rate and latency imply).
 
 ## CPU cost per request
 
-Measured by running a 2,000 RPS, 5-second, 50-concurrency load against the mixed/selected workload and reading Gorp's process CPU time delta (10,000 requests per run):
+Measured by running a 2,000 RPS, 10-second, 200-concurrency load against the mixed/selected workload and reading Gorp's process CPU time delta (20,000 completed requests per run, 0 errors). Lab RSA keys are 3072-bit (PS256/RS256) and 4096-bit (PS384), so the RSA rows reflect those sizes regardless of the 2048-bit `token.min_rsa_bits` default:
 
 | Workload | Gorp CPU per request (approx.) | Notes |
 |---|---:|---|
-| ES256 only | ~0.60 ms | Fastest supported classical path |
-| PS256 only | ~0.83 ms | RSA verification + larger parse cost than ES256 |
-| ML-DSA-65 only | ~0.94 ms | Post-quantum verification |
-| ML-DSA-87 only | ~1.58 ms | Largest signatures and highest verification cost |
-| Mixed 8-algorithm equal-weight | ~1.31 ms | Weighted average of the eight lab algorithms |
-| EdDSA (microbenchmark only) | ~0.55–0.65 ms equivalent | Microbenchmark verify ~87µs vs ES256 ~97µs |
+| ES256 only | ~0.57 ms | Fastest supported classical path |
+| PS256 only | ~1.10 ms | RSA-3072 verification + larger parse cost than ES256 |
+| ML-DSA-65 only | ~1.05 ms | Post-quantum verification |
+| ML-DSA-87 only | ~1.25 ms | Largest signatures and highest verification cost |
+| Mixed 9-algorithm equal-weight | ~1.06 ms | Weighted average of the nine lab algorithms |
+| EdDSA (microbenchmark only) | ~0.45–0.50 ms equivalent | Microbenchmark verify ~81µs vs ES256 ~101µs, scaled by the ES256 end-to-end cost |
 
 These numbers include the full Gorp process work: HTTP proxy, metrics label observations, in-flight atomics, request ID generation, header filtering, identity injection, verification, and response copying. Measurements have normal laptop noise (±10–15%); remeasure on your hardware/container platform for authoritative capacity planning.
 
 ### Verifier microbenchmarks
 
-`make bench` (Go benchmarks, `-benchmem`) isolates `auth.Verifier.Verify` including parsing, JWKS lookup, prepared key validation, signature verification, and claims checks. The table below is from a fresh local `go test -run '^$' -bench BenchmarkVerify -benchmem ./internal/auth` run on 2026-12-19 against the go-jose-based verifier on the laptop above, using the test-harness key sizes: RSA **3072-bit** (the harness size at measurement time; the `token.min_rsa_bits` default has since returned to 2048) for PS256/PS384/RS256, ECDSA P-256 (ES256) / P-384 (ES384), Ed25519 (EdDSA), and the ML-DSA parameter sets for ML-DSA-44/65/87.
+`make bench` (Go benchmarks, `-benchmem`) isolates `auth.Verifier.Verify` including parsing, JWKS lookup, prepared key validation, signature verification, and claims checks. The table below is from a fresh local `go test -run '^$' -bench BenchmarkVerify -benchmem -count=3 ./internal/auth` run on 2026-12-19 against v0.1.0 code on the laptop above (medians of 3), using the test-harness key sizes: RSA **2048-bit** (the current `token.min_rsa_bits` default) for PS256/PS384/RS256, ECDSA P-256 (ES256) / P-384 (ES384), Ed25519 (EdDSA), and the ML-DSA parameter sets for ML-DSA-44/65/87.
 
 | Algorithm | Time per verify | Bytes allocated | Allocations |
 |---|---:|---:|---:|
-| PS256 | ~226.8 µs | ~53,303 B | 209 |
-| PS384 | ~237.9 µs | ~53,545 B | 209 |
-| RS256 | ~207.2 µs | ~53,485 B | 205 |
-| ES256 | ~96.8 µs | ~9,694 B | 132 |
-| ES384 | ~761.7 µs | ~10,297 B | 140 |
-| ML-DSA-44 | ~171.9 µs | ~14,884 B | 110 |
-| ML-DSA-65 | ~252.1 µs | ~16,429 B | 110 |
-| ML-DSA-87 | ~393.6 µs | ~19,523 B | 110 |
-| EdDSA | ~87.3 µs | ~8,361 B | 110 |
+| PS256 | ~64.1 µs | ~10,283 B | 125 |
+| PS384 | ~61.5 µs | ~10,521 B | 125 |
+| RS256 | ~59.7 µs | ~10,331 B | 121 |
+| ES256 | ~100.9 µs | ~9,697 B | 132 |
+| ES384 | ~798.1 µs | ~10,299 B | 140 |
+| ML-DSA-44 | ~175.7 µs | ~14,883 B | 110 |
+| ML-DSA-65 | ~256.7 µs | ~16,435 B | 110 |
+| ML-DSA-87 | ~395.4 µs | ~19,511 B | 110 |
+| EdDSA | ~81.2 µs | ~8,357 B | 110 |
 
-(ES384 uses P-384, which is noticeably slower than P-256 on this CPU. RSA rows are larger than in older 2048-bit-key releases because these rows were measured with 3072-bit harness keys and verification goes through go-jose (the default RSA floor has since returned to 2048-bit). These microbenchmarks run in isolation; full proxy CPU per request above includes HTTP, metrics, and copy overhead. Absolute times vary with hardware and load; use the regression workflow below for commit-to-commit comparisons.)
+(ES384 uses P-384, which is noticeably slower than P-256 on this CPU. At 3072-bit harness keys the RSA rows previously measured ~207–238 µs and ~53 KB per verify; the 2048-bit default is roughly 4× cheaper. These microbenchmarks run in isolation; full proxy CPU per request above includes HTTP, metrics, and copy overhead. Absolute times vary with hardware and load; use the regression workflow below for commit-to-commit comparisons.)
 
 Run them yourself:
 
@@ -93,6 +93,9 @@ make bench
 
 - On this single shared laptop, an equal-weight mixed workload offered at 10,000 RPS with concurrency 100 peaked around **~3,400 RPS with 0 errors** in a 3-second run when Gorp, the load generator, and the resource server all competed for the same 6 cores/12 threads. That number reflects the shared machine, not a Kubernetes pod ceiling.
 - Offering 10,000 RPS with concurrency 500 on the same machine saturated it and produced load-generator timeouts; this is expected when a single laptop runs every component.
+- ML-DSA-65 saturation sweep (December 2026, 10s runs, concurrency 500): clean to 5,000 RPS (p99 ~4–5 ms); latency knee at ~6,000 RPS (p99 ~41 ms, still 0 errors); borderline/bistable at 6,500–7,000 RPS in 5s bursts; hard failure by 7,500 RPS (4.5% errors, achieved capped ~7,070 RPS) and collapse at 8,000 RPS (achieved ~5,033 RPS, p50 ~61 ms). A no-auth baseline stayed clean at 8,000 RPS (p99 ~1.2 ms), so the break is verification CPU on the shared machine. (Windows loadgen runs above ~6,000 RPS for 10s also hit a generator-side `thread exhaustion` limit; the 5s bursts above that rate avoid it.)
+- All-algorithm spot check at 5,000 RPS (10s, concurrency 500): every algorithm held the rate with 0 errors except ML-DSA-87 (1 transport error, p99 ~94 ms) and fat-PS384 (below). EdDSA had the cleanest tail (p99 ~1.9 ms).
+- Fat-JWT spot check (1 KiB synthetic `app_data` claim per token, same 5,000 RPS shape): negligible change for most algorithms (e.g. fat-ES256 p99 ~2.3 ms, fat-ML-DSA-65 ~4.7 ms, fat-EdDSA ~2.2 ms), but tail amplification for the already CPU-edge paths — fat-ES384 p99 ~107 ms (vs ~16 ms unfat) and fat-PS384 ~37 ms with 12 errors in 50,000.
 - Memory: after benchmark traffic Gorp's Windows process showed roughly **~22 MB working set / ~56 MB private bytes**. The 1Gi memory request in the reference manifest is far above steady-state needs; Go GC grows heap with concurrency and buffer sizes, so allow modest headroom rather than 4Gi limits.
 
 ## Kubernetes sizing model
@@ -107,13 +110,13 @@ Theoretical ceiling per pod from CPU cost: `pod_cpu / cpu_seconds_per_request`. 
 
 | Workload | CPU ms/request | Theoretical RPS @ 0.1 CPU/pod | @ 0.4 CPU/pod | 2 pods @ 0.4 limit (ceiling) | Planning range, 2 pods @ 400m limit |
 |---|---:|---:|---:|---:|---:|
-| ES256 only | 0.60 | ~166 | ~663 | ~1,326 | ~800–1,100 RPS |
-| PS256 only | 0.83 | ~121 | ~485 | ~970 | ~600–800 RPS |
-| ML-DSA-65 only | 0.94 | ~107 | ~427 | ~854 | ~550–700 RPS |
-| ML-DSA-87 only | 1.58 | ~63 | ~254 | ~508 | ~320–430 RPS |
-| Mixed 8 algorithms | 1.31 | ~76 | ~306 | ~611 | ~400–550 RPS |
+| ES256 only | 0.57 | ~175 | ~702 | ~1,404 | ~850–1,000 RPS |
+| PS256 only | 1.10 | ~91 | ~364 | ~727 | ~440–510 RPS |
+| ML-DSA-65 only | 1.05 | ~96 | ~383 | ~766 | ~460–540 RPS |
+| ML-DSA-87 only | 1.25 | ~80 | ~321 | ~643 | ~390–450 RPS |
+| Mixed 9 algorithms | 1.06 | ~94 | ~377 | ~754 | ~450–530 RPS |
 
-If pods are squeezed to roughly their 100m requests under contention, divide the 400m column by four (~19–41 RPS per workload per pod; e.g. mixed ~76 RPS/pod ceiling, ~150 RPS total before headroom).
+If pods are squeezed to roughly their 100m requests under contention, divide the 400m column by four (~80–175 RPS per workload per pod; e.g. mixed ~94 RPS/pod ceiling, ~190 RPS total before headroom).
 
 ### Sizing formula
 
@@ -124,22 +127,22 @@ replicas      = ceil(required_vCPU / per_pod_cpu_budget)
 
 Use `target_utilization` around `0.6–0.7` so CPU bursts, GC, and retries have headroom. `per_pod_cpu_budget` should respect the CPU limit (or a lower sustained budget you choose to avoid throttling).
 
-Examples with mixed traffic (`cpu_seconds_per_request = 0.00131`):
+Examples with mixed traffic (`cpu_seconds_per_request = 0.001061`):
 
 | Target | CPU at 100% | vCPU at 70% util | Pods at 400m limit | Pods at 1 CPU limit |
 |---:|---:|---:|---:|---:|
-| 500 RPS | 0.66 CPU | ~0.94 | 3 pods | 1 pod (use ≥2 for HA) |
-| 1,000 RPS | 1.31 CPU | ~1.87 | 5 pods | 2 pods |
-| 2,000 RPS | 2.62 CPU | ~3.74 | 10 pods | 4 pods |
-| 3,000 RPS | 3.93 CPU | ~5.61 | 15 pods | 6 pods |
+| 500 RPS | 0.53 CPU | ~0.76 | 2 pods | 1 pod (use ≥2 for HA) |
+| 1,000 RPS | 1.06 CPU | ~1.52 | 4 pods | 2 pods |
+| 2,000 RPS | 2.12 CPU | ~3.03 | 8 pods | 4 pods |
+| 3,000 RPS | 3.18 CPU | ~4.55 | 12 pods | 5 pods |
 
-The reference 2-pod × 400m deployment should be planned for **roughly 400–550 mixed RPS** end-to-end (up to ~600 on a quiet node). To exceed that, raise CPU limits per pod (for example 1 CPU per pod gives theoretical ~763 mixed RPS/pod) and/or add replicas, then validate in-cluster.
+The reference 2-pod × 400m deployment should be planned for **roughly 450–530 mixed RPS** end-to-end (up to ~750 on a quiet node). To exceed that, raise CPU limits per pod (for example 1 CPU per pod gives theoretical ~943 mixed RPS/pod) and/or add replicas, then validate in-cluster.
 
 Use `server.max_in_flight` and `routes[].max_in_flight` to keep queues bounded when traffic exceeds capacity; requests beyond the cap get fast `503 overloaded` responses instead of long tail latency.
 
 ## Tuning checklist
 
-1. **Algorithm mix:** ES256 and EdDSA are cheapest; ML-DSA-87 is ~2.5× ES256 in verification cost and produces much larger tokens. Size for the worst expected mix.
+1. **Algorithm mix:** ES256 and EdDSA are cheapest; ML-DSA-87 is the most expensive supported algorithm (~395 µs verify vs ~101 µs for ES256 in the microbenchmarks above) and produces much larger tokens. Size for the worst expected mix.
 2. **Token size:** keep claims small; `max_size_bytes` only caps abuse, it does not shrink normal tokens. ML-DSA-87 tokens are several KB before headers.
 3. **Connection reuse:** keep `max_idle_conns_per_host` high enough for peak concurrency (default 128). Avoid very low `max_conns_per_host` unless the upstream needs protection.
 4. **Retries:** keep `retries: 0` for non-idempotent routes; retries on GET routes add load when upstreams are slow. Use short `upstream_timeout` with `request_timeout` budgeted across attempts.
