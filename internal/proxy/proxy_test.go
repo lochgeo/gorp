@@ -1154,6 +1154,69 @@ func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
 	}
 }
 
+func TestStripTrustedHeadersCanonicalAndNonCanonical(t *testing.T) {
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{
+			Identity: config.IdentityHeadersConfig{Subject: "X-User-Subject"},
+		},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+
+	hdr := http.Header{
+		"Authorization":        {"Bearer a"},
+		"authorization":        {"Bearer b"},
+		"Proxy-Authorization":  {"Basic c"},
+		"proxy-authorization":  {"Basic d"},
+		"X-Gorp-Subject":       {"evil"},
+		"x-gorp-subject":       {"evil"},
+		"x-gorp-extra":         {"evil"},
+		"X-User-Subject":       {"evil"},
+		"x-user-subject":       {"evil"},
+		"X-Gorp-Authenticated": {"true"},
+		"X-Normal":             {"keep"},
+		"x-normal-lowercase":   {"keep"},
+		"X-Gorp-Client-Id":     {"evil"},
+		"X-Not-Reserved":       {"keep"},
+		"Content-Type":         {"application/json"},
+	}
+	h.stripTrustedHeaders(hdr)
+	for _, gone := range []string{
+		"Authorization", "authorization", "Proxy-Authorization", "proxy-authorization",
+		"X-Gorp-Subject", "x-gorp-subject", "x-gorp-extra", "X-Gorp-Authenticated", "X-Gorp-Client-Id",
+		"X-User-Subject", "x-user-subject",
+	} {
+		if _, ok := hdr[gone]; ok {
+			t.Fatalf("trusted header %q was not stripped: %v", gone, hdr)
+		}
+	}
+	for _, kept := range []string{"X-Normal", "x-normal-lowercase", "X-Not-Reserved", "Content-Type"} {
+		if _, ok := hdr[kept]; !ok {
+			t.Fatalf("non-trusted header %q was stripped: %v", kept, hdr)
+		}
+	}
+}
+
+func TestPruneHeadersCanonicalAndNonCanonical(t *testing.T) {
+	hdr := http.Header{
+		"X-Request-Id":  {"1"},
+		"x-request-id":  {"2"},
+		"X-Drop":        {"3"},
+		"authorization": {"4"},
+	}
+	allowed := map[string]struct{}{"X-Request-Id": {}}
+	pruneHeaders(hdr, allowed)
+	if _, ok := hdr["X-Request-Id"]; !ok {
+		t.Fatal("canonical allowed header was pruned")
+	}
+	if _, ok := hdr["x-request-id"]; !ok {
+		t.Fatal("non-canonical allowed header was pruned")
+	}
+	if len(hdr) != 2 {
+		t.Fatalf("unexpected remaining headers: %v", hdr)
+	}
+}
+
 func TestCopyBufferPool(t *testing.T) {
 	var nilPool *copyBufferPool
 	if got := len(nilPool.Get()); got != proxyCopyBufferSize {
