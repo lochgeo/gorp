@@ -114,24 +114,29 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	if len(token) > v.maxSize {
 		return nil, v.failure("", "", ReasonTokenTooLarge, "token exceeds maximum allowed size")
 	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+	dot1 := strings.IndexByte(token, '.')
+	if dot1 < 0 {
+		return nil, v.failure("", "", ReasonInvalidToken, "token is not a compact JWS")
+	}
+	dot2 := strings.IndexByte(token[dot1+1:], '.')
+	if dot2 < 0 {
+		return nil, v.failure("", "", ReasonInvalidToken, "token is not a compact JWS")
+	}
+	dot2 += dot1 + 1
+	if strings.IndexByte(token[dot2+1:], '.') >= 0 {
 		return nil, v.failure("", "", ReasonInvalidToken, "token is not a compact JWS")
 	}
 
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	headerBytes, err := base64.RawURLEncoding.DecodeString(token[:dot1])
 	if err != nil {
 		return nil, v.failure("", "", ReasonInvalidToken, "token header is not valid base64url")
 	}
-	var header struct {
-		Algorithm string `json:"alg"`
-		KeyID     string `json:"kid"`
-	}
+	var header jwsHeader
 	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Algorithm == "" {
 		return nil, v.failure("", header.Algorithm, ReasonInvalidToken, "token header is invalid")
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(token[dot1+1 : dot2])
 	if err != nil {
 		return nil, v.failure("", header.Algorithm, ReasonInvalidToken, "token payload is not valid base64url")
 	}
@@ -150,22 +155,15 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
 	}
 
-	jwsObj, err := jose.ParseSigned(token, policy.allowedJOSE)
+	signature, err := base64.RawURLEncoding.DecodeString(token[dot2+1:])
 	if err != nil {
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token JWS is invalid")
 	}
-	if len(jwsObj.Signatures) != 1 {
-		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token must contain exactly one signature")
-	}
-	hdr := jwsObj.Signatures[0].Header
-	alg := hdr.Algorithm
-	if alg == "" {
-		alg = header.Algorithm
-	}
+	alg := header.Algorithm
 	if _, ok := policy.allowed[alg]; !ok {
 		return nil, v.failure(policy.issuer, alg, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
 	}
-	kid := hdr.KeyID
+	kid := header.KeyID
 	if kid == "" {
 		return nil, v.failure(policy.issuer, alg, ReasonInvalidToken, "token key id is missing")
 	}
@@ -188,12 +186,12 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, alg, keyErr.Reason, keyErr.Message)
 	}
 
-	payload, err := jwsObj.Verify(prepared.Key)
-	if err != nil {
+	b64, critOK := jwsHeaderB64(&header)
+	if !critOK || !verifyJWS(alg, prepared.Key, headerBytes, payloadBytes, signature, b64) {
 		return nil, v.failure(policy.issuer, alg, ReasonBadSignature, "token signature verification failed")
 	}
 
-	identity, claimErr := parseAndValidateClaims(payload, policy.issuer, policy.audiences, v.skew, v.maxLifetime, v.now(), v.extraClaims)
+	identity, claimErr := parseAndValidateClaims(payloadBytes, policy.issuer, policy.audiences, v.skew, v.maxLifetime, v.now(), v.extraClaims)
 	if claimErr != nil {
 		claimErr.Algorithm = alg
 		v.metrics.IncAuthFailure(policy.issuer, alg, claimErr.Reason)

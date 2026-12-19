@@ -81,14 +81,14 @@ The metrics listener is plain HTTP and unauthenticated. Bind it to a private int
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
 | `listen` | string | `""` (disabled) | Optional admin/control listener. Must be a valid `host:port` when set (e.g. `127.0.0.1:9091`). |
-| `pprof_enabled` | bool | `false` | Registers `/debug/pprof/*` on the admin listener. Requires `listen` to be set. Immutable on reload. |
+| `pprof_enabled` | bool | `false` | Registers `/debug/pprof/*` on the admin listener. Requires `listen` to be set. Immutable on reload. Handlers enforce loopback peers only (`127.0.0.0/8`, `::1`) and return `403` to non-loopback clients regardless of bind address. |
 
 Admin endpoints (all GET/HEAD; other methods return `405`):
 
 - `/admin/status` — version, generation, loaded/reload times, draining state, listener summary, issuer names, JWKS readiness, header allowlist summary, algorithms, and per-route policy summaries
 - `/admin/jwks` — per-issuer JWKS status (key count, kid list, last result/success/attempt/error, ETag presence, next refresh)
 - `/health/live`, `/health/ready`
-- `/debug/pprof/`, `/debug/pprof/cmdline`, `/debug/pprof/profile`, `/debug/pprof/symbol`, `/debug/pprof/trace` only when `pprof_enabled: true`
+- `/debug/pprof/`, `/debug/pprof/cmdline`, `/debug/pprof/profile`, `/debug/pprof/symbol`, `/debug/pprof/trace` only when `pprof_enabled: true`; these handlers are restricted to loopback peers (`403 loopback_only` otherwise)
 
 The admin listener has no built-in authentication. Bind it to loopback or a dedicated management network, and use `kubectl port-forward` for ad-hoc access. `admin.listen` and `admin.pprof_enabled` cannot change through hot reload; restart to change them.
 
