@@ -95,7 +95,7 @@ On `SIGINT` or `SIGTERM` (or a fatal serve error):
 
 1. Gorp sets draining immediately. `/health/ready` returns `503 {"status":"not_ready","reason":"draining"}`; `/health/live` stays `200`.
 2. If `server.drain_delay` > 0 and shutdown was signal-initiated, Gorp waits that long while continuing to serve. This gives load balancers and Kubernetes endpoints time to stop sending new requests. (If a listener itself failed, drain delay is skipped.)
-3. After the drain delay, Gorp calls `http.Server.Shutdown` on all listeners with a deadline of `server.shutdown_timeout` (default 10s). Existing in-flight requests may finish; idle connections close; new connections are refused.
+3. After the drain delay, Gorp calls `http.Server.Shutdown` on the proxy, metrics, and admin listeners **concurrently** under a single deadline of `server.shutdown_timeout` (default 10s). Existing in-flight requests may finish; idle connections close; new connections are refused. Running the drains in parallel means a slow proxy drain does not consume the shutdown budget of the metrics and admin servers, while total shutdown remains bounded by `server.shutdown_timeout`.
 4. Background JWKS refresh and config watch loops are cancelled. The process logs `gorp stopped` and exits 0.
 
 Sizing the timings for Kubernetes (see [Kubernetes](kubernetes.md#termination-flow)):
@@ -278,6 +278,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 
 ## Security operations
 
+- **Reporting vulnerabilities:** follow [`SECURITY.md`](https://github.com/lochgeo/gorp/blob/main/SECURITY.md) and report privately through GitHub Private Vulnerability Reporting; do not open a public issue for a suspected vulnerability.
 - **TLS:** Gorp listeners are plain HTTP. Terminate TLS at an ingress/load balancer/service mesh and keep Gorp on a private network. The `X-Gorp-*` identity trust model depends on clients not reaching upstreams or upstream-facing listeners directly.
 - **No token/private-key storage:** Gorp fetches public JWKS only, never private keys. Private signing keys stay with your IdP/lab. By default `Authorization` is stripped before proxying; if a route sets `forward_authorization: true`, the original token is forwarded and upstream/tracing/logging systems in that path must treat it as sensitive.
 - **Admin and metrics exposure:** neither has authentication. Bind admin to `127.0.0.1` (or a management port protected by NetworkPolicy); restrict metrics scraping to Prometheus/management networks.

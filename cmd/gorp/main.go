@@ -8,11 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,13 +29,21 @@ var (
 	buildDate = "unknown"
 )
 
+// serverErrorLog routes net/http's internal server logging (accept/read/write
+// errors and panic stack traces) through the structured slog logger at WARN
+// level instead of the standard library's stderr logger.
+func serverErrorLog(logger *slog.Logger) *log.Logger {
+	return slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
+}
+
 // proxyHTTPServer builds the public proxy listener server. ReadTimeout and
 // WriteTimeout stay disabled (0) unless configured via
 // server.read_timeout / server.write_timeout, preserving long-lived
 // streaming semantics by default.
-func proxyHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+func proxyHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          serverErrorLog(logger),
 		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
 		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
 		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
@@ -44,9 +54,10 @@ func proxyHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
 
 // adminHTTPServer builds the admin listener server with the configured
 // header/idle timeouts.
-func adminHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+func adminHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          serverErrorLog(logger),
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 	}
@@ -54,12 +65,48 @@ func adminHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
 
 // metricsHTTPServer builds the metrics listener server with the configured
 // header/idle timeouts.
-func metricsHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+func metricsHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          serverErrorLog(logger),
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 	}
+}
+
+// namedServer pairs an http.Server with its role for shutdown error messages.
+type namedServer struct {
+	name   string
+	server *http.Server
+}
+
+// shutdownServers drains all non-nil servers concurrently under a single
+// overall deadline. Running the Shutdown calls in parallel keeps a slow proxy
+// drain from consuming the time budget of the metrics and admin servers, while
+// the combined shutdown still respects the shared deadline. It returns the
+// first error in server order, if any.
+func shutdownServers(ctx context.Context, servers ...namedServer) error {
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, ns := range servers {
+		if ns.server == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, ns namedServer) {
+			defer wg.Done()
+			if err := ns.server.Shutdown(ctx); err != nil {
+				errs[i] = fmt.Errorf("shutdown %s server: %w", ns.name, err)
+			}
+		}(i, ns)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -148,15 +195,15 @@ func run() error {
 		adminMux := runtimeApp.AdminMux()
 		adminMux.HandleFunc("/health/live", liveHandler)
 		adminMux.HandleFunc("/health/ready", readyHandler)
-		adminServer = adminHTTPServer(cfg, adminMux)
+		adminServer = adminHTTPServer(cfg, adminMux, logger)
 	} else if cfg.Admin.PprofEnabled {
 		_ = proxyLn.Close()
 		_ = metricsLn.Close()
 		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
 	}
 
-	proxyServer := proxyHTTPServer(cfg, proxyMux)
-	metricsServer := metricsHTTPServer(cfg, metricsMux)
+	proxyServer := proxyHTTPServer(cfg, proxyMux, logger)
+	metricsServer := metricsHTTPServer(cfg, metricsMux, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -220,16 +267,12 @@ func run() error {
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
-	if err := proxyServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-		shutdownErr = fmt.Errorf("shutdown proxy server: %w", err)
-	}
-	if err := metricsServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-		shutdownErr = fmt.Errorf("shutdown metrics server: %w", err)
-	}
-	if adminServer != nil {
-		if err := adminServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-			shutdownErr = fmt.Errorf("shutdown admin server: %w", err)
-		}
+	if err := shutdownServers(shutdownCtx,
+		namedServer{name: "proxy", server: proxyServer},
+		namedServer{name: "metrics", server: metricsServer},
+		namedServer{name: "admin", server: adminServer},
+	); err != nil && shutdownErr == nil {
+		shutdownErr = err
 	}
 	logger.Info("gorp stopped")
 	return shutdownErr

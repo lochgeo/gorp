@@ -319,6 +319,46 @@ func TestHeaderAllowlistErrors(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsTrailingYAMLDocument(t *testing.T) {
+	path := writeTempConfig(t, validYAML+"\n---\nserver:\n  listen: \":9999\"\n")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for trailing YAML document")
+	}
+	if !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Fatalf("error = %q, want substring %q", err.Error(), "multiple YAML documents")
+	}
+	if !strings.Contains(err.Error(), filepath.Base(path)) {
+		t.Fatalf("error = %q, want offending file %q", err.Error(), filepath.Base(path))
+	}
+}
+
+func TestHeaderAllowlistRejectsTrailingYAMLDocument(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"sequence", "- Accept\n---\n- Content-Type\n"},
+		{"mapping", "allowed_headers: [Accept]\n---\nallowed_headers: [Content-Type]\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := writeConfigWithAllowlist(t, "allowlist.yaml", tc.content)
+			allowlistPath := filepath.Join(filepath.Dir(configPath), "allowlist.yaml")
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatal("expected error for trailing YAML document in allowlist")
+			}
+			if !strings.Contains(err.Error(), "multiple YAML documents") {
+				t.Fatalf("error = %q, want substring %q", err.Error(), "multiple YAML documents")
+			}
+			if !strings.Contains(err.Error(), filepath.Base(allowlistPath)) {
+				t.Fatalf("error = %q, want offending file %q", err.Error(), filepath.Base(allowlistPath))
+			}
+		})
+	}
+}
+
 func TestLoadMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Fatal("expected error for missing config file")

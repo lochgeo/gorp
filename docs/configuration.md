@@ -40,7 +40,7 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | `burst` | int | `0` | Token bucket burst size when `rate_limit_per_second` > 0. Must be > 0 when rate limiting is enabled; ignored otherwise. Must be ≥ 0. |
 | `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names, not hop-by-hop/authorization headers, and not start with `X-Gorp-` (case-insensitive). |
 | `drain_delay` | duration | `0s` | On shutdown signal, readiness flips to `503 draining`, then Gorp waits this long before starting graceful shutdown. Must be ≥ 0. |
-| `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for listeners/connections. Must be > 0. |
+| `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for all listeners/connections; proxy, metrics, and admin servers drain concurrently under this single deadline. Must be > 0. |
 | `read_header_timeout` | duration | `10s` | `http.Server.ReadHeaderTimeout` for the proxy, admin, and metrics listeners. Must be > 0. |
 | `idle_timeout` | duration | `120s` | Keep-alive idle timeout (`http.Server.IdleTimeout`) for the proxy, admin, and metrics listeners. Must be ≥ 0 (`0` disables timeout). |
 | `read_timeout` | duration | `0s` (disabled) | `http.Server.ReadTimeout` for the proxy listener: maximum duration for reading the entire request, including the body. Bounds slow-trickle bodies that would otherwise hold in-flight slots indefinitely. Must be ≥ 0. |
@@ -197,7 +197,7 @@ JSON:
 {"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
 ```
 
-Rules: entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected. An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
+Rules: the file must contain exactly one YAML/JSON document (trailing documents after `---` are rejected); entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected. An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
 
 ---
 
@@ -307,7 +307,7 @@ routes:
 
 Any violation fails `--check-config` and startup:
 
-- **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`.
+- **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`; files must contain exactly one YAML document (a second document after `---` is rejected).
 - **Server:** non-empty listener; non-negative limits/durations; `shutdown_timeout > 0`, `read_header_timeout > 0`; request ID header rules.
 - **Admin:** listener must parse as `host:port`; `pprof_enabled` requires a non-empty listener.
 - **Logging:** `level` is `debug`, `info`, `warn`, or `error`; sample rate in `[0,1]`.

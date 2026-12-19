@@ -2,16 +2,23 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/lochgeo/gorp/internal/config"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/lochgeo/gorp/internal/config"
 )
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 func testTimeoutConfig() *config.Config {
 	return &config.Config{Server: config.ServerConfig{
@@ -27,7 +34,8 @@ func TestServerTimeoutHelpers(t *testing.T) {
 	cfg := testTimeoutConfig()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 
-	proxy := proxyHTTPServer(cfg, handler)
+	logger := discardLogger()
+	proxy := proxyHTTPServer(cfg, handler, logger)
 	if proxy.ReadTimeout != 300*time.Millisecond || proxy.WriteTimeout != 11*time.Second {
 		t.Fatalf("proxy read/write timeouts = %v/%v", proxy.ReadTimeout, proxy.WriteTimeout)
 	}
@@ -39,8 +47,8 @@ func TestServerTimeoutHelpers(t *testing.T) {
 	}
 
 	for name, srv := range map[string]*http.Server{
-		"admin":   adminHTTPServer(cfg, handler),
-		"metrics": metricsHTTPServer(cfg, handler),
+		"admin":   adminHTTPServer(cfg, handler, logger),
+		"metrics": metricsHTTPServer(cfg, handler, logger),
 	} {
 		if srv.ReadHeaderTimeout != 3*time.Second || srv.IdleTimeout != 7*time.Second {
 			t.Fatalf("%s header/idle timeouts = %v/%v, want configured 3s/7s", name, srv.ReadHeaderTimeout, srv.IdleTimeout)
@@ -50,7 +58,7 @@ func TestServerTimeoutHelpers(t *testing.T) {
 	// Unset (0) read/write timeouts stay disabled.
 	cfg.Server.ReadTimeout.Duration = 0
 	cfg.Server.WriteTimeout.Duration = 0
-	proxy = proxyHTTPServer(cfg, handler)
+	proxy = proxyHTTPServer(cfg, handler, logger)
 	if proxy.ReadTimeout != 0 || proxy.WriteTimeout != 0 {
 		t.Fatalf("zero config should disable proxy read/write timeouts, got %v/%v", proxy.ReadTimeout, proxy.WriteTimeout)
 	}
@@ -66,7 +74,7 @@ func TestSlowTrickleBodyCutOffByReadTimeout(t *testing.T) {
 			_, _ = io.WriteString(w, "ok")
 		}
 	})
-	srv := proxyHTTPServer(cfg, handler)
+	srv := proxyHTTPServer(cfg, handler, discardLogger())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -98,6 +106,250 @@ func TestSlowTrickleBodyCutOffByReadTimeout(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler never finished reading the trickled body")
+	}
+}
+
+func startTestHTTPServer(t *testing.T, handler http.Handler) (*http.Server, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv, "http://" + ln.Addr().String()
+}
+
+func TestShutdownServersDrainsConcurrently(t *testing.T) {
+	proxyRelease := make(chan struct{})
+	proxyClosed := false
+	defer func() {
+		if !proxyClosed {
+			close(proxyRelease)
+		}
+	}()
+	otherRelease := make(chan struct{})
+	otherClosed := false
+	defer func() {
+		if !otherClosed {
+			close(otherRelease)
+		}
+	}()
+
+	started := make(chan string, 3)
+	blockingHandler := func(name, body string, release <-chan struct{}) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- name
+			<-release
+			_, _ = io.WriteString(w, body)
+		})
+	}
+	proxy, proxyURL := startTestHTTPServer(t, blockingHandler("proxy", "proxy ok", proxyRelease))
+	metrics, metricsURL := startTestHTTPServer(t, blockingHandler("metrics", "metrics ok", otherRelease))
+	admin, adminURL := startTestHTTPServer(t, blockingHandler("admin", "admin ok", otherRelease))
+	wantBodies := map[string]string{proxyURL: "proxy ok", metricsURL: "metrics ok", adminURL: "admin ok"}
+
+	type result struct {
+		url  string
+		body string
+		err  error
+	}
+	results := make(chan result, 3)
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, url := range []string{proxyURL, metricsURL, adminURL} {
+		go func(url string) {
+			resp, err := client.Get(url)
+			if err != nil {
+				results <- result{url: url, err: err}
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			results <- result{url: url, body: string(body), err: err}
+		}(url)
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight request did not reach handler")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- shutdownServers(ctx,
+			namedServer{name: "proxy", server: proxy},
+			namedServer{name: "metrics", server: metrics},
+			namedServer{name: "admin", server: admin},
+		)
+	}()
+
+	// While the proxy handler is still blocked, metrics and admin must already
+	// be shutting down (listeners closed) because all drains run concurrently.
+	// A sequential shutdown would leave them accepting connections until the
+	// proxy drain completes.
+	waitListenerClosed := func(url string) bool {
+		addr := strings.TrimPrefix(url, "http://")
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+			if err != nil {
+				return true
+			}
+			_ = conn.Close()
+			time.Sleep(5 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitListenerClosed(metricsURL) {
+		t.Fatal("metrics listener stayed open while proxy drain was still in progress")
+	}
+	if !waitListenerClosed(adminURL) {
+		t.Fatal("admin listener stayed open while proxy drain was still in progress")
+	}
+
+	close(proxyRelease)
+	proxyClosed = true
+	close(otherRelease)
+	otherClosed = true
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("shutdownServers returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not complete after releasing in-flight handlers")
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("in-flight request %s failed: %v", res.url, res.err)
+			}
+			if res.body != wantBodies[res.url] {
+				t.Fatalf("request %s body = %q, want %q", res.url, res.body, wantBodies[res.url])
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight request did not complete after shutdown")
+		}
+	}
+}
+
+func TestShutdownServersBoundedByDeadline(t *testing.T) {
+	release := make(chan struct{})
+	closed := false
+	defer func() {
+		if !closed {
+			close(release)
+		}
+	}()
+	proxyStarted := make(chan struct{}, 1)
+	proxy, proxyURL := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyStarted <- struct{}{}
+		<-release
+		_, _ = io.WriteString(w, "proxy done")
+	}))
+	metrics, metricsURL := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "metrics ok")
+	}))
+
+	// Keep one request in flight on the proxy server for the whole shutdown window.
+	proxyResult := make(chan error, 1)
+	go func() {
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get(proxyURL)
+		if err != nil {
+			proxyResult <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		proxyResult <- nil
+	}()
+	select {
+	case <-proxyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy request did not reach handler")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := shutdownServers(ctx,
+		namedServer{name: "proxy", server: proxy},
+		namedServer{name: "metrics", server: metrics},
+		namedServer{name: "admin", server: nil},
+	)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected shutdown error from timed-out proxy drain")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "shutdown proxy server") {
+		t.Fatalf("shutdown error = %v, want proxy context deadline exceeded", err)
+	}
+	if elapsed < 150*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("shutdown elapsed = %v, want bounded by ~200ms deadline", elapsed)
+	}
+
+	// The metrics listener closes even though the proxy drain is still active.
+	metricsClient := &http.Client{Timeout: time.Second}
+	if resp, err := metricsClient.Get(metricsURL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("metrics listener still accepting connections after shutdown")
+	}
+
+	close(release)
+	closed = true
+	select {
+	case err := <-proxyResult:
+		if err != nil {
+			t.Fatalf("in-flight proxy request failed after release: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight proxy request did not complete after release")
+	}
+}
+
+func TestServerErrorLogUsesStructuredLogger(t *testing.T) {
+	cfg := testTimeoutConfig()
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	servers := map[string]*http.Server{
+		"proxy":   proxyHTTPServer(cfg, handler, logger),
+		"admin":   adminHTTPServer(cfg, handler, logger),
+		"metrics": metricsHTTPServer(cfg, handler, logger),
+	}
+	for name, srv := range servers {
+		if srv.ErrorLog == nil {
+			t.Fatalf("%s server ErrorLog is nil", name)
+		}
+		buf.Reset()
+		srv.ErrorLog.Printf("synthetic %s failure", name)
+		var record map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+			t.Fatalf("%s ErrorLog output is not structured JSON: %v (output %q)", name, err, buf.String())
+		}
+		if record["level"] != "WARN" {
+			t.Fatalf("%s ErrorLog level = %v, want WARN", name, record["level"])
+		}
+		msg, _ := record["msg"].(string)
+		if !strings.Contains(msg, "synthetic "+name+" failure") {
+			t.Fatalf("%s ErrorLog msg = %q, want synthetic failure text", name, msg)
+		}
+	}
+
+	// WARN-level records are filtered out when the handler's minimum level is ERROR.
+	var quiet bytes.Buffer
+	errorOnly := slog.New(slog.NewJSONHandler(&quiet, &slog.HandlerOptions{Level: slog.LevelError}))
+	proxyHTTPServer(cfg, handler, errorOnly).ErrorLog.Printf("should be suppressed")
+	if quiet.Len() != 0 {
+		t.Fatalf("WARN-level server error log was emitted to an ERROR-level handler: %q", quiet.String())
 	}
 }
 
