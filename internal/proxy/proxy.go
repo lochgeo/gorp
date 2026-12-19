@@ -92,18 +92,19 @@ type headerKV struct {
 }
 
 type compiledRoute struct {
-	path             string
-	config           config.RouteConfig
-	requiresAuth     bool
-	allowedIssuers   map[string]struct{}
-	allowedAudiences map[string]struct{}
-	requiredScopes   []string
-	allowedHeaders   map[string]struct{} // nil means allowlist disabled for this route
-	maxInFlight      int64
-	inflight         *atomic.Int64
-	requestTimeout   time.Duration
-	proxy            *httputil.ReverseProxy
-	transport        *routeTransport
+	path                 string
+	config               config.RouteConfig
+	requiresAuth         bool
+	forwardAuthorization bool
+	allowedIssuers       map[string]struct{}
+	allowedAudiences     map[string]struct{}
+	requiredScopes       []string
+	allowedHeaders       map[string]struct{} // nil means allowlist disabled for this route
+	maxInFlight          int64
+	inflight             *atomic.Int64
+	requestTimeout       time.Duration
+	proxy                *httputil.ReverseProxy
+	transport            *routeTransport
 }
 
 // Handler routes and authenticates incoming requests before proxying them upstream.
@@ -212,18 +213,19 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			allowed = globalAllowed
 		}
 		cr := compiledRoute{
-			path:             rc.Path,
-			config:           rc,
-			requiresAuth:     rc.RequiresAuth(),
-			allowedIssuers:   stringSet(rc.AllowedIssuers),
-			allowedAudiences: stringSet(rc.AllowedAudiences),
-			requiredScopes:   append([]string(nil), rc.RequiredScopes...),
-			allowedHeaders:   allowed,
-			maxInFlight:      int64(rc.MaxInFlight),
-			inflight:         &atomic.Int64{},
-			requestTimeout:   rc.RequestTimeout.Duration,
-			proxy:            rp,
-			transport:        transport,
+			path:                 rc.Path,
+			config:               rc,
+			requiresAuth:         rc.RequiresAuth(),
+			forwardAuthorization: rc.ForwardAuthorization,
+			allowedIssuers:       stringSet(rc.AllowedIssuers),
+			allowedAudiences:     stringSet(rc.AllowedAudiences),
+			requiredScopes:       append([]string(nil), rc.RequiredScopes...),
+			allowedHeaders:       allowed,
+			maxInFlight:          int64(rc.MaxInFlight),
+			inflight:             &atomic.Int64{},
+			requestTimeout:       rc.RequestTimeout.Duration,
+			proxy:                rp,
+			transport:            transport,
 		}
 		routes = append(routes, cr)
 	}
@@ -381,10 +383,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Never trust client-supplied identity or authorization headers.
+	// Preserve the client's Authorization header only when this route opts in.
+	var forwardedAuthorization []string
+	if route.forwardAuthorization {
+		if values := r.Header.Values("Authorization"); len(values) > 0 {
+			forwardedAuthorization = append([]string(nil), values...)
+		}
+	}
+
+	// Never trust client-supplied identity or authorization headers by default.
 	h.stripTrustedHeaders(r.Header)
 	if route.allowedHeaders != nil {
 		pruneHeaders(r.Header, route.allowedHeaders)
+	}
+	if len(forwardedAuthorization) > 0 {
+		r.Header["Authorization"] = forwardedAuthorization
 	}
 	if h.requestIDHeader != "" && requestID != "" {
 		r.Header.Set(h.requestIDHeader, requestID)

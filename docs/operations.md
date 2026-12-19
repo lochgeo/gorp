@@ -273,7 +273,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 ## Security operations
 
 - **TLS:** Gorp listeners are plain HTTP. Terminate TLS at an ingress/load balancer/service mesh and keep Gorp on a private network. The `X-Gorp-*` identity trust model depends on clients not reaching upstreams or upstream-facing listeners directly.
-- **No token/private-key storage:** Gorp fetches public JWKS only, never private keys. Private signing keys stay with your IdP/lab.
+- **No token/private-key storage:** Gorp fetches public JWKS only, never private keys. Private signing keys stay with your IdP/lab. By default `Authorization` is stripped before proxying; if a route sets `forward_authorization: true`, the original token is forwarded and upstream/tracing/logging systems in that path must treat it as sensitive.
 - **Admin and metrics exposure:** neither has authentication. Bind admin to `127.0.0.1` (or a management port protected by NetworkPolicy); restrict metrics scraping to Prometheus/management networks.
 - **Header trust boundaries:** upstreams must accept identity headers only from Gorp. Avoid exposing upstreams via other paths that bypass Gorp.
 - **Key rotation runbook:** publish new key with old keys → switch issuer signing → observe `/admin/jwks` for new `kid` and `last_success` → wait token lifetime + skew → remove old key. See [Authentication](authentication.md#jwks-behavior-and-rotation).

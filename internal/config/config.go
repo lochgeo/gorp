@@ -104,22 +104,23 @@ type IssuerConfig struct {
 
 // RouteConfig configures one proxied route prefix.
 type RouteConfig struct {
-	Path             string   `yaml:"path"`
-	Upstream         string   `yaml:"upstream"`
-	Upstreams        []string `yaml:"upstreams"`
-	Auth             *bool    `yaml:"auth"`
-	RequiredScopes   []string `yaml:"required_scopes"`
-	AllowedIssuers   []string `yaml:"allowed_issuers"`
-	AllowedAudiences []string `yaml:"allowed_audiences"`
-	HeaderAllowlist  []string `yaml:"header_allowlist"`
-	UpstreamTimeout  Duration `yaml:"upstream_timeout"`
-	RequestTimeout   Duration `yaml:"request_timeout"`
-	UpstreamCooldown Duration `yaml:"upstream_cooldown"`
-	Retries          int      `yaml:"retries"`
-	MaxInFlight      int      `yaml:"max_in_flight"`
-	MaxIdleConns     int      `yaml:"max_idle_conns"`
-	MaxIdleConnsHost int      `yaml:"max_idle_conns_per_host"`
-	MaxConnsPerHost  int      `yaml:"max_conns_per_host"`
+	Path                 string   `yaml:"path"`
+	Upstream             string   `yaml:"upstream"`
+	Upstreams            []string `yaml:"upstreams"`
+	Auth                 *bool    `yaml:"auth"`
+	ForwardAuthorization bool     `yaml:"forward_authorization"`
+	RequiredScopes       []string `yaml:"required_scopes"`
+	AllowedIssuers       []string `yaml:"allowed_issuers"`
+	AllowedAudiences     []string `yaml:"allowed_audiences"`
+	HeaderAllowlist      []string `yaml:"header_allowlist"`
+	UpstreamTimeout      Duration `yaml:"upstream_timeout"`
+	RequestTimeout       Duration `yaml:"request_timeout"`
+	UpstreamCooldown     Duration `yaml:"upstream_cooldown"`
+	Retries              int      `yaml:"retries"`
+	MaxInFlight          int      `yaml:"max_in_flight"`
+	MaxIdleConns         int      `yaml:"max_idle_conns"`
+	MaxIdleConnsHost     int      `yaml:"max_idle_conns_per_host"`
+	MaxConnsPerHost      int      `yaml:"max_conns_per_host"`
 }
 
 // HeadersConfig configures inbound header handling, identity headers, and response headers.

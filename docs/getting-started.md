@@ -173,7 +173,7 @@ X-Gorp-Token-Expiry: 2026-12-19T08:00:00Z
 X-Request-Id: <reused or generated>
 ```
 
-The client's `Authorization` header is **not** forwarded.
+The client's `Authorization` header is **not** forwarded by default. If an upstream needs the original token (for example to make downstream calls), set `forward_authorization: true` on that route — Gorp still verifies the token and injects identity headers when `auth: true`, and the original `Authorization` value passes through unchanged. `Proxy-Authorization` is always stripped.
 
 ### Failure response shape
 
@@ -242,6 +242,7 @@ The lab's `token-gen` can also produce negative test tokens (`--invalid-signatur
 | Every token gets `wrong_audience` | Route/issuer `audiences` don't include the token `aud` | Add the token audience to the issuer's `audiences` |
 | `403 insufficient_scope` | Route `required_scopes` not all present in token `scope` | Request the scope or relax the route policy deliberately |
 | Upstream doesn't receive `Content-Type` | An allowlist is configured and omits it | Add it globally or via route `header_allowlist` |
+| Upstream expects the raw `Authorization` header | `Authorization` is stripped by default and cannot be allowlisted | Set `forward_authorization: true` on that route (see [Headers](headers.md#forwarding-authorization)) |
 | `allowed_issuers[0]` validation error | Route references an issuer string not present in `issuers` | Use the exact configured issuer string |
 | Reload did not apply listener change | Listeners and `admin.pprof_enabled` are immutable on reload | Restart the process for listener changes |
 

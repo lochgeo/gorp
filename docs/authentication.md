@@ -1,13 +1,13 @@
 # Authentication
 
-Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is never forwarded upstream. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
+Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is not forwarded upstream by default — routes can opt in with `forward_authorization: true` to pass the original `Authorization` header unchanged while still receiving identity headers. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
 
 ## Trust model
 
 - Gorp trusts the **issuer string** configured in `issuers[]` and the keys published at that issuer's `jwks_url`.
 - A request to a route with `auth: true` (the default) must carry `Authorization: Bearer <compact JWS>`.
 - Gorp verifies the signature and validates claims. On success it derives an identity and injects trusted headers upstream (see [Headers](headers.md)).
-- The client's `Authorization` header is stripped before proxying. Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients.
+- By default the client's `Authorization` header is stripped before proxying (`forward_authorization: false`). Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients. Set `forward_authorization: true` on a route only when its upstream also needs the original bearer token (see [Forwarding authorization](headers.md#forwarding-authorization)).
 - Gorp never holds signing private keys.
 
 ## Token format requirements

@@ -64,7 +64,7 @@ Gorp deliberately stays small and keeps the request path predictable:
 
 - **Included:** compact JWS verification, JWKS caching/refresh, claims/scope/issuer/audience policies, header allowlists and identity injection, response header hygiene, multi-upstream round-robin with passive health, bounded retries for bodyless idempotent requests, request limits, overload protection, hot reload, graceful drain, Prometheus metrics, admin endpoints, sampled access logs.
 - **Not included:** TLS termination (terminate at ingress/mesh), token introspection, JWE/encrypted tokens, response caching, WAF/DLP body inspection, per-client rate limiting, weighted or least-connections load balancing, active upstream health checks, clustering/distributed state, or custom CA/mTLS settings for upstreams.
-- Gorp never handles private signing keys and never forwards the client's `Authorization` header upstream.
+- Gorp never handles private signing keys and does not forward the client's `Authorization` header upstream by default; a route can opt in with `forward_authorization: true` when its upstream requires the original token (see [Headers](headers.md#forwarding-authorization)).
 
 ## Conventions used in these docs
 

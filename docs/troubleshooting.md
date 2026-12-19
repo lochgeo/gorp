@@ -39,7 +39,7 @@ On Kubernetes, port-forward the admin port (`kubectl port-forward deploy/gorp 90
 | `routes[i].path: must not end with / unless it is the root path` | Route `/api/` configured | Use `/api` (matches `/api/...`) |
 | `retries must be between 0 and 3` | Out-of-range retries | Use 0–3 |
 | `... reserved for Gorp identity headers` | Allowlist contains `X-Gorp-*` | Only allowlist client headers, not Gorp identity headers |
-| `... authorization or hop-by-hop header and cannot be allowlisted` | Allowlist contains `Authorization`, `Proxy-Authorization`, `Connection`, `TE`, etc. | Remove it; these are never passable |
+| `... authorization or hop-by-hop header and cannot be allowlisted` | Allowlist contains `Authorization`, `Proxy-Authorization`, `Connection`, `TE`, etc. | Remove it; allowlists never pass those. To forward `Authorization`, use `forward_authorization: true` on the route |
 | `headers.identity... must not be empty` / `is duplicated` / `is reserved` | Invalid custom identity header configuration | Give each identity header a unique, non-reserved valid name |
 | `headers.identity.extra_claims ... invalid claim name` | Claim name empty or contains whitespace | Use a single JWT claim name (e.g. `tenant_id`) |
 | `headers.response_headers.set ... hop-by-hop` | Trying to set `Connection`, `Transfer-Encoding`, etc. | Only set end-to-end response headers |
@@ -114,6 +114,7 @@ Notes:
 | Custom identity header missing | Identity header name configured custom, or token client_id empty (`X-Gorp-Client-Id` omitted), audience/scope empty | Check configured names and token claims; client_id falls back to `azp` |
 | Extra claim header missing | Claim missing/null/empty in token, or extra claim header not configured | Ensure token contains claim (lab: `--tenant-id acme`) and `headers.identity.extra_claims` maps it |
 | Client-spoofed `X-Gorp-*` appears upstream | Should not happen: all `X-Gorp-*` and configured identity headers are stripped before injection | Check actual upstream request with an echo endpoint; ensure request isn't bypassing Gorp |
+| Upstream expects the raw `Authorization` header | Default behavior strips `Authorization`; allowlists cannot include it | Set `forward_authorization: true` on that route; `Proxy-Authorization` is still stripped and the header is forwarded unchanged |
 | Request ID missing on upstream/response | `server.request_id_header: ""` or request went to health/metrics/admin handler | Set header name; note request IDs are only applied to proxy handler responses |
 | Response header strip/set not visible on `/health/ready` | Response hygiene applies only to proxy handler responses | Expected; configure security headers at ingress for health/admin or accept their bare responses |
 | `WWW-Authenticate`/`X-Content-Type-Options` missing on a 401 from a test | It is present for 401 auth failures (`WWW-Authenticate` only on 401; static headers on proxy handler responses) | Verify you're hitting a proxy route, not a load balancer error |

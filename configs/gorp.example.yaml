@@ -81,6 +81,7 @@ routes:
       - "https://api-1.internal.example"
       - "https://api-2.internal.example"
     auth: true
+    forward_authorization: false   # set true only if the upstream needs the original bearer token
     required_scopes:
       - read
     allowed_issuers:

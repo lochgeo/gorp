@@ -194,7 +194,8 @@ routes:
 - `allowed_issuers`: exact match against configured issuer strings; every listed value must exist in `issuers[]`.
 - `allowed_audiences`: at least one token audience must match. Remember the issuer-level `audiences` check runs first (`401 wrong_audience`); the route check narrows further (`403 audience_not_allowed`).
 - `required_scopes`: all listed scopes must be present (`403 insufficient_scope` otherwise).
-- These three fields are rejected when `auth: false`.
+- `forward_authorization`: set `true` only when the upstream needs the original `Authorization` header. The token is still verified and identity headers injected on authenticated routes; the header is forwarded unchanged even when an allowlist is configured, while `Proxy-Authorization` remains stripped. See [Forwarding authorization](headers.md#forwarding-authorization).
+- These three authorization fields are rejected when `auth: false`.
 
 ## Real-world routing patterns
 

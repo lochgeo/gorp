@@ -159,10 +159,14 @@ routes:
     upstream: %q
     auth: true
     required_scopes: [admin]
+  - path: "/forward"
+    upstream: %q
+    auth: true
+    forward_authorization: true
   - path: "/"
     upstream: %q
     auth: true
-`, proxyPort, metricsPort, adminPort, jwksServer.URL, jwksServer.URL+"/.well-known/jwks.json", upstream.URL, upstream.URL, upstream.URL)
+`, proxyPort, metricsPort, adminPort, jwksServer.URL, jwksServer.URL+"/.well-known/jwks.json", upstream.URL, upstream.URL, upstream.URL, upstream.URL)
 	configPath := filepath.Join(t.TempDir(), "gorp.yaml")
 	if err := os.WriteFile(configPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -283,6 +287,26 @@ routes:
 	}
 	if _, ok := headers["X-Gorp-Extra"]; ok {
 		t.Fatalf("spoofed X-Gorp-Extra leaked upstream")
+	}
+
+	// Route with forward_authorization: true passes the verified Authorization
+	// header upstream while keeping identity injection and default stripping intact.
+	status, body, raw = jsonRequest(t, client, http.MethodGet, proxyBase+"/forward", map[string]string{
+		"Authorization":       "Bearer " + valid,
+		"Proxy-Authorization": "Basic secret",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("forward route: status=%d body=%s", status, raw)
+	}
+	headers = body["headers"].(map[string]any)
+	if headerValue("Authorization") != "Bearer "+valid {
+		t.Fatalf("forwarded Authorization = %q", headerValue("Authorization"))
+	}
+	if headerValue("Proxy-Authorization") != "" {
+		t.Fatalf("Proxy-Authorization leaked upstream")
+	}
+	if headerValue("X-Gorp-Subject") != "lochan" || headerValue("X-Gorp-Authenticated") != "true" {
+		t.Fatalf("identity headers missing on forward route: %s", raw)
 	}
 
 	// Scope authorization: 403 without admin, 200 with admin.

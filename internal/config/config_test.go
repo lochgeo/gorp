@@ -425,6 +425,25 @@ func TestAdvancedConfigValidationErrors(t *testing.T) {
 	}
 }
 
+func TestForwardAuthorizationConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Routes[0].ForwardAuthorization || cfg.Routes[1].ForwardAuthorization {
+		t.Fatal("forward_authorization should default to false")
+	}
+
+	content := strings.Replace(validYAML, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    forward_authorization: true", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load with forward_authorization: %v", err)
+	}
+	if !cfg.Routes[1].ForwardAuthorization {
+		t.Fatal("forward_authorization was not parsed")
+	}
+}
+
 func TestRouteAllowedIssuerMustBeConfigured(t *testing.T) {
 	content := strings.Replace(validYAML, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    allowed_issuers: [\"http://unknown-issuer\"]", 1)
 	_, err := Load(writeTempConfig(t, content))

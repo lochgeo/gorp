@@ -229,6 +229,7 @@ Behavior details (conditional refresh, rotation, retries, key validation) are co
 | `upstream` | string | — | Single upstream absolute `http://`/`https://` URL. Mutually exclusive with `upstreams`. |
 | `upstreams` | list of strings | — | One or more unique upstream URLs (round-robin). Mutually exclusive with `upstream`. |
 | `auth` | bool | `true` | Require a valid bearer token and inject identity headers. Set `false` for explicitly public routes. |
+| `forward_authorization` | bool | `false` | When true, forwards the incoming `Authorization` header to the upstream unchanged after header filtering. On authenticated routes the token is still verified and identity headers are still injected; on public routes it is forwarded as-is without verification. `Proxy-Authorization` is always stripped. `Authorization` remains non-allowlistable; use this field to forward it. |
 | `required_scopes` | list of strings | `[]` | All listed scopes must be present in the token `scope`. Missing → `403 insufficient_scope`. Not allowed when `auth: false`. |
 | `allowed_issuers` | list of strings | `[]` | If non-empty, the verified token's issuer must be in this list, else `403 issuer_not_allowed`. Every value must exactly match a configured `issuers[].issuer`. Not allowed when `auth: false`. |
 | `allowed_audiences` | list of strings | `[]` | If non-empty, the token must contain at least one of these audiences, else `403 audience_not_allowed`. Not allowed when `auth: false`. |
@@ -251,6 +252,18 @@ Behavior details (conditional refresh, rotation, retries, key validation) are co
 - Unmatched requests return `404 {"error":"not_found"}`.
 
 ### Route-level authorization examples
+
+Forward the original bearer token only on routes whose upstream needs it (see [Forwarding authorization](headers.md#forwarding-authorization)):
+
+```yaml
+routes:
+  - path: "/downstream"
+    upstream: "http://orchestrator.internal:9000"
+    auth: true
+    required_scopes: [downstream:call]
+    forward_authorization: true
+    header_allowlist: [Content-Type, X-Request-Id]
+```
 
 ```yaml
 routes:

@@ -760,6 +760,108 @@ func TestIdentityHeaderCustomizationAndExtraClaims(t *testing.T) {
 	}
 }
 
+func TestForwardAuthorizationOption(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject: "lochan", Issuer: "http://localhost:9001",
+			Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+			TokenExpiry: time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC), Algorithm: "PS256",
+		},
+	}}
+	cfg := &config.Config{
+		HeaderAllowlist:           []string{"X-Allowed"},
+		HeaderAllowlistConfigured: true,
+		Routes: []config.RouteConfig{
+			{Path: "/forward", Upstream: upstream.server.URL, ForwardAuthorization: true, HeaderAllowlist: []string{"X-Allowed"}},
+			{Path: "/public-forward", Upstream: upstream.server.URL, Auth: boolPtr(false), ForwardAuthorization: true},
+			{Path: "/default", Upstream: upstream.server.URL},
+		},
+	}
+	h := newProxyForConfig(t, cfg, verifier)
+
+	// Authenticated route with forwarding enabled: token is verified, forwarded
+	// unchanged, and identity headers are still injected. Other stripping and
+	// allowlist rules continue to apply.
+	rec := doProxyRequest(t, h, http.MethodGet, "/forward", map[string]string{
+		"Authorization":       "Bearer valid-token",
+		"Proxy-Authorization": "Basic secret",
+		"X-Allowed":           "yes",
+		"X-Dropped":           "no",
+		"X-Gorp-Subject":      "attacker",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forward status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if got := echo.Headers.Get("Authorization"); got != "Bearer valid-token" {
+		t.Fatalf("forwarded Authorization=%q, want %q", got, "Bearer valid-token")
+	}
+	if echo.Headers.Get("Proxy-Authorization") != "" {
+		t.Fatalf("Proxy-Authorization leaked upstream")
+	}
+	if echo.Headers.Get("X-Allowed") != "yes" || echo.Headers.Get("X-Dropped") != "" {
+		t.Fatalf("allowlist behavior changed: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Gorp-Subject") != "lochan" || echo.Headers.Get("X-Gorp-Authenticated") != "true" {
+		t.Fatalf("identity headers not injected: %v", echo.Headers)
+	}
+
+	// Default route keeps stripping Authorization.
+	rec = doProxyRequest(t, h, http.MethodGet, "/default", map[string]string{"Authorization": "Bearer valid-token"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default status=%d", rec.Code)
+	}
+	echo = upstreamEcho{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("Authorization") != "" {
+		t.Fatalf("Authorization leaked on default route")
+	}
+
+	// Public route with forwarding enabled passes Authorization as-is and
+	// injects no identity headers; missing Authorization stays absent.
+	rec = doProxyRequest(t, h, http.MethodGet, "/public-forward", map[string]string{
+		"Authorization":       "Basic dXNlcjpwYXNz",
+		"Proxy-Authorization": "Basic secret",
+		"X-Dropped":           "no",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public forward status=%d", rec.Code)
+	}
+	echo = upstreamEcho{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("Authorization") != "Basic dXNlcjpwYXNz" {
+		t.Fatalf("public forwarded Authorization=%q", echo.Headers.Get("Authorization"))
+	}
+	if echo.Headers.Get("Proxy-Authorization") != "" || echo.Headers.Get("X-Dropped") != "" {
+		t.Fatalf("unexpected headers on public forward route: %v", echo.Headers)
+	}
+	for k := range echo.Headers {
+		if strings.HasPrefix(strings.ToLower(k), "x-gorp-") {
+			t.Fatalf("public route should not inject identity header %s", k)
+		}
+	}
+	rec = doProxyRequest(t, h, http.MethodGet, "/public-forward", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public forward without auth status=%d", rec.Code)
+	}
+	echo = upstreamEcho{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("Authorization") != "" {
+		t.Fatalf("unexpected Authorization when client sent none")
+	}
+}
+
 func TestResponseHeaderHygiene(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Server", "upstream-server")
