@@ -92,7 +92,7 @@ Every failure increments `gorp_auth_failures_total{issuer,alg,reason}` with the 
 
 At JWKS refresh, Gorp parses a `jose.JSONWebKeySet`, rejects the whole document if it contains non-public keys, invalid keys, duplicate `kid`s, or no usable keys with a `kid`. For each usable key it precomputes validation for its declared `alg`, or for all compatible supported algorithms when the JWK omits `alg`:
 
-- RSA: minimum 2048-bit modulus (`weak_key` otherwise)
+- RSA: minimum modulus depends on `token.min_rsa_bits` (default 3072-bit modulus; `weak_key` otherwise)
 - ECDSA: P-256 only for ES256, P-384 only for ES384
 - ML-DSA: public key parameters must match ML-DSA-44 / 65 / 87
 - EdDSA: Ed25519 public key
@@ -109,7 +109,7 @@ Each issuer gets an `IssuerJWKS` cache with:
 Refresh behavior:
 
 - **Conditional GET:** if a cached `ETag`/`Last-Modified` exists, the request sends `If-None-Match` / `If-Modified-Since`; `304 Not Modified` keeps the existing keys and counts as a successful refresh (`result="not_modified"`).
-- **Scheduling:** `Cache-Control: max-age=N` (positive N) sets the next refresh time; otherwise `refresh_interval` is used (default 5m). Failed refreshes retry after 5s once a previous document was loaded; a cache that has never loaded retries on every background pass.
+- **Scheduling:** `Cache-Control: max-age=N` (positive N) sets the base next refresh interval; otherwise `refresh_interval` is used (default 5m). Successful schedules and failed-refresh retries (`RetryInterval`, default 5s) are jittered symmetrically by ±15% via an injectable `JWKSOptions.Jitter` source; jitter is multiplicative so deadlines cannot move into the past, and when `max_key_age` is configured the jittered deadline is capped at `lastSuccess + max_key_age`. `nextRefresh` stores the jittered next refresh time on success or the jittered retry deadline after a failure, which is what `/admin/jwks` reports.
 - **Background loop:** `JWKSManager.Run` ticks every 15s and calls `MaybeRefresh` on each issuer. It never blocks request goroutines except when serializing with an in-progress refresh.
 - **Unknown `kid`:** triggers a synchronous refresh attempt if `now - lastAttempt >= 10s` (cooldown). This avoids fetching per bogus token while allowing fast key rotation pickup.
 - **Initial fetch:** startup fetches each issuer sequentially within a 10s context; failures leave readiness false (`jwks_unavailable`) and log a warning, while the process keeps running and retries in the background.

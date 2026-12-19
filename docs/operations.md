@@ -23,6 +23,7 @@ gorp --version                                 # print version, commit, build da
 2. Build the initial `app.State`:
    - create `JWKSManager` and fetch every issuer's JWKS (sequential, overall 10s window, per-fetch `refresh_timeout`)
    - build verifier policies, proxy handler, and route transports
+   - if `headers.allowlist_file` is not configured, log a warning that non-reserved client headers are forwarded in pass-through mode and recommend an allowlist for production (the same warning is emitted on each successful reload)
    - start the background JWKS refresh loop (15s ticker)
 3. Bind proxy, metrics, and optional admin listeners.
 4. Start the config file watcher and signal handlers.
@@ -181,6 +182,8 @@ Shows every configured issuer's cache state:
   ]
 }
 ```
+
+`next_refresh` is the jittered next scheduled refresh (or the jittered retry deadline after a failed refresh), and `seconds_until_refresh` is the countdown to that time; jitter is ±15% of the effective interval and is capped at `max_key_age` when configured.
 
 With `admin.pprof_enabled: true`, `/debug/pprof/*` is also registered. The pprof handlers themselves accept only **loopback peers** (`127.0.0.0/8` and `::1` via `RemoteAddr`); non-loopback requests receive `403 {"error":"forbidden","reason":"loopback_only"}` even if the admin listener is accidentally bound to a non-loopback address. Other admin endpoints are unaffected. pprof exposure still has CPU/memory overhead and reveals internals; enable it only temporarily on a loopback/management listener and turn it off afterward (changing `pprof_enabled` requires a restart).
 

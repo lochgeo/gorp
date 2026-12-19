@@ -21,6 +21,8 @@ Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens b
 - Prometheus metrics, optional admin/control listener, opt-in pprof, sampled access logs
 - YAML configuration with `GORP_*` environment overrides, static (`CGO_ENABLED=0`) builds
 
+> **FIPS note:** ML-DSA support implements the FIPS 204 algorithm; Gorp itself is not a FIPS 140-3 validated cryptographic module.
+
 ## Documentation
 
 Full multi-page documentation lives in [`docs/`](docs/README.md):
@@ -105,11 +107,11 @@ issuers:
     jwks_url: "https://issuer.example.com/.well-known/jwks.json"
     audiences: [resource-api]
     algorithms: [PS256, ES256, ML-DSA-65]
-    refresh_interval: 5m    # background refresh TTL; Cache-Control max-age overrides
+    refresh_interval: 5m    # background refresh TTL; Cache-Control max-age overrides; ±15% jitter
     refresh_timeout: 5s
 ```
 
-Algorithm policy is enforced per issuer against the intersection with the global `token.algorithms` list. Keys are pre-validated at JWKS load time (type, curve, RSA >= 2048 bits, ML-DSA parameter set). Removed keys stop being accepted at the next successful refresh.
+Algorithm policy is enforced per issuer against the intersection with the global `token.algorithms` list. Keys are pre-validated at JWKS load time (type, curve, RSA modulus >= `token.min_rsa_bits` (default 3072), ML-DSA parameter set). Removed keys stop being accepted at the next successful refresh.
 
 ### Headers
 
@@ -132,7 +134,7 @@ headers:
       X-Content-Type-Options: nosniff
 ```
 
-**Inbound header handling:** without a `headers.allowlist_file`, Gorp strips `X-Gorp-*`, `Authorization`, `Proxy-Authorization`, configured identity headers, and hop-by-hop headers, then passes through all other client headers. Routes can set `forward_authorization: true` to forward the incoming `Authorization` header unchanged (after verification on authenticated routes; `Proxy-Authorization` is still stripped). With an allowlist configured, only listed client headers pass; `Authorization` remains non-allowlistable and is only forwarded when `forward_authorization` is enabled. A route-level `header_allowlist` overrides the global list (including `[]` to drop all client headers on that route). Hop-by-hop headers and `X-Gorp-*` are rejected in allowlists. Gorp-injected identity headers always pass regardless of the allowlist. Go's transport may still add `X-Forwarded-For`, request ID, and default `User-Agent`/`Accept-Encoding` when absent. See [`docs/headers.md`](docs/headers.md#forwarding-authorization).
+**Inbound header handling:** without a `headers.allowlist_file`, Gorp strips `X-Gorp-*`, `Authorization`, `Proxy-Authorization`, configured identity headers, and hop-by-hop headers, then passes through all other client headers (it logs a startup/reload warning recommending an allowlist for production). Routes can set `forward_authorization: true` to forward the incoming `Authorization` header unchanged (after verification on authenticated routes; `Proxy-Authorization` is still stripped). With an allowlist configured, only listed client headers pass; `Authorization` remains non-allowlistable and is only forwarded when `forward_authorization` is enabled. A route-level `header_allowlist` overrides the global list (including `[]` to drop all client headers on that route). Hop-by-hop headers and `X-Gorp-*` are rejected in allowlists. Gorp-injected identity headers always pass regardless of the allowlist. Go's transport may still add `X-Forwarded-For`, request ID, and default `User-Agent`/`Accept-Encoding` when absent. See [`docs/headers.md`](docs/headers.md#forwarding-authorization).
 
 **Allowlist file formats (YAML or JSON):**
 

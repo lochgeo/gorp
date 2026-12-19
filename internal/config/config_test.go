@@ -53,6 +53,9 @@ func TestLoadValidConfig(t *testing.T) {
 	if cfg.Token.MaxSizeBytes != 12288 {
 		t.Fatalf("max size = %d", cfg.Token.MaxSizeBytes)
 	}
+	if cfg.Token.MinRSABits != DefaultMinRSABits || cfg.Token.EffectiveMinRSABits() != 3072 {
+		t.Fatalf("min rsa bits = %d (effective %d), want default %d", cfg.Token.MinRSABits, cfg.Token.EffectiveMinRSABits(), DefaultMinRSABits)
+	}
 	if len(cfg.Issuers) != 1 || len(cfg.Routes) != 2 {
 		t.Fatalf("unexpected counts: issuers=%d routes=%d", len(cfg.Issuers), len(cfg.Routes))
 	}
@@ -462,6 +465,61 @@ func TestForwardAuthorizationConfig(t *testing.T) {
 	}
 }
 
+func TestMinRSABitsConfig(t *testing.T) {
+	withValue := func(value string) string {
+		return strings.Replace(validYAML, "  max_size_bytes: 12288\n", "  max_size_bytes: 12288\n  min_rsa_bits: "+value+"\n", 1)
+	}
+
+	cfg, err := Load(writeTempConfig(t, withValue("2048")))
+	if err != nil {
+		t.Fatalf("Load min_rsa_bits=2048: %v", err)
+	}
+	if cfg.Token.MinRSABits != 2048 || cfg.Token.EffectiveMinRSABits() != 2048 {
+		t.Fatalf("min_rsa_bits = %d (effective %d), want 2048", cfg.Token.MinRSABits, cfg.Token.EffectiveMinRSABits())
+	}
+
+	cfg, err = Load(writeTempConfig(t, withValue("0")))
+	if err != nil {
+		t.Fatalf("Load min_rsa_bits=0: %v", err)
+	}
+	if cfg.Token.EffectiveMinRSABits() != DefaultMinRSABits {
+		t.Fatalf("effective min_rsa_bits for 0 = %d, want %d", cfg.Token.EffectiveMinRSABits(), DefaultMinRSABits)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"negative", "-1", "min_rsa_bits"},
+		{"below minimum", "2047", "min_rsa_bits"},
+		{"small", "1024", "min_rsa_bits"},
+		{"non-numeric", `"3072"`, "cannot unmarshal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTempConfig(t, withValue(tc.value)))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("GORP_TOKEN_MIN_RSA_BITS", "2048")
+		cfg, err := Load(writeTempConfig(t, validYAML))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Token.EffectiveMinRSABits() != 2048 {
+			t.Fatalf("env min_rsa_bits = %d, want 2048", cfg.Token.EffectiveMinRSABits())
+		}
+		t.Setenv("GORP_TOKEN_MIN_RSA_BITS", "not-a-number")
+		if _, err := Load(writeTempConfig(t, validYAML)); err == nil || !strings.Contains(err.Error(), "GORP_TOKEN_MIN_RSA_BITS") {
+			t.Fatalf("expected env parse error, got %v", err)
+		}
+	})
+}
+
 func TestPreserveHostConfig(t *testing.T) {
 	cfg, err := Load(writeTempConfig(t, validYAML))
 	if err != nil {
@@ -538,6 +596,35 @@ func TestRateLimitConfig(t *testing.T) {
 				t.Fatalf("error = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestServerReadWriteTimeoutConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.ReadTimeout.Duration != 0 || cfg.Server.WriteTimeout.Duration != 0 {
+		t.Fatalf("read/write timeouts should default to disabled: read=%v write=%v", cfg.Server.ReadTimeout.Duration, cfg.Server.WriteTimeout.Duration)
+	}
+
+	content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  read_timeout: 45s\n  write_timeout: 90s", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load with timeouts: %v", err)
+	}
+	if cfg.Server.ReadTimeout.Duration != 45*time.Second || cfg.Server.WriteTimeout.Duration != 90*time.Second {
+		t.Fatalf("timeouts not parsed: read=%v write=%v", cfg.Server.ReadTimeout.Duration, cfg.Server.WriteTimeout.Duration)
+	}
+
+	for _, tc := range []struct{ edit, want string }{
+		{"  read_timeout: -1s\n", "read_timeout"},
+		{"  write_timeout: -1s\n", "write_timeout"},
+	} {
+		content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n"+tc.edit, 1)
+		if _, err := Load(writeTempConfig(t, content)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %s negative error containing %q, got %v", tc.edit, tc.want, err)
+		}
 	}
 }
 

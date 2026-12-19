@@ -22,9 +22,9 @@ Gorp verifies compact JWS access tokens locally using public keys fetched from e
 
 | JWS `alg` | Key type and requirements | Notes |
 |---|---|---|
-| `PS256` | RSA ≥ 2048 bits (3072 recommended) | RSASSA-PSS with SHA-256. Common default for workforce/OIDC IdPs. |
-| `PS384` | RSA ≥ 2048 bits (3072/4096 recommended) | RSASSA-PSS with SHA-384. |
-| `RS256` | RSA ≥ 2048 bits (3072 recommended) | RSASSA-PKCS1-v1_5 with SHA-256; compatibility option. |
+| `PS256` | RSA ≥ `token.min_rsa_bits` (default 3072) | RSASSA-PSS with SHA-256. Common default for workforce/OIDC IdPs. |
+| `PS384` | RSA ≥ `token.min_rsa_bits` (default 3072) | RSASSA-PSS with SHA-384. |
+| `RS256` | RSA ≥ `token.min_rsa_bits` (default 3072) | RSASSA-PKCS1-v1_5 with SHA-256; compatibility option. |
 | `ES256` | ECDSA P-256 | Compact tokens, fast verification, common default. |
 | `ES384` | ECDSA P-384 | Larger signature; slightly more CPU than ES256. |
 | `ML-DSA-44` | `crypto/mldsa` ML-DSA-44 (`kty: "AKP"`, RFC 9964) | FIPS 204 post-quantum; requires Go 1.27+ (Gorp is built/tested with Go 1.27.5). |
@@ -32,9 +32,13 @@ Gorp verifies compact JWS access tokens locally using public keys fetched from e
 | `ML-DSA-87` | ML-DSA-87 | Strongest ML-DSA parameter set; highest verification cost and largest tokens. |
 | `EdDSA` | Ed25519 (`kty: "OKP"`, `crv: "Ed25519"`) | Optional addition; fast with small keys/tokens. |
 
-Rejected regardless of configuration: `none`, `HS256`/`HS384`/`HS512` and any HMAC algorithm, `RS1`, weak RSA keys (< 2048 bits), unknown algorithms, and algorithms absent from the effective issuer policy.
+Rejected regardless of configuration: `none`, `HS256`/`HS384`/`HS512` and any HMAC algorithm, `RS1`, weak RSA keys (below `token.min_rsa_bits`), unknown algorithms, and algorithms absent from the effective issuer policy.
+
+> **Upgrade note - RSA floor tightened to 3072 bits:** the default minimum RSA key size is **3072 bits** (`token.min_rsa_bits`, allowed range 2048+). Deployments whose issuer still publishes 2048-bit RSA keys must set `token.min_rsa_bits: 2048` explicitly; otherwise requests signed with those keys fail closed with `401 weak_key`.
 
 > Gorp supports EdDSA in code and tests, but the local `gorp-lab` key generator currently ships the original eight algorithms (RSA/ECDSA/ML-DSA). Use your own issuer keys or extend the lab if you want to exercise EdDSA locally.
+
+> **FIPS note:** ML-DSA support implements the FIPS 204 algorithm (using Go's `crypto/mldsa`); Gorp itself is not a FIPS 140-3 validated cryptographic module.
 
 **Algorithm policy is layered:** a token algorithm is accepted only when it appears in **both** `token.algorithms` and the matching issuer's `algorithms`. Configuration validation already rejects issuer algorithms outside the global list, and the verifier computes the intersection at runtime anyway.
 
@@ -106,7 +110,7 @@ Gorp fetches a standard `{"keys":[...]}` JWKS document. During refresh:
 - Keys without a `kid` are ignored (if no usable keys remain, the refresh fails).
 - Duplicate `kid`s fail the refresh.
 - For each key, Gorp precomputes whether it is valid for its declared `alg` (or all compatible algorithms if `alg` is omitted):
-  - RSA keys need at least 2048 bits (`weak_key` otherwise)
+  - RSA keys need at least `token.min_rsa_bits` bits (default 3072; `weak_key` otherwise)
   - `ES256` requires a P-256 key; `ES384` requires P-384
   - `ML-DSA-*` requires matching parameter set
   - `EdDSA` requires an Ed25519 public key
@@ -159,7 +163,7 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
 | `alg` not allowed for this issuer (including `none`, HMAC, unknown) | 401 | `unauthorized` | `unsupported_alg` |
 | `kid` not found in issuer's cached JWKS (after one allowed refresh) | 401 | `unauthorized` | `unknown_kid` |
 | JWK `alg` does not equal token `alg` | 401 | `unauthorized` | `key_algorithm_mismatch` |
-| RSA key below 2048 bits | 401 | `unauthorized` | `weak_key` |
+| RSA key below `token.min_rsa_bits` (default 3072 bits; lowest configurable 2048) | 401 | `unauthorized` | `weak_key` |
 | Key type/curve/parameters do not match `alg` | 401 | `unauthorized` | `invalid_token` |
 | Signature verification fails | 401 | `unauthorized` | `bad_signature` |
 | Token expired beyond clock skew | 401 | `unauthorized` | `expired` |
@@ -190,8 +194,8 @@ Route policy checks happen **after** full token verification, so a valid token f
 - **Startup:** every issuer's JWKS is fetched before readiness can become `ready`. Failures are logged; the API stays unready (`503 jwks_unavailable`) while the background loop retries (every 15s).
 - **Caching:** keys are indexed by `kid` and pre-validated. Requests never fetch JWKS unless an unknown `kid` arrives.
 - **Conditional refresh:** Gorp sends `If-None-Match` / `If-Modified-Since` when it has `ETag` / `Last-Modified` values. `304 Not Modified` is a successful refresh (`result="not_modified"`) and keeps the current keys.
-- **Refresh schedule:** a positive `Cache-Control: max-age` sets the next refresh deadline; otherwise `issuers[].refresh_interval` (default 5m) is used. The background ticker wakes every 15s, so effective refresh granularity is up to ~15s after the deadline.
-- **Failures:** the old key set stays active on fetch/parse failure; failures are counted in `gorp_jwks_refreshes_total{issuer,result="error"}` and exposed via `/admin/jwks`. When a previous document exists, the background loop retries on subsequent ticks (minimum 5s retry gate).
+- **Refresh schedule:** a positive `Cache-Control: max-age` sets the base next refresh interval; otherwise `issuers[].refresh_interval` (default 5m) is used. Each successful refresh schedules the next attempt with symmetric **±15% jitter** (multiplicative, so it never schedules in the past) to avoid synchronized refreshes across replicas. When `max_key_age` is configured, the jittered deadline is capped at `lastSuccess + max_key_age` so the schedule never exceeds the staleness bound. The background ticker wakes every 15s, so effective refresh granularity is up to ~15s after the deadline.
+- **Failures:** the old key set stays active on fetch/parse failure; failures are counted in `gorp_jwks_refreshes_total{issuer,result="error"}` and exposed via `/admin/jwks`. Retries are gated by a jittered `RetryInterval` (default 5s ±15%; ~4.25-5.75s) and also require a background pass, which retries both loaded and not-yet-loaded caches after the backoff.
 - **Key staleness cap (`max_key_age`):** optional per-issuer bound (default `0s` = unbounded) on how long cached keys remain usable without a successful refresh. Once `now - lastSuccess > max_key_age`, lookups fail closed as `401 unknown_kid`, `Ready()`/readiness becomes false (`503 jwks_unavailable`), and `/admin/jwks` reports `ready: false`. A successful refresh restores service immediately. This trades availability during long IdP/JWKS outages for bounded revocation staleness (keys rotated out by the issuer cannot remain accepted forever if refresh is blocked); set a finite value such as 24h–7d appropriate to your refresh interval and token lifetime.
 - **Unknown `kid`:** on a valid-looking token with an unknown `kid`, Gorp performs one synchronous refresh if at least 10s have passed since the last attempt (cooldown). Repeated bogus `kid`s cannot force a fetch per request.
 - **Fetch limits:** 1 MiB response body, per-fetch timeout `refresh_timeout` (default 5s), HTTP client timeout 15s. Redirects are permitted only within the same origin (scheme, host, and port as the configured `jwks_url`), at most 3 hops, and `https -> http` downgrades are always rejected; rejected redirects fail the refresh (surfaced via logs, `gorp_jwks_refreshes_total{result="error"}`, and `/admin/jwks`).
@@ -247,6 +251,8 @@ curl -s http://127.0.0.1:9090/metrics | grep '^gorp_auth_failures_total'
 ```
 
 The lab `token-gen` rejects unsupported algorithms (`none`, `HS256`, `RS1`, unknown) with a non-zero exit and empty stdout; use a small Go/script test if you need to craft malformed tokens that the generator intentionally refuses.
+
+**Independent JOSE interop vectors:** `internal/auth/testdata/interop/` contains tokens and a JWKS generated by the independent JavaScript `jose` library (not go-jose) for all nine supported algorithms, plus negative wrong-`kid` / algorithm-key mismatch vectors. `go test ./internal/auth/...` runs them via `TestInteropVectorsFromJose`; see the fixture `README.md` and `generate.mjs` for provenance and regeneration.
 
 ## Enterprise issuer patterns
 

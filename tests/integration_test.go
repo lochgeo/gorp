@@ -141,6 +141,7 @@ admin:
 token:
   clock_skew: 30s
   max_size_bytes: 12288
+  min_rsa_bits: 2048
   algorithms: [PS256]
 headers:
   response_headers:

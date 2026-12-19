@@ -1810,3 +1810,187 @@ func TestTrailersStrippedBeforeUpstream(t *testing.T) {
 		t.Fatalf("allowlist mode: allowed trailer lost: %q (%v)", v, got.trailer)
 	}
 }
+func TestStripTrustedHeadersUnderscoreVariants(t *testing.T) {
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{
+			Identity: config.IdentityHeadersConfig{
+				// Operator-configured name that itself contains underscores.
+				Subject: "X_Tenant_Id",
+				ExtraClaims: map[string]string{
+					"X-Dept-Code": "dept_code",
+				},
+			},
+		},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+
+	hdr := http.Header{
+		"X_Gorp_Subject":      {"evil"},
+		"x_gorp_subject":      {"evil"},
+		"X-Gorp_Subject":      {"evil"},
+		"X_Gorp_Anything":     {"evil"},
+		"Proxy_Authorization": {"evil"},
+		"proxy_authorization": {"evil"},
+		// Variants of the underscore-configured subject name, both directions.
+		"X_Tenant_Id": {"evil"},
+		"x_tenant_id": {"evil"},
+		"X-Tenant-Id": {"evil"},
+		"x-tenant-id": {"evil"},
+		// Underscore variant of a dash-configured extra-claim header name.
+		"X_Dept_Code": {"evil"},
+		// Unrelated headers are kept, including ones containing underscores.
+		"X-Normal":      {"keep"},
+		"x-normal_lone": {"keep"},
+		"Content-Type":  {"application/json"},
+	}
+	h.stripTrustedHeaders(hdr)
+	for _, gone := range []string{
+		"X_Gorp_Subject", "x_gorp_subject", "X-Gorp_Subject", "X_Gorp_Anything",
+		"Proxy_Authorization", "proxy_authorization",
+		"X_Tenant_Id", "x_tenant_id", "X-Tenant-Id", "x-tenant-id",
+		"X_Dept_Code",
+	} {
+		if _, ok := hdr[gone]; ok {
+			t.Fatalf("underscore/dash variant %q was not stripped: %v", gone, hdr)
+		}
+	}
+	for _, kept := range []string{"X-Normal", "x-normal_lone", "Content-Type"} {
+		if _, ok := hdr[kept]; !ok {
+			t.Fatalf("unrelated header %q was stripped: %v", kept, hdr)
+		}
+	}
+}
+
+func TestUnderscoreIdentityHeadersDoNotReachUpstream(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	identity := &auth.Identity{
+		Subject: "victim", Issuer: "http://localhost:9001",
+		Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+		TokenExpiry: time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC), Algorithm: "PS256",
+	}
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{"valid-token": identity}}
+
+	// Default dash identity names: underscore variants must not collide with
+	// the injected X-Gorp-Subject at CGI-style upstreams.
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/", Upstream: upstream.server.URL},
+	}, verifier)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer valid-token")
+	req.Header.Set("X_Gorp_Subject", "evil-underscore")
+	req.Header.Set("X-Gorp-Subject", "evil-dash")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := echo.Headers["X_Gorp_Subject"]; ok {
+		t.Fatalf("underscore identity header reached upstream: %v", echo.Headers)
+	}
+	subjectKeys := 0
+	for k := range echo.Headers {
+		if normalizedHeaderEqual(k, "x-gorp-subject") {
+			subjectKeys++
+			if k != "X-Gorp-Subject" {
+				t.Fatalf("non-canonical subject key %q reached upstream: %v", k, echo.Headers)
+			}
+		}
+	}
+	if subjectKeys != 1 || echo.Headers.Get("X-Gorp-Subject") != "victim" {
+		t.Fatalf("upstream subject headers = %v, want single injected X-Gorp-Subject=victim", echo.Headers)
+	}
+
+	// Underscore-configured identity name: injection still works under the
+	// configured name, and neither client variant survives.
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{Identity: config.IdentityHeadersConfig{Subject: "X_Tenant_Id"}},
+		Routes:  []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL}},
+	}
+	h2 := newProxyForConfig(t, cfg, verifier)
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer valid-token")
+	req.Header.Set("X-Tenant-Id", "evil-dash")
+	req.Header.Set("X_Tenant_Id", "evil-underscore")
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("underscore-configured status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	tenantKeys := 0
+	for k := range echo.Headers {
+		if normalizedHeaderEqual(k, "x-tenant-id") {
+			tenantKeys++
+			if k != "X_tenant_id" {
+				t.Fatalf("unexpected tenant key %q reached upstream: %v", k, echo.Headers)
+			}
+		}
+	}
+	if tenantKeys != 1 || echo.Headers.Get("X_Tenant_Id") != "victim" {
+		t.Fatalf("upstream tenant headers = %v, want single injected X_Tenant_Id=victim", echo.Headers)
+	}
+}
+func TestDotSegmentPathsRejected(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/api", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+		{Path: "/files", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+		{Path: "/v1.2", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+
+	// Bare handler: encoded and plain dot segments never reach the upstream.
+	rejected := []string{
+		"/api/../admin",
+		"/api/./admin",
+		"/api/%2e%2e/admin",
+		"/api/%2e%2e%2fadmin",
+		"/api/..%2fadmin",
+		"/api/..;/admin",
+		"/api/%2e%2e%5cadmin",
+		"/api/..\\admin",
+	}
+	for _, target := range rejected {
+		rec := doProxyRequest(t, h, http.MethodGet, target, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("target %q status=%d body=%s, want 400", target, rec.Code, rec.Body.String())
+		}
+		if decodeJSONMap(t, rec)["reason"] != "dot_segment" {
+			t.Fatalf("target %q body=%s, want dot_segment reason", target, rec.Body.String())
+		}
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called %d times for dot-segment paths", upstream.calls.Load())
+	}
+
+	// Same forms through a ServeMux wired like cmd/gorp ("/" -> proxy handler):
+	// the mux only redirects literal dot segments, so encoded forms reach the
+	// handler and must be rejected there.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", h.ServeHTTP)
+	for _, target := range []string{"/api/%2e%2e/admin", "/api/%2e%2e%2fadmin", "/api/..%2fadmin", "/api/..;/admin"} {
+		rec := doProxyRequest(t, mux, http.MethodGet, target, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("mux target %q status=%d body=%s, want 400", target, rec.Code, rec.Body.String())
+		}
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called %d times via mux for dot-segment paths", upstream.calls.Load())
+	}
+
+	// Benign paths with dots in filenames still proxy.
+	for _, target := range []string{"/files/report..pdf", "/v1.2/items", "/api/normal"} {
+		rec := doProxyRequest(t, h, http.MethodGet, target, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("benign target %q status=%d body=%s, want 200", target, rec.Code, rec.Body.String())
+		}
+	}
+}
