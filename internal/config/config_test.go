@@ -335,6 +335,24 @@ func TestDefaultConfigValues(t *testing.T) {
 	if cfg.Headers.Identity.Subject != "X-Gorp-Subject" || cfg.Headers.Identity.ClientID != "X-Gorp-Client-Id" {
 		t.Fatalf("unexpected identity defaults: %+v", cfg.Headers.Identity)
 	}
+	if cfg.Token.MaxLifetime.Duration != 0 {
+		t.Fatalf("max_lifetime should default to 0 (disabled), got %v", cfg.Token.MaxLifetime.Duration)
+	}
+}
+
+func TestMaxLifetimeConfig(t *testing.T) {
+	content := strings.Replace(validYAML, "  clock_skew: 30s\n", "  clock_skew: 30s\n  max_lifetime: 20m\n", 1)
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Token.MaxLifetime.Duration != 20*time.Minute {
+		t.Fatalf("max_lifetime = %v, want 20m", cfg.Token.MaxLifetime.Duration)
+	}
+	content = strings.Replace(validYAML, "  clock_skew: 30s\n", "  clock_skew: 30s\n  max_lifetime: -1s\n", 1)
+	if _, err := Load(writeTempConfig(t, content)); err == nil || !strings.Contains(err.Error(), "max_lifetime") {
+		t.Fatalf("expected negative max_lifetime error, got %v", err)
+	}
 }
 
 func TestRouteLevelPoliciesAndHeaderOverrides(t *testing.T) {

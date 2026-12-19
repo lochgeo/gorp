@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,60 @@ func TestClaimsValidVariants(t *testing.T) {
 		_, err := strict.verifier.Verify(context.Background(), signToken(t, strict.keys["PS256"], claims))
 		requireAuthError(t, err, ReasonExpired)
 	})
+}
+
+func TestMaxLifetime(t *testing.T) {
+	const cap = 10 * time.Minute
+	h := newTestHarness(t, func(cfg *config.Config) {
+		cfg.Token.MaxLifetime = config.Duration{Duration: cap}
+	}, nil)
+	k := h.keys["PS256"]
+	now := time.Now().UTC()
+	claimsWith := func(iat, exp time.Time, includeIat bool) map[string]any {
+		c := baseClaims(h.issuer())
+		c["nbf"] = now.Add(-time.Minute).Unix()
+		c["exp"] = exp.Unix()
+		if includeIat {
+			c["iat"] = iat.Unix()
+		} else {
+			delete(c, "iat")
+		}
+		return c
+	}
+
+	// Exactly at the cap passes.
+	if _, err := h.verifier.Verify(context.Background(), signToken(t, k, claimsWith(now, now.Add(cap), true))); err != nil {
+		t.Fatalf("exact cap should pass: %v", err)
+	}
+	// Clock skew tolerance at the boundary passes.
+	if _, err := h.verifier.Verify(context.Background(), signToken(t, k, claimsWith(now, now.Add(cap+30*time.Second), true))); err != nil {
+		t.Fatalf("cap + clock_skew should pass: %v", err)
+	}
+	// Beyond the cap + clock skew is rejected with the distinct reason.
+	_, err := h.verifier.Verify(context.Background(), signToken(t, k, claimsWith(now, now.Add(cap+time.Minute), true)))
+	requireAuthError(t, err, ReasonTokenTooLongLived)
+
+	// Missing iat is rejected when the cap is enabled.
+	_, err = h.verifier.Verify(context.Background(), signToken(t, k, claimsWith(now, now.Add(5*time.Minute), false)))
+	requireAuthError(t, err, ReasonInvalidClaims)
+
+	// Distinct reason is recorded in auth failure metrics.
+	rec := httptest.NewRecorder()
+	h.metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	want := `gorp_auth_failures_total{alg="PS256",issuer="` + h.issuer() + `",reason="token_too_long_lived"} 1`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("missing metric %q\n%s", want, rec.Body.String())
+	}
+
+	// Disabled (0) keeps prior behavior: iat optional and long lifetimes accepted.
+	disabled := newTestHarness(t, nil, nil)
+	disabledClaims := baseClaims(disabled.issuer())
+	disabledClaims["nbf"] = now.Add(-time.Minute).Unix()
+	disabledClaims["exp"] = now.Add(2 * time.Hour).Unix()
+	delete(disabledClaims, "iat")
+	if _, err := disabled.verifier.Verify(context.Background(), signToken(t, disabled.keys["PS256"], disabledClaims)); err != nil {
+		t.Fatalf("disabled max_lifetime should allow missing iat/long-lived token: %v", err)
+	}
 }
 
 func TestExtraClaimHeaders(t *testing.T) {
