@@ -495,16 +495,13 @@ func (h *Handler) match(path string) *compiledRoute {
 }
 
 func (h *Handler) acquireGlobal() bool {
-	for {
-		cur := h.globalInflight.Load()
-		if h.globalMaxInFlight > 0 && cur >= h.globalMaxInFlight {
-			return false
-		}
-		if h.globalInflight.CompareAndSwap(cur, cur+1) {
-			h.metrics.GlobalInflightInc()
-			return true
-		}
+	n := h.globalInflight.Add(1)
+	if h.globalMaxInFlight > 0 && n > h.globalMaxInFlight {
+		h.globalInflight.Add(-1)
+		return false
 	}
+	h.metrics.GlobalInflightInc()
+	return true
 }
 
 func (h *Handler) releaseGlobal() {
@@ -513,15 +510,12 @@ func (h *Handler) releaseGlobal() {
 }
 
 func (r *compiledRoute) acquireInflight() bool {
-	for {
-		cur := r.inflight.Load()
-		if r.maxInFlight > 0 && cur >= r.maxInFlight {
-			return false
-		}
-		if r.inflight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
+	n := r.inflight.Add(1)
+	if r.maxInFlight > 0 && n > r.maxInFlight {
+		r.inflight.Add(-1)
+		return false
 	}
+	return true
 }
 
 func (r *compiledRoute) releaseInflight() {

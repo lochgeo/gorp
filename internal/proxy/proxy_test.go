@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1151,6 +1152,119 @@ func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
 	body = decodeJSONMap(t, rec)
 	if body["error"] != "bad_gateway" {
 		t.Fatalf("dead upstream body = %v", body)
+	}
+}
+
+func TestInflightAdmissionBoundaryAndStress(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{MaxInFlight: 3},
+		Routes: []config.RouteConfig{{
+			Path: "/", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false), MaxInFlight: 2,
+		}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	route := &h.routes[0]
+
+	for i := 0; i < 3; i++ {
+		if !h.acquireGlobal() {
+			t.Fatalf("global acquire %d unexpectedly rejected", i)
+		}
+	}
+	if h.acquireGlobal() {
+		t.Fatal("global acquire succeeded above max")
+	}
+	if got := h.globalInflight.Load(); got != 3 {
+		t.Fatalf("global counter after rejected acquire = %d, want 3", got)
+	}
+	h.releaseGlobal()
+	if !h.acquireGlobal() {
+		t.Fatal("global acquire after release failed")
+	}
+	for i := 0; i < 3; i++ {
+		h.releaseGlobal()
+	}
+	if got := h.globalInflight.Load(); got != 0 {
+		t.Fatalf("global counter after releases = %d, want 0", got)
+	}
+
+	for i := 0; i < 2; i++ {
+		if !route.acquireInflight() {
+			t.Fatalf("route acquire %d unexpectedly rejected", i)
+		}
+	}
+	if route.acquireInflight() {
+		t.Fatal("route acquire succeeded above max")
+	}
+	if got := route.inflight.Load(); got != 2 {
+		t.Fatalf("route counter after rejected acquire = %d, want 2", got)
+	}
+	route.releaseInflight()
+	if !route.acquireInflight() {
+		t.Fatal("route acquire after release failed")
+	}
+	route.releaseInflight()
+	route.releaseInflight()
+	if got := route.inflight.Load(); got != 0 {
+		t.Fatalf("route counter after releases = %d, want 0", got)
+	}
+
+	const workers = 32
+	const iterations = 1000
+	var (
+		wg       sync.WaitGroup
+		current  atomic.Int64
+		maxSeen  atomic.Int64
+		admitted atomic.Int64
+		rejected atomic.Int64
+		negative atomic.Bool
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				if !h.acquireGlobal() {
+					rejected.Add(1)
+					continue
+				}
+				if !route.acquireInflight() {
+					h.releaseGlobal()
+					rejected.Add(1)
+					continue
+				}
+				n := current.Add(1)
+				for {
+					seen := maxSeen.Load()
+					if n <= seen || maxSeen.CompareAndSwap(seen, n) {
+						break
+					}
+				}
+				admitted.Add(1)
+				runtime.Gosched()
+				if current.Add(-1) < 0 {
+					negative.Store(true)
+				}
+				route.releaseInflight()
+				h.releaseGlobal()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if negative.Load() {
+		t.Fatal("concurrent admitted counter went negative")
+	}
+	if got := maxSeen.Load(); got > 2 {
+		t.Fatalf("max concurrent admitted = %d, want <= 2", got)
+	}
+	if admitted.Load() == 0 || rejected.Load() == 0 {
+		t.Fatalf("stress test did not exercise both outcomes: admitted=%d rejected=%d", admitted.Load(), rejected.Load())
+	}
+	if got := h.globalInflight.Load(); got != 0 {
+		t.Fatalf("global counter leaked: %d", got)
+	}
+	if got := route.inflight.Load(); got != 0 {
+		t.Fatalf("route counter leaked: %d", got)
 	}
 }
 
