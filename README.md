@@ -44,6 +44,8 @@ go build ./cmd/gorp
 
 CI (`.github/workflows/ci.yml`) runs formatting, vet, `govulncheck`, `-race` tests, fuzz smoke, benchmarks smoke, and a static build on Linux. Actions are pinned to full commit SHAs with version comments; `.github/dependabot.yml` keeps Go modules and GitHub Actions pins up to date.
 
+Releases are tagged `vX.Y.Z` on `main`; `.github/workflows/release.yml` builds static linux/darwin/windows binaries (amd64/arm64), publishes `SHA256SUMS`, and creates a GitHub Release. See [Operations → Release process](docs/operations.md#release-process) and [`CHANGELOG.md`](CHANGELOG.md).
+
 ## Usage
 
 ```sh
