@@ -1,0 +1,55 @@
+# Optional NetworkPolicy example for Gorp. Adapt namespaces, labels, and egress
+# destinations to your cluster before applying. This file is intentionally not
+# named .yaml so `kubectl apply -f gorp.yaml` does not create it implicitly.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gorp
+  labels:
+    app.kubernetes.io/name: gorp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gorp
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # Proxy traffic from the ingress controller namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Metrics scraping from the monitoring namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # DNS resolution (adjust to your cluster DNS namespace/pods).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Upstream services (adjust labels/namespace/port).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: resource-api
+      ports:
+        - protocol: TCP
+          port: 9002
+    # HTTPS egress for issuer JWKS endpoints. Tighten to issuer CIDRs/IPs where
+    # possible or route through an egress gateway with an FQDN policy.
+    - ports:
+        - protocol: TCP
+          port: 443
