@@ -711,18 +711,31 @@ func NewJWKSManager(specs []IssuerSpec, source JWKSSource, opts JWKSOptions, m *
 	return mgr
 }
 
-// Start performs the initial JWKS fetch for every issuer.
+// Start performs the initial JWKS fetch for every issuer concurrently.
 func (m *JWKSManager) Start(ctx context.Context) map[string]error {
-	errs := make(map[string]error)
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		errs = make(map[string]error)
+	)
 	for _, issuer := range m.order {
-		if err := m.caches[issuer].Refresh(ctx); err != nil {
-			errs[issuer] = err
-		}
+		cache := m.caches[issuer]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cache.Refresh(ctx); err != nil {
+				mu.Lock()
+				errs[issuer] = err
+				mu.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
 	return errs
 }
 
-// Run periodically refreshes caches until ctx is canceled.
+// Run periodically refreshes caches until ctx is canceled. Due issuers are
+// refreshed concurrently so one slow issuer does not delay the others.
 func (m *JWKSManager) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 15 * time.Second
@@ -734,9 +747,16 @@ func (m *JWKSManager) Run(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			var wg sync.WaitGroup
 			for _, issuer := range m.order {
-				_ = m.caches[issuer].MaybeRefresh(ctx)
+				cache := m.caches[issuer]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_ = cache.MaybeRefresh(ctx)
+				}()
 			}
+			wg.Wait()
 		}
 	}
 }
