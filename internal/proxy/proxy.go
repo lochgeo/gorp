@@ -144,20 +144,24 @@ type compiledRoute struct {
 
 // Handler routes and authenticates incoming requests before proxying them upstream.
 type Handler struct {
-	routes               []compiledRoute
-	verifier             TokenVerifier
-	metrics              *metrics.Metrics
-	unmatchedMetrics     *metrics.RouteMetrics
-	logger               *slog.Logger
-	allowedHeaders       map[string]struct{} // global allowlist; nil when disabled
-	rateLimiter          *ipRateLimiter
-	globalMaxInFlight    int64
-	globalInflight       atomic.Int64
-	maxRequestBodyBytes  int64
-	maxURLLength         int
-	requestIDHeader      string
-	identity             identityHeaderNames
-	reservedHeaders      map[string]struct{}
+	routes              []compiledRoute
+	verifier            TokenVerifier
+	metrics             *metrics.Metrics
+	unmatchedMetrics    *metrics.RouteMetrics
+	logger              *slog.Logger
+	allowedHeaders      map[string]struct{} // global allowlist; nil when disabled
+	rateLimiter         *ipRateLimiter
+	globalMaxInFlight   int64
+	globalInflight      atomic.Int64
+	maxRequestBodyBytes int64
+	maxURLLength        int
+	requestIDHeader     string
+	identity            identityHeaderNames
+	reservedHeaders     map[string]struct{}
+	// reservedNormalized holds reserved names lowercased with '_' folded to
+	// '-', so underscore/dash variants (which collide under CGI-style env
+	// normalization at upstreams) are stripped too.
+	reservedNormalized   map[string]struct{}
 	extraHeaderNames     map[string]struct{}
 	responseStrip        []string
 	responseSet          []headerKV
@@ -193,6 +197,11 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		canonical := textproto.CanonicalMIMEHeaderKey(header)
 		extraNames[canonical] = struct{}{}
 		reserved[canonical] = struct{}{}
+	}
+
+	reservedNormalized := make(map[string]struct{}, len(reserved))
+	for name := range reserved {
+		reservedNormalized[normalizeHeaderCollisionName(name)] = struct{}{}
 	}
 
 	requestIDHeader := ""
@@ -323,6 +332,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		requestIDHeader:      requestIDHeader,
 		identity:             identity,
 		reservedHeaders:      reserved,
+		reservedNormalized:   reservedNormalized,
 		extraHeaderNames:     extraNames,
 		responseStrip:        responseStrip,
 		responseSet:          responseSet,
@@ -626,9 +636,69 @@ func (h *Handler) stripTrustedHeaders(hdr http.Header) {
 		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
 			if _, reserved := h.reservedHeaders[c]; reserved {
 				delete(hdr, k)
+				continue
 			}
 		}
+		// CGI-style upstreams normalize '-' and '_' to the same env var, so
+		// a client-supplied X_Gorp_Subject can collide with the injected
+		// X-Gorp-Subject. Strip underscore/dash variants of trusted and
+		// reserved names (in either direction) as well.
+		if isTrustedHeaderNameNormalized(k) || h.collidesReservedNormalized(k) {
+			delete(hdr, k)
+		}
 	}
+}
+
+// normalizeHeaderCollisionName lowercases s and folds '_' to '-', producing
+// the comparison form used for dash/underscore collision checks.
+func normalizeHeaderCollisionName(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		switch {
+		case c == '_':
+			b[i] = '-'
+		case 'A' <= c && c <= 'Z':
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// normalizedHeaderEqual reports whether raw key a equals the already
+// normalized (lowercase, '-' separators) name b under '_'->'-' folding and
+// ASCII case folding, without allocating.
+func normalizedHeaderEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca := a[i]
+		if ca == '_' {
+			ca = '-'
+		} else if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if ca != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isTrustedHeaderNameNormalized(k string) bool {
+	if len(k) >= len("x-gorp-") && normalizedHeaderEqual(k[:len("x-gorp-")], "x-gorp-") {
+		return true
+	}
+	return normalizedHeaderEqual(k, "authorization") || normalizedHeaderEqual(k, "proxy-authorization")
+}
+
+func (h *Handler) collidesReservedNormalized(k string) bool {
+	for name := range h.reservedNormalized {
+		if len(name) == len(k) && normalizedHeaderEqual(k, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func isTrustedHeaderName(k string) bool {
