@@ -780,5 +780,11 @@ func validateHTTPURL(field, raw string) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("%s must use http or https", field)
 	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain userinfo (embedded credentials)", field)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%s must not contain a fragment", field)
+	}
 	return nil
 }
