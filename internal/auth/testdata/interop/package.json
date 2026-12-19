@@ -1,0 +1,8 @@
+{
+  "name": "gorp-jose-interop-fixtures",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "jose": "6.3.1"
+  }
+}

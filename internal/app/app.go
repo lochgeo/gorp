@@ -98,7 +98,9 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 			MaxKeyAge:       iss.MaxKeyAge.Duration,
 		})
 	}
-	mgr := auth.NewJWKSManager(specs, a.source, auth.DefaultJWKSOptions(), a.metrics)
+	jwksOpts := auth.DefaultJWKSOptions()
+	jwksOpts.MinRSABits = cfg.Token.EffectiveMinRSABits()
+	mgr := auth.NewJWKSManager(specs, a.source, jwksOpts, a.metrics)
 	startCtx, cancelStart := context.WithTimeout(context.Background(), 10*time.Second)
 	errs := mgr.Start(startCtx)
 	cancelStart()
@@ -114,6 +116,12 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 	proxyHandler, err := proxy.New(cfg, verifier, a.metrics, a.logger)
 	if err != nil {
 		return nil, err
+	}
+	if !cfg.HeaderAllowlistConfigured {
+		a.logger.Warn(
+			"headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production",
+			"generation", generation,
+		)
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	go mgr.Run(bgCtx, 15*time.Second)
