@@ -16,6 +16,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/lochgeo/gorp/internal/algset"
+	"github.com/lochgeo/gorp/internal/config"
 	"github.com/lochgeo/gorp/internal/metrics"
 )
 
@@ -211,6 +212,7 @@ type JWKSOptions struct {
 	Cooldown      time.Duration
 	RetryInterval time.Duration
 	FetchTimeout  time.Duration
+	MinRSABits    int
 	Now           func() time.Time
 }
 
@@ -221,6 +223,7 @@ func DefaultJWKSOptions() JWKSOptions {
 		Cooldown:      10 * time.Second,
 		RetryInterval: 5 * time.Second,
 		FetchTimeout:  5 * time.Second,
+		MinRSABits:    config.DefaultMinRSABits,
 		Now:           time.Now,
 	}
 }
@@ -237,6 +240,9 @@ func (o JWKSOptions) withDefaults() JWKSOptions {
 	}
 	if o.FetchTimeout <= 0 {
 		o.FetchTimeout = 5 * time.Second
+	}
+	if o.MinRSABits <= 0 {
+		o.MinRSABits = config.DefaultMinRSABits
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -269,17 +275,17 @@ func (p *PreparedKey) Validate(alg string) *AuthError {
 	return p.valid[alg]
 }
 
-func prepareKey(jwk jose.JSONWebKey) PreparedKey {
+func prepareKey(jwk jose.JSONWebKey, minRSABits int) PreparedKey {
 	p := PreparedKey{JWK: jwk, Algorithm: jwk.Algorithm, Key: jwk.Key, valid: make(map[string]*AuthError)}
 	if jwk.Algorithm != "" {
 		if _, ok := algset.ToJOSE(jwk.Algorithm); ok {
-			p.valid[jwk.Algorithm] = validateKeyForAlg(jwk.Algorithm, jwk.Key)
+			p.valid[jwk.Algorithm] = validateKeyForAlg(jwk.Algorithm, jwk.Key, minRSABits)
 		}
 		return p
 	}
 	// Keys without a JWK "alg" member may be used for any compatible algorithm.
 	for _, alg := range algset.Supported {
-		p.valid[alg] = validateKeyForAlg(alg, jwk.Key)
+		p.valid[alg] = validateKeyForAlg(alg, jwk.Key, minRSABits)
 	}
 	return p
 }
@@ -430,7 +436,7 @@ func (c *IssuerJWKS) refreshLocked(ctx context.Context) error {
 		return nil
 	}
 
-	keys, err := prepareKeys(result.KeySet)
+	keys, err := prepareKeys(result.KeySet, c.opts.MinRSABits)
 	if err != nil {
 		err = fmt.Errorf("jwks for %s: %w", c.issuer, err)
 		c.mu.Lock()
@@ -464,7 +470,7 @@ func nextRefreshTime(now time.Time, cacheMaxAge, ttl time.Duration) time.Time {
 	return now.Add(ttl)
 }
 
-func prepareKeys(set *jose.JSONWebKeySet) (map[string]PreparedKey, error) {
+func prepareKeys(set *jose.JSONWebKeySet, minRSABits int) (map[string]PreparedKey, error) {
 	keys := make(map[string]PreparedKey, len(set.Keys))
 	for _, key := range set.Keys {
 		if key.KeyID == "" {
@@ -479,7 +485,7 @@ func prepareKeys(set *jose.JSONWebKeySet) (map[string]PreparedKey, error) {
 		if _, dup := keys[key.KeyID]; dup {
 			return nil, fmt.Errorf("has duplicate kid %q", key.KeyID)
 		}
-		keys[key.KeyID] = prepareKey(key)
+		keys[key.KeyID] = prepareKey(key, minRSABits)
 	}
 	if len(keys) == 0 {
 		return nil, errors.New("contains no usable keys with kid")

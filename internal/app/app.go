@@ -98,7 +98,9 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 			MaxKeyAge:       iss.MaxKeyAge.Duration,
 		})
 	}
-	mgr := auth.NewJWKSManager(specs, a.source, auth.DefaultJWKSOptions(), a.metrics)
+	jwksOpts := auth.DefaultJWKSOptions()
+	jwksOpts.MinRSABits = cfg.Token.EffectiveMinRSABits()
+	mgr := auth.NewJWKSManager(specs, a.source, jwksOpts, a.metrics)
 	startCtx, cancelStart := context.WithTimeout(context.Background(), 10*time.Second)
 	errs := mgr.Start(startCtx)
 	cancelStart()
