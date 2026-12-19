@@ -141,7 +141,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | Allowlist change not applied | Watcher only reloads when config or active allowlist file content hash changes; if reload failed, old allowlist stays active | Check `last_reload_error` and config path resolution (relative to config directory) |
 | Old routes still active after bad edit | Reload validation failed; previous state intentionally stays active | Fix config, save again (or SIGHUP on Unix) |
 
-On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, save the file and wait for the watcher interval. A reload failure does not require a restart unless you changed immutable fields.
+On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, save the file and wait for the watcher interval. A reload failure does not require a restart unless you changed immutable fields. A failed `SIGHUP` reload is not retried by the watcher for unchanged file contents; fix and save the file or send another `SIGHUP`.
 
 ## Overload, timeouts, and 5xx
 

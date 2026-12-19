@@ -51,7 +51,7 @@ Probe guidance:
 
 ## Hot reload
 
-Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest changes it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. Windows has no console `SIGHUP`; file watching is the reload mechanism there.
+Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). Windows has no console `SIGHUP`; file watching is the reload mechanism there.
 
 A reload:
 
@@ -77,7 +77,7 @@ What requires a restart:
 Operational notes:
 
 - **In-flight requests finish on the old snapshot.** New requests after the swap use the new snapshot, even on existing keep-alive connections.
-- **Invalid edits stay active.** If an editor writes a partially saved config, the reload fails and old config keeps serving. Fix the file and save again; the watcher retries when the content hash changes. There is no automatic retry of the exact same invalid content.
+- **Invalid edits stay active.** If an editor writes a partially saved config, the reload fails and old config keeps serving. Fix the file and save again; the watcher retries when the content hash changes. There is no automatic retry of the exact same invalid content, including after a failed `SIGHUP` reload (send another `SIGHUP` to force an explicit retry).
 - **Allowlist-only changes** trigger reload because the allowlist file content is part of the watched digest.
 - **Kubernetes ConfigMaps:** kubelet updates projected volumes asynchronously (often 30–60s+), so Gorp sees the change only after the file is updated on disk. `kubectl rollout restart` remains the fastest deterministic way to roll a config change.
 - **Verification:**
