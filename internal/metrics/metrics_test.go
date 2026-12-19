@@ -44,10 +44,51 @@ func TestMetricsExposition(t *testing.T) {
 	}
 }
 
+func TestRouteMetricsExpositionMatchesConvenienceMethods(t *testing.T) {
+	legacy := New("test")
+	denied := New("test")
+	route := denied.Route("/api")
+
+	legacy.ObserveRequest("/api", "GET", 200, 10*time.Millisecond)
+	route.ObserveRequest("GET", 200, 10*time.Millisecond)
+	legacy.AddResponseBytes("/api", 123)
+	route.AddResponseBytes(123)
+	legacy.InflightInc("/api")
+	route.InflightInc()
+	legacy.InflightDec("/api")
+	route.InflightDec()
+	legacy.ObserveUpstream("/api", 5*time.Millisecond)
+	route.ObserveUpstream(5 * time.Millisecond)
+	legacy.IncUpstreamError("/api")
+	route.IncUpstreamError()
+	legacy.IncRejected("/api", "overloaded")
+	route.IncRejected("overloaded")
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	legacyRec := httptest.NewRecorder()
+	legacy.Handler().ServeHTTP(legacyRec, req)
+
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	routeRec := httptest.NewRecorder()
+	denied.Handler().ServeHTTP(routeRec, req)
+
+	if legacyRec.Body.String() != routeRec.Body.String() {
+		t.Fatalf("exposition mismatch:\nlegacy:\n%s\nroute:\n%s", legacyRec.Body.String(), routeRec.Body.String())
+	}
+}
+
 func TestNilMetricsSafe(t *testing.T) {
 	var m *Metrics
 	m.ObserveRequest("/", "GET", 200, time.Millisecond)
 	m.IncAuthFailure("issuer", "PS256", "expired")
 	m.ObserveJWKS("issuer", true, 1)
 	m.IncUpstreamError("/")
+	r := m.Route("/")
+	r.ObserveRequest("GET", 200, time.Millisecond)
+	r.AddResponseBytes(10)
+	r.InflightInc()
+	r.InflightDec()
+	r.IncRejected("overloaded")
+	r.IncUpstreamError()
+	r.ObserveUpstream(time.Millisecond)
 }
