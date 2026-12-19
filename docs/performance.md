@@ -151,6 +151,7 @@ Use `server.max_in_flight` and `routes[].max_in_flight` to keep queues bounded w
 10. **Hot reload and admin:** file watching hashes two small files every 2s — negligible. pprof is disabled by default; don't leave it on unless profiling.
 11. **Kubernetes CPU limits:** prefer fewer throttled pods with realistic limits over many pods pinned at 400m; watch `container_cpu_cfs_throttled_seconds_total` and p99 latency.
 12. **Load generator placement:** do not run the load generator on the same CPU-starved node as Gorp; measure from a separate node/namespace with realistic TLS/ingress/network path.
+13. **Verified-token cache (not implemented, no-go/deferred for v0.1):** do not add a successful-verification cache without new profiling evidence. Verification is ~16-27% of shared-laptop per-request CPU and isolated #44 saturation profiling is still missing; caching would add up to the 30-60s TTL cap of revocation/key-rotation lag, weaken `max_key_age` fail-closed behavior, bound memory by `max_entries × identity size`, and only helps workloads with high token reuse (zero benefit for one-shot or invalid-token traffic). Rationale, hit-rate model, and the requirements to revisit are recorded in [Verified-token cache evaluation](verified-token-cache-evaluation.md).
 
 ## Benchmark methodology
 
