@@ -215,3 +215,7 @@ make e2e
 make benchmark
 make lab-down
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
