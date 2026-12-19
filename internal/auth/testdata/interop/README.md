@@ -11,7 +11,9 @@ by the independent JavaScript [`jose`](https://github.com/panva/jose) stack
 - Generator: `generate.mjs` in this directory
 - Producer: Node.js `v26.13.1` running `jose` `6.3.1`
 - Algorithm coverage: all nine supported algorithms; ML-DSA JWKs use the
-  RFC 9964 `kty: "AKP"` encoding produced by `jose`
+  RFC 9964 `kty: "AKP"` encoding produced by `jose`; RSA keys are generated
+  at 3072 bits so the fixture verifies under Gorp's default
+  `token.min_rsa_bits` floor (3072)
 - Valid vectors: one token + matching public JWK per algorithm with fixed
   issuer `https://interop.issuer.example`, audience `interop-api`, and
   `exp` fixed to `2100-01-01T00:00:00Z` so fixtures do not expire quickly

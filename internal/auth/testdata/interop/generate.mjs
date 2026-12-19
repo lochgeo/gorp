@@ -55,8 +55,15 @@ async function signToken(alg, privateKey, kid, subject) {
 const keys = {};
 const jwkSet = { keys: [] };
 
+const RSA_ALGORITHMS = new Set(['PS256', 'PS384', 'RS256']);
+
 for (const alg of ALGORITHMS) {
-  const { publicKey, privateKey } = await generateKeyPair(alg, { extractable: true });
+  // RSA keys are generated at 3072 bits so the fixture verifies under
+  // Gorp's default token.min_rsa_bits floor (3072).
+  const options = RSA_ALGORITHMS.has(alg)
+    ? { extractable: true, modulusLength: 3072 }
+    : { extractable: true };
+  const { publicKey, privateKey } = await generateKeyPair(alg, options);
   const kid = `interop-${alg}`;
   const jwk = await exportJWK(publicKey);
   jwk.kid = kid;
