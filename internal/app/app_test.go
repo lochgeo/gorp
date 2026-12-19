@@ -7,6 +7,8 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"github.com/go-jose/go-jose/v4"
+	"github.com/lochgeo/gorp/internal/metrics"
 	"io"
 	"log/slog"
 	"net"
@@ -19,10 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/go-jose/go-jose/v4"
-
-	"github.com/lochgeo/gorp/internal/metrics"
 )
 
 type testEnv struct {
@@ -622,6 +620,53 @@ func TestAdminStatusExposesUpstreamHealth(t *testing.T) {
 	}
 	if route.ProbeInFlight {
 		t.Fatalf("probe_in_flight = true after recovery")
+	}
+}
+
+func TestReloadPreservesRateLimitBuckets(t *testing.T) {
+	env := newTestEnv(t)
+	withRateLimit := func(version string) string {
+		content := env.configYAML(version, time.Second)
+		return strings.Replace(content, "  shutdown_timeout: 2s\n",
+			"  shutdown_timeout: 2s\n  rate_limit_per_second: 0.01\n  burst: 1\n", 1)
+	}
+	if err := os.WriteFile(env.configPath, []byte(withRateLimit("v1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	token := env.token(t)
+	requestFrom := func(remoteAddr string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://gorp.test/hello", nil)
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("Authorization", "Bearer "+token)
+		a.State().Proxy.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	peer := "203.0.113.50:40000"
+	if code := requestFrom(peer); code != http.StatusOK {
+		t.Fatalf("first request status=%d body expected 200", code)
+	}
+
+	// Reloading while rate limiting stays enabled must keep the existing
+	// buckets (0.01/s refill means the token cannot refill during the test).
+	if err := os.WriteFile(env.configPath, []byte(withRateLimit("v2")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if a.State().Generation != 2 {
+		t.Fatalf("generation = %d, want 2", a.State().Generation)
+	}
+	if code := requestFrom(peer); code != http.StatusTooManyRequests {
+		t.Fatalf("post-reload request from same peer status=%d, want 429 (bucket preserved)", code)
+	}
+	if code := requestFrom("203.0.113.51:40000"); code != http.StatusOK {
+		t.Fatalf("request from other peer status=%d, want 200", code)
 	}
 }
 

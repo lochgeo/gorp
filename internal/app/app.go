@@ -45,6 +45,9 @@ type App struct {
 	metrics    *metrics.Metrics
 	source     *auth.HTTPJWKSSource
 	transports *proxy.TransportCache
+	// rateLimiter is owned by App so token buckets survive hot reloads while
+	// rate limiting stays enabled; nil means rate limiting is disabled.
+	rateLimiter *proxy.IPRateLimiter
 
 	state    atomic.Pointer[State]
 	draining atomic.Bool
@@ -85,7 +88,10 @@ func NewWithConfig(cfg *config.Config, configPath, version, commit, buildDate st
 		watchInterval: 2 * time.Second,
 	}
 	a.lastReloadErr.Store("")
-	state, err := a.buildState(cfg, 1, false)
+	if cfg.Server.RateLimitPerSecond > 0 {
+		a.rateLimiter = proxy.NewIPRateLimiter(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), time.Now)
+	}
+	state, err := a.buildState(cfg, 1, false, a.rateLimiter)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +106,7 @@ func NewWithConfig(cfg *config.Config, configPath, version, commit, buildDate st
 	return a, nil
 }
 
-func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady bool) (*State, error) {
+func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady bool, rateLimiter *proxy.IPRateLimiter) (*State, error) {
 	specs := make([]auth.IssuerSpec, 0, len(cfg.Issuers))
 	for _, iss := range cfg.Issuers {
 		specs = append(specs, auth.IssuerSpec{
@@ -130,7 +136,7 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		a.transports = proxy.NewTransportCache()
 	}
 	preBuildTransports := a.transports.Snapshot()
-	proxyHandler, err := proxy.NewWithTransportCache(cfg, verifier, a.metrics, a.logger, a.transports)
+	proxyHandler, err := proxy.NewWithCaches(cfg, verifier, a.metrics, a.logger, a.transports, rateLimiter)
 	if err != nil {
 		// Roll back any transports created by the failed build so reload
 		// failure paths do not leak them; the old generation is untouched.
@@ -252,11 +258,29 @@ func (a *App) reloadLocked() (string, error) {
 		a.recordReload(err)
 		return sig, err
 	}
-	next, err := a.buildState(cfg, old.Generation+1, true)
+	limiter := a.rateLimiter
+	if cfg.Server.RateLimitPerSecond <= 0 {
+		limiter = nil
+	} else if limiter == nil {
+		limiter = proxy.NewIPRateLimiter(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), time.Now)
+	}
+	next, err := a.buildState(cfg, old.Generation+1, true, limiter)
 	if err != nil {
 		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
 		a.recordReload(err)
 		return sig, err
+	}
+	// Commit runtime-cache changes only after the build succeeds so a failed
+	// reload cannot mutate the active limiter. Existing buckets are preserved
+	// across reloads while rate limiting remains enabled.
+	if cfg.Server.RateLimitPerSecond > 0 {
+		if a.rateLimiter == nil {
+			a.rateLimiter = limiter
+		} else {
+			a.rateLimiter.Reconfigure(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst))
+		}
+	} else {
+		a.rateLimiter = nil
 	}
 	a.state.Store(next)
 	if old.cancel != nil {

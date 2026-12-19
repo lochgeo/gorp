@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +64,42 @@ func benchManyHeaders() http.Header {
 		hdr.Set(fmt.Sprintf("X-Bench-%02d", i), "value")
 	}
 	return hdr
+}
+
+func benchIP(n uint32) netip.Addr {
+	return netip.AddrFrom4([4]byte{10, byte(n >> 16), byte(n >> 8), byte(n)})
+}
+
+func BenchmarkIPRateLimiter(b *testing.B) {
+	b.Run("ParallelDistinctIPs", func(b *testing.B) {
+		l := NewIPRateLimiter(1000, 10, nil)
+		var counter atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				l.Allow(benchIP(uint32(counter.Add(1))))
+			}
+		})
+	})
+
+	b.Run("AtCapacityNewIP", func(b *testing.B) {
+		l := NewIPRateLimiter(1000, 1000, nil)
+		for i := 0; i < defaultRateLimiterMaxEntries; i++ {
+			l.Allow(benchIP(uint32(i)))
+		}
+		if got := l.entryCount(); got != defaultRateLimiterMaxEntries {
+			b.Fatalf("limiter entries = %d, want %d", got, defaultRateLimiterMaxEntries)
+		}
+		var counter atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				l.Allow(benchIP(uint32(counter.Add(1)) + defaultRateLimiterMaxEntries))
+			}
+		})
+	})
 }
 
 func BenchmarkServeHTTP(b *testing.B) {
