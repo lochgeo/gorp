@@ -86,7 +86,7 @@ Health endpoints (`/health/live`, `/health/ready`) are served by the main mux be
 10. **Claims validation:** decode the verified payload, check issuer, subject, expiry, not-before, issued-at, audience, scope, client ID, and configured extra claims. Failures map to `expired`, `not_yet_valid`, `wrong_audience`, `wrong_issuer`, or `invalid_claims`.
 11. Return `auth.Identity` containing the validated fields, algorithm, key ID, and any configured extra header values.
 
-Every failure increments `gorp_auth_failures_total{issuer,alg,reason}` with the issuer/alg known at that point (empty labels if not yet known).
+Every failure increments `gorp_auth_failures_total{issuer,alg,reason}` with the issuer known at that point (`issuer` is empty if not yet known) and a bounded `alg` label: supported algorithm names are preserved and any unsupported or missing value is reported as `alg="unknown"`.
 
 ### Key preparation
 

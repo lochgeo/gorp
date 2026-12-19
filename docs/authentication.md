@@ -151,7 +151,7 @@ Example JWKS entries:
 
 ## Failure matrix
 
-All authentication/authorization errors are JSON with `error` and `reason`. Every `401` from the proxy handler includes `WWW-Authenticate: Bearer error="invalid_token"`. Failures are counted in `gorp_auth_failures_total{issuer,alg,reason}` (issuer/alg may be empty when unknown yet). Overload and limit errors are listed for completeness; their behavior is in [Routing and resilience](routing-and-resilience.md).
+All authentication/authorization errors are JSON with `error` and `reason`. Every `401` from the proxy handler includes `WWW-Authenticate: Bearer error="invalid_token"`. Failures are counted in `gorp_auth_failures_total{issuer,alg,reason}`: `issuer` may be empty when not yet known, and `alg` is a supported algorithm or `unknown` for unsupported/missing header values. Overload and limit errors are listed for completeness; their behavior is in [Routing and resilience](routing-and-resilience.md).
 
 | Condition | Status | `error` | `reason` |
 |---|---:|---|---|

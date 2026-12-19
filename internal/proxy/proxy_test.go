@@ -406,6 +406,38 @@ func TestLongestPrefixRouting(t *testing.T) {
 	}
 }
 
+func TestArbitraryHTTPMethodMetricsBounded(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Listen: ":8080"},
+		Metrics: config.MetricsConfig{Listen: ":9090"},
+		Routes:  []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL, Auth: boolPtr(false)}},
+	}
+	m := metrics.New("test")
+	h, err := New(cfg, &stubVerifier{}, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, method := range []string{"ARBITRARY-A", "ARBITRARY-B"} {
+		rec := doProxyRequest(t, h, method, "/echo", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("method %s status = %d, body=%s", method, rec.Code, rec.Body.String())
+		}
+	}
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `gorp_http_requests_total{method="OTHER",route="/",status="200"} 2`) {
+		t.Fatalf("missing bounded OTHER method series:\n%s", body)
+	}
+	for _, method := range []string{"ARBITRARY-A", "ARBITRARY-B"} {
+		if strings.Contains(body, `method="`+method+`"`) {
+			t.Fatalf("metrics output contains arbitrary method label %q:\n%s", method, body)
+		}
+	}
+}
+
 func TestHeaderAllowlistConfigured(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()
