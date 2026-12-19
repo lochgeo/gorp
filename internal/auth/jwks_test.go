@@ -166,6 +166,108 @@ func TestJWKSRedirectPolicy(t *testing.T) {
 	})
 }
 
+func TestJWKSMaxKeyAgeStaleness(t *testing.T) {
+	keys := allTestKeys(t)
+	var mu sync.Mutex
+	fail := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		shouldFail := fail
+		mu.Unlock()
+		if shouldFail {
+			http.Error(w, "idp unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}})
+	}))
+	defer server.Close()
+
+	now := time.Now().UTC()
+	opts := DefaultJWKSOptions()
+	opts.Now = func() time.Time { return now }
+	opts.TTL = time.Hour
+
+	cfg := &config.Config{
+		Token: config.TokenConfig{
+			ClockSkew:    config.Duration{Duration: 30 * time.Second},
+			MaxSizeBytes: 12288,
+			Algorithms:   []string{"PS256"},
+		},
+		Issuers: []config.IssuerConfig{{
+			Issuer: server.URL, JWKSURL: server.URL, Audiences: []string{"resource-api"},
+			Algorithms: []string{"PS256"},
+		}},
+	}
+	m := metrics.New("test")
+	mgr := NewJWKSManager([]IssuerSpec{{
+		Issuer: server.URL, JWKSURL: server.URL, MaxKeyAge: time.Hour,
+	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if errs := mgr.Start(ctx); len(errs) != 0 {
+		t.Fatalf("Start: %v", errs)
+	}
+	verifier := NewVerifier(cfg, mgr, time.Now, m)
+	token := signToken(t, keys["PS256"], baseClaims(server.URL))
+	if _, err := verifier.Verify(ctx, token); err != nil {
+		t.Fatalf("fresh key verify: %v", err)
+	}
+	if !mgr.Ready() || !mgr.Status()[0].Ready {
+		t.Fatal("fresh cache should be ready")
+	}
+
+	// Past max_key_age while refresh fails: cache fails closed.
+	now = now.Add(2 * time.Hour)
+	mu.Lock()
+	fail = true
+	mu.Unlock()
+	if err := mgr.IssuerCache(server.URL).MaybeRefresh(ctx); err == nil {
+		t.Fatal("expected refresh failure")
+	}
+	if mgr.Ready() {
+		t.Fatal("stale cache should not be ready")
+	}
+	if mgr.IssuerCache(server.URL).Ready() {
+		t.Fatal("stale issuer cache should not be ready")
+	}
+	if mgr.Status()[0].Ready {
+		t.Fatal("stale admin status should not be ready")
+	}
+	_, err := verifier.Verify(ctx, token)
+	requireAuthError(t, err, ReasonUnknownKid)
+
+	// A successful refresh restores readiness and verification.
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	if err := mgr.IssuerCache(server.URL).Refresh(ctx); err != nil {
+		t.Fatalf("recovery Refresh: %v", err)
+	}
+	if !mgr.Ready() {
+		t.Fatal("cache should be ready after successful refresh")
+	}
+	if _, err := verifier.Verify(ctx, token); err != nil {
+		t.Fatalf("verify after refresh: %v", err)
+	}
+
+	// max_key_age: 0 preserves unbounded behavior.
+	unbounded := NewJWKSManager([]IssuerSpec{{
+		Issuer: server.URL, JWKSURL: server.URL, MaxKeyAge: 0,
+	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, m)
+	if errs := unbounded.Start(ctx); len(errs) != 0 {
+		t.Fatalf("unbounded Start: %v", errs)
+	}
+	now = now.Add(1000 * time.Hour)
+	if !unbounded.Ready() {
+		t.Fatal("max_key_age=0 should keep cache ready indefinitely")
+	}
+	key, err := unbounded.Lookup(ctx, server.URL, keys["PS256"].kid)
+	if err != nil || key.JWK.KeyID != keys["PS256"].kid {
+		t.Fatalf("unbounded lookup: key=%v err=%v", key.JWK.KeyID, err)
+	}
+}
+
 func TestJWKSConditionalRefreshCacheControlAndStatus(t *testing.T) {
 	keys := allTestKeys(t)
 	var mu sync.Mutex

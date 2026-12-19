@@ -95,6 +95,7 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 			JWKSURL:         iss.JWKSURL,
 			RefreshInterval: iss.RefreshInterval.Duration,
 			RefreshTimeout:  iss.RefreshTimeout.Duration,
+			MaxKeyAge:       iss.MaxKeyAge.Duration,
 		})
 	}
 	mgr := auth.NewJWKSManager(specs, a.source, auth.DefaultJWKSOptions(), a.metrics)

@@ -88,6 +88,7 @@ Notes:
 - Verify DNS, egress firewall/NetworkPolicy, TLS trust (internal CA?), HTTP proxy env vars, and that the URL returns a JSON object with `keys` array of public JWKs.
 - Common rejection reasons in logs: non-public/private key in JWKS, invalid JWK, duplicate `kid`, no keys with `kid`, response > 1 MiB, non-200 status, fetch timeout (`refresh_timeout`, default 5s).
 - `/admin/jwks` shows `ready`, `last_error`, `last_attempt`, `last_success`.
+- If an issuer has `max_key_age` configured and the last successful refresh is older than that cap, cached keys fail closed: requests return `401 unknown_kid` and readiness/admin status show not ready until a successful JWKS refresh restores service.
 - Gorp retries in the background every ~15s; no restart is needed once the issuer is fixed. On Kubernetes, startupProbe must allow enough time or the pod restarts.
 
 **Tokens get `unknown_kid` right after key rotation**
@@ -153,6 +154,7 @@ On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, sav
 | `502 bad_gateway` | `gorp_upstream_errors_total` rising | Upstream connection refused/reset/DNS failure, all upstreams down, wrong port/URL | Check logs `upstream proxy error`; verify upstream DNS/Service/port from pod; check `/admin/status` route upstreams |
 | High latency only under concurrency, low errors | p95/p99 rising with `gorp_inflight_requests` near limit | CPU quota throttling (Kubernetes), upstream saturation, or too many retries | Compare container CPU usage/throttling; raise CPU limit or replicas; lower retries/concurrency; load test from separate node |
 | Many 401 spikes | `gorp_auth_failures_total` reason label | Client misconfiguration, IdP/audience/issuer issue, key rotation, clock skew | Use reason table above; inspect top reasons in PromQL |
+| Fast `429 {"reason":"rate_limited"}` with `Retry-After: 1` | `gorp_requests_rejected_total{reason="rate_limited"}` rising | Per-IP limiter (`server.rate_limit_per_second`/`burst`) reached; behind an ingress all clients may share one peer IP | Raise limiter/burst, put per-client limits at ingress, or disable with `rate_limit_per_second: 0`; verify traffic pattern by client IP |
 
 Remember: a `503 overloaded` means Gorp refused the request before auth and upstream; a `502`/`504` means it tried upstream and failed; `401`/`403` mean authentication/authorization policy enforced. Each maps to distinct metrics.
 

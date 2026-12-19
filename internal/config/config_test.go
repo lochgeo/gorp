@@ -462,6 +462,63 @@ func TestForwardAuthorizationConfig(t *testing.T) {
 	}
 }
 
+func TestIssuerMaxKeyAgeConfig(t *testing.T) {
+	content := strings.Replace(validYAML,
+		"    algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87]\nroutes:",
+		"    algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87]\n    max_key_age: 24h\nroutes:", 1)
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Issuers[0].MaxKeyAge.Duration != 24*time.Hour {
+		t.Fatalf("max_key_age = %v, want 24h", cfg.Issuers[0].MaxKeyAge.Duration)
+	}
+	bad := strings.Replace(content, "    max_key_age: 24h", "    max_key_age: -1s", 1)
+	if _, err := Load(writeTempConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "max_key_age") {
+		t.Fatalf("expected negative max_key_age error, got %v", err)
+	}
+}
+
+func TestRateLimitConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.RateLimitPerSecond != 0 || cfg.Server.Burst != 0 {
+		t.Fatalf("rate limit should default to disabled: rate=%v burst=%d", cfg.Server.RateLimitPerSecond, cfg.Server.Burst)
+	}
+
+	content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  rate_limit_per_second: 25.5\n  burst: 50", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load with rate limit: %v", err)
+	}
+	if cfg.Server.RateLimitPerSecond != 25.5 || cfg.Server.Burst != 50 {
+		t.Fatalf("rate limit not parsed: rate=%v burst=%d", cfg.Server.RateLimitPerSecond, cfg.Server.Burst)
+	}
+
+	cases := []struct {
+		name string
+		edit string
+		want string
+	}{
+		{"negative rate", "  rate_limit_per_second: -1\n", "rate_limit_per_second"},
+		{"nan rate", "  rate_limit_per_second: .nan\n", "rate_limit_per_second"},
+		{"inf rate", "  rate_limit_per_second: .inf\n", "rate_limit_per_second"},
+		{"negative burst", "  burst: -1\n", "burst"},
+		{"positive rate with zero burst", "  rate_limit_per_second: 10\n", "burst must be positive"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n"+tc.edit, 1)
+			_, err := Load(writeTempConfig(t, content))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRouteAllowedIssuerMustBeConfigured(t *testing.T) {
 	content := strings.Replace(validYAML, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    allowed_issuers: [\"http://unknown-issuer\"]", 1)
 	_, err := Load(writeTempConfig(t, content))

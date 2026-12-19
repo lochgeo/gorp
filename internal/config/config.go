@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"net"
 	"net/textproto"
 	"net/url"
@@ -62,6 +63,8 @@ type ServerConfig struct {
 	MaxRequestBodyBytes int64    `yaml:"max_request_body_bytes"`
 	MaxURLLength        int      `yaml:"max_url_length"`
 	MaxInFlight         int      `yaml:"max_in_flight"`
+	RateLimitPerSecond  float64  `yaml:"rate_limit_per_second"`
+	Burst               int      `yaml:"burst"`
 	RequestIDHeader     string   `yaml:"request_id_header"`
 	DrainDelay          Duration `yaml:"drain_delay"`
 	ShutdownTimeout     Duration `yaml:"shutdown_timeout"`
@@ -101,6 +104,7 @@ type IssuerConfig struct {
 	Algorithms      []string `yaml:"algorithms"`
 	RefreshInterval Duration `yaml:"refresh_interval"`
 	RefreshTimeout  Duration `yaml:"refresh_timeout"`
+	MaxKeyAge       Duration `yaml:"max_key_age"`
 }
 
 // RouteConfig configures one proxied route prefix.
@@ -407,6 +411,15 @@ func (c *Config) Validate() error {
 	if c.Server.MaxInFlight < 0 {
 		return fmt.Errorf("server.max_in_flight must not be negative")
 	}
+	if math.IsNaN(c.Server.RateLimitPerSecond) || math.IsInf(c.Server.RateLimitPerSecond, 0) || c.Server.RateLimitPerSecond < 0 {
+		return fmt.Errorf("server.rate_limit_per_second must be a finite non-negative number")
+	}
+	if c.Server.Burst < 0 {
+		return fmt.Errorf("server.burst must not be negative")
+	}
+	if c.Server.RateLimitPerSecond > 0 && c.Server.Burst <= 0 {
+		return fmt.Errorf("server.burst must be positive when server.rate_limit_per_second is set")
+	}
 	if c.Server.RequestIDHeader != "" {
 		name := strings.TrimSpace(c.Server.RequestIDHeader)
 		if !validHeaderFieldName(name) {
@@ -501,6 +514,9 @@ func (c *Config) Validate() error {
 		}
 		if iss.RefreshTimeout.Duration < 0 {
 			return fmt.Errorf("%s.refresh_timeout must not be negative", prefix)
+		}
+		if iss.MaxKeyAge.Duration < 0 {
+			return fmt.Errorf("%s.max_key_age must not be negative", prefix)
 		}
 	}
 
