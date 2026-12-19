@@ -216,6 +216,10 @@ make benchmark
 make lab-down
 ```
 
+## Security
+
+See [SECURITY.md](SECURITY.md) for the vulnerability reporting process, scope, and supported-version policy. Please report suspected vulnerabilities privately through GitHub Private Vulnerability Reporting rather than opening a public issue.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
