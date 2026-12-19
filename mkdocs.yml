@@ -47,18 +47,23 @@ markdown_extensions:
 
 nav:
   - Home: README.md
-  - Getting started: getting-started.md
-  - Architecture: architecture.md
-  - Configuration: configuration.md
-  - Authentication: authentication.md
-  - Headers: headers.md
-  - Routing and resilience: routing-and-resilience.md
-  - Operations: operations.md
-  - Kubernetes: kubernetes.md
-  - Performance and sizing: performance.md
-  - Verified-token cache evaluation: verified-token-cache-evaluation.md
-  - Troubleshooting: troubleshooting.md
-  - Enterprise recipes:
+  - Get started:
+      - Getting started: getting-started.md
+      - Architecture: architecture.md
+  - Reference:
+      - Configuration: configuration.md
+      - Authentication: authentication.md
+      - Headers: headers.md
+      - Routing and resilience: routing-and-resilience.md
+  - Operations:
+      - Overview: operations.md
+      - Kubernetes: kubernetes.md
+      - Troubleshooting: troubleshooting.md
+  - Performance:
+      - Performance and sizing: performance.md
+      - Comparing with other proxies: comparison.md
+      - Verified-token cache evaluation: verified-token-cache-evaluation.md
+  - Recipes:
       - Overview: enterprise-recipes.md
       - "Banking: tiered access": recipes/banking-tiered-access.md
       - Multi-issuer workforce and partners: recipes/multi-issuer-workforce-and-partners.md
@@ -66,4 +71,4 @@ nav:
       - Strict PCI-style headers: recipes/strict-pci-headers.md
       - High-volume tuning: recipes/high-volume-tuning.md
       - Multi-tenant SaaS: recipes/multi-tenant-saas.md
-  - Example configs: examples.md
+  - Examples: examples.md

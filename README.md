@@ -13,7 +13,9 @@
 
 # gorp
 
-Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens before forwarding requests to upstream services.
+**Gorp — Go Reverse Proxy** — is a lightweight, single-binary HTTP reverse proxy written in Go. It sits behind a TLS-terminating ingress or load balancer inside your trusted network, verifies compact JWS access tokens locally against the issuer's cached JWKS keys, enforces issuer/audience/scope policy per route, and only then forwards the request upstream — replacing the client's credentials with trusted identity headers your services can rely on.
+
+Gorp was built for the common case where that gate is all you need: a handful of APIs behind an ingress, tokens issued by one or more known issuers, and a hard requirement that invalid tokens never reach your services. Full API gateways and service-mesh data planes can do this job, but they also bring a control plane, a database or etcd, a plugin ecosystem, and dynamic-configuration machinery — every one of which is operational burden and attack surface that has nothing to do with verifying a token. Gorp deliberately does one job with a very tiny surface: one static binary, one YAML config, no database, no control plane, no clustering, no plugins to load, and no per-request introspection call to an identity provider. The trade-off is explicit — plain HTTP/1.1 only, no TLS termination, no HTTP/2/gRPC — in exchange for behaviour that is small enough to audit, predictable under tight CPU limits, and fail-closed when keys or config cannot be trusted. See [Comparing Gorp with other reverse proxies](docs/comparison.md) for how that trade-off compares with Envoy, NGINX, Traefik, Kong, APISIX, and oauth2-proxy, including published benchmarks.
 
 **Documentation:** <https://lochgeo.github.io/gorp/>
 
@@ -49,7 +51,7 @@ Full multi-page documentation lives in [`docs/`](docs/README.md):
 
 - [Getting started](docs/getting-started.md), [Architecture](docs/architecture.md), [Configuration reference](docs/configuration.md)
 - [Authentication](docs/authentication.md), [Headers](docs/headers.md), [Routing and resilience](docs/routing-and-resilience.md)
-- [Operations](docs/operations.md), [Kubernetes](docs/kubernetes.md), [Performance and sizing](docs/performance.md), [Troubleshooting](docs/troubleshooting.md)
+- [Operations](docs/operations.md), [Kubernetes](docs/kubernetes.md), [Performance and sizing](docs/performance.md), [Comparing Gorp with other reverse proxies](docs/comparison.md), [Troubleshooting](docs/troubleshooting.md)
 - [Enterprise recipes](docs/enterprise-recipes.md) with validated example configs in [`docs/examples/`](docs/examples/)
 
 ## Build and test
