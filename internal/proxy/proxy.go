@@ -506,22 +506,49 @@ func extractBearer(header string) (string, *auth.AuthError) {
 
 func (h *Handler) stripTrustedHeaders(hdr http.Header) {
 	for k := range hdr {
-		lk := strings.ToLower(k)
-		if strings.HasPrefix(lk, "x-gorp-") || lk == "authorization" || lk == "proxy-authorization" {
-			hdr.Del(k)
+		if isTrustedHeaderName(k) {
+			delete(hdr, k)
 			continue
 		}
-		if _, reserved := h.reservedHeaders[textproto.CanonicalMIMEHeaderKey(k)]; reserved {
-			hdr.Del(k)
+		if _, reserved := h.reservedHeaders[k]; reserved {
+			delete(hdr, k)
+			continue
 		}
+		// Header keys from net/http are canonical, but defensively handle
+		// programmatically-built non-canonical keys.
+		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
+			if _, reserved := h.reservedHeaders[c]; reserved {
+				delete(hdr, k)
+			}
+		}
+	}
+}
+
+func isTrustedHeaderName(k string) bool {
+	if len(k) >= 7 && strings.EqualFold(k[:7], "x-gorp-") {
+		return true
+	}
+	switch len(k) {
+	case len("Authorization"):
+		return strings.EqualFold(k, "Authorization")
+	case len("Proxy-Authorization"):
+		return strings.EqualFold(k, "Proxy-Authorization")
+	default:
+		return false
 	}
 }
 
 func pruneHeaders(h http.Header, allowed map[string]struct{}) {
 	for k := range h {
-		if _, ok := allowed[textproto.CanonicalMIMEHeaderKey(k)]; !ok {
-			h.Del(k)
+		if _, ok := allowed[k]; ok {
+			continue
 		}
+		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
+			if _, ok := allowed[c]; ok {
+				continue
+			}
+		}
+		delete(h, k)
 	}
 }
 
