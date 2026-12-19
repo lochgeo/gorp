@@ -47,10 +47,11 @@ type App struct {
 	state    atomic.Pointer[State]
 	draining atomic.Bool
 
-	reloadMu      sync.Mutex
-	watchInterval time.Duration
-	lastReloadAt  atomic.Int64
-	lastReloadErr atomic.Value // string
+	reloadMu        sync.Mutex
+	watchInterval   time.Duration
+	watchInitialSig string
+	lastReloadAt    atomic.Int64
+	lastReloadErr   atomic.Value // string
 }
 
 // New loads the initial configuration and builds the active runtime state.
@@ -78,6 +79,7 @@ func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *
 		return nil, err
 	}
 	a.state.Store(state)
+	a.watchInitialSig = a.configSignature(state)
 	a.metrics.SetConfigGeneration(float64(state.Generation))
 	a.lastReloadAt.Store(state.LoadedAt.UnixNano())
 	return a, nil
@@ -204,7 +206,10 @@ func (a *App) WatchConfig(ctx context.Context) {
 	if a.watchInterval <= 0 {
 		a.watchInterval = 2 * time.Second
 	}
-	lastSig := a.configSignature(a.State())
+	lastSig := a.watchInitialSig
+	if lastSig == "" {
+		lastSig = a.configSignature(a.State())
+	}
 	ticker := time.NewTicker(a.watchInterval)
 	defer ticker.Stop()
 	for {
