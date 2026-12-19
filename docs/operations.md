@@ -17,6 +17,12 @@ gorp --version                                 # print version, commit, build da
 - Startup logs are structured JSON on stdout; fatal startup errors are printed to stderr before exit.
 - Listener bind errors are synchronous: if any configured listener (`server.listen`, `metrics.listen`, `admin.listen`) cannot bind, startup fails before serving.
 
+### Supported platforms and Go versions
+
+Gorp supports Linux, macOS (`darwin`), and Windows on `amd64` and `arm64`. CI cross-compiles (`go build` + `go vet`) all six targets on every pull request, so platform-specific code - including Unix `SIGHUP` handling and the Windows no-op signal stub in `cmd/gorp` - stays compile-checked. The test suite runs on Linux in CI; Windows is also a supported development platform.
+
+Building from source requires **Go 1.27.5 or newer** (the `go.mod` floor). ML-DSA support (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`) relies on the standard library `crypto/mldsa` package available in Go 1.27+, and CI pins Go 1.27.5. Older Go toolchains are not supported.
+
 ### Startup sequence
 
 1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file; construct the JSON logger at the configured level (`logging.level` / `GORP_LOG_LEVEL`).
