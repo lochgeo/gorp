@@ -290,6 +290,81 @@ func TestJWKSRetryBackoffJitter(t *testing.T) {
 	}
 }
 
+func TestJWKSCacheControlMaxAgeCap(t *testing.T) {
+	if got := parseCacheMaxAge("max-age=99999999999"); got != maxCacheControlMaxAge {
+		t.Fatalf("overflowing max-age = %v, want clamp to %v", got, maxCacheControlMaxAge)
+	}
+	if got := parseCacheMaxAge("max-age=315360000"); got != 315360000*time.Second {
+		t.Fatalf("large max-age = %v, want 315360000s", got)
+	}
+	if got := parseCacheMaxAge(`public, max-age="60"`); got != time.Minute {
+		t.Fatalf("quoted max-age = %v, want 1m", got)
+	}
+
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	newCache := func(ttl time.Duration) *IssuerJWKS {
+		opts := DefaultJWKSOptions()
+		opts.TTL = ttl
+		opts.Jitter = func() float64 { return 0.5 } // zero offset
+		return NewIssuerJWKS(IssuerSpec{Issuer: "issuer", JWKSURL: "http://issuer/jwks"}, nil, opts, metrics.New("test"))
+	}
+
+	const ttl = 5 * time.Minute
+	for _, tc := range []struct {
+		name         string
+		cacheControl string
+		ttl          time.Duration
+		want         time.Duration
+	}{
+		{"max-age longer than TTL capped at TTL", "max-age=315360000", ttl, ttl},
+		{"overflowing max-age capped at TTL", "max-age=99999999999", ttl, ttl},
+		{"normal max-age shortens TTL", "max-age=60", ttl, time.Minute},
+		{"tiny max-age floored", "max-age=1", ttl, minCacheControlMaxAge},
+		{"configured shorter TTL wins over floor", "max-age=1", 10 * time.Second, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newCache(tc.ttl).nextRefreshDeadline(now, parseCacheMaxAge(tc.cacheControl)).Sub(now)
+			if got != tc.want {
+				t.Fatalf("scheduled interval = %v, want %v", got, tc.want)
+			}
+			if got <= 0 {
+				t.Fatalf("scheduled interval = %v, must be positive and not in the past", got)
+			}
+		})
+	}
+
+	keys := allTestKeys(t)
+	for _, cacheControl := range []string{"max-age=315360000", "max-age=99999999999"} {
+		t.Run("manager/"+cacheControl, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", cacheControl)
+				_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}})
+			}))
+			defer server.Close()
+			opts := DefaultJWKSOptions()
+			opts.TTL = ttl
+			opts.Now = func() time.Time { return now }
+			opts.Jitter = func() float64 { return 0.5 }
+			mgr := NewJWKSManager([]IssuerSpec{{Issuer: server.URL, JWKSURL: server.URL}},
+				&HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, metrics.New("test"))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if errs := mgr.Start(ctx); len(errs) != 0 {
+				t.Fatalf("Start: %v", errs)
+			}
+			st := mgr.Status()[0]
+			want := now.Add(ttl).UTC().Format(time.RFC3339)
+			if st.NextRefresh != want {
+				t.Fatalf("next_refresh = %q, want %q", st.NextRefresh, want)
+			}
+			if !st.Ready {
+				t.Fatal("cache should be ready")
+			}
+		})
+	}
+}
+
 func TestJWKSMaxKeyAgeStaleness(t *testing.T) {
 	keys := allTestKeys(t)
 	var mu sync.Mutex
