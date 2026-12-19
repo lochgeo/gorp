@@ -69,7 +69,8 @@ Each response includes `reason`. Match it here, then check `gorp_auth_failures_t
 | `expired` | `now > exp + clock_skew`; clock skew between issuer/Gorp/client | Check clocks (NTP); inspect `exp`; raise `token.clock_skew` modestly (e.g. 60s) if needed |
 | `not_yet_valid` | `nbf` or `iat` more than `clock_skew` in the future | Check clock sync and token issuer time; adjust clock skew only if justified |
 | `wrong_audience` | Token `aud` doesn't intersect issuer `audiences` | Add audience to issuer config (watch route `allowed_audiences`) or request token for correct audience |
-| `invalid_claims` | Missing/blank `sub`, missing/invalid `exp`/`aud`, wrong JSON types (e.g. `exp` as string), control characters, object-valued extra claim | Inspect payload types; ensure `exp` is numeric, `aud` is string or string array, extra claims are scalars/arrays |
+| `invalid_claims` | Missing/blank `sub`, missing/invalid `exp`/`aud`, wrong JSON types (e.g. `exp` as string), control characters, object-valued extra claim, missing `iat` when `max_lifetime` is set | Inspect payload types; ensure `exp` is numeric, `aud` is string or string array, extra claims are scalars/arrays, and `iat` is present when required |
+| `token_too_long_lived` | `exp - iat` exceeds `token.max_lifetime + token.clock_skew` | Align issuer token TTL with `token.max_lifetime` (e.g. cap <= 2x expected lifetime) or raise the cap; confirm the issuer sets accurate `iat` |
 | `insufficient_scope` | Token authenticated but missing one of route `required_scopes` | Check `X-Gorp-Scope`/token `scope`; request scopes from IdP or adjust route list |
 | `issuer_not_allowed` | Token from a configured issuer not permitted on this route's `allowed_issuers` | Check `routes[].allowed_issuers` and which IdP issued the token |
 | `audience_not_allowed` | Token has an issuer-allowed audience but not one of route `allowed_audiences` | Align route/issuer/requested audience |
