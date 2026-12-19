@@ -200,9 +200,9 @@ Rules: entries must be valid HTTP header names; names are canonicalized and dedu
 | `jwks_url` | string | (required) | Absolute `http://` or `https://` JWKS URL fetched by Gorp. |
 | `audiences` | list of strings | (required) | Non-empty unique non-empty audience values accepted in `aud`. The token must contain at least one of these. |
 | `algorithms` | list of strings | (required) | Non-empty unique supported algorithms allowed for this issuer; must be a subset of `token.algorithms`. |
-| `refresh_interval` | duration | `0s` → effective `5m` | Background refresh period (TTL) when the JWKS response has no positive `Cache-Control: max-age`. Must be ≥ 0. |
+| `refresh_interval` | duration | `0s` → effective `5m` | Background refresh period (TTL) when the JWKS response has no positive `Cache-Control: max-age`. Must be ≥ 0. The actual next refresh is jittered by ±15% (capped at `max_key_age` when set) so replicas do not synchronize. |
 | `refresh_timeout` | duration | `0s` → effective `5s` | Per-fetch timeout for JWKS HTTP requests. Must be ≥ 0. |
-| `max_key_age` | duration | `0s` (unbounded) | Optional cap on how long cached keys may be trusted after the last successful refresh (`now - lastSuccess`). When exceeded, keys fail closed: token lookup returns `401 unknown_kid` and readiness/admin status report not ready (`503 jwks_unavailable`) until a successful refresh. Must be ≥ 0. Recommended finite value: e.g. 24h–7d depending on refresh interval and token lifetime; bounds revoked-key staleness during JWKS outages. |
+| `max_key_age` | duration | `0s` (unbounded) | Optional cap on how long cached keys may be trusted after the last successful refresh (`now - lastSuccess`). When exceeded, keys fail closed: token lookup returns `401 unknown_kid` and readiness/admin status report not ready (`503 jwks_unavailable`) until a successful refresh. Must be ≥ 0. Recommended finite value: e.g. 24h-7d depending on refresh interval and token lifetime; bounds revoked-key staleness during JWKS outages. When set, the jittered refresh deadline is capped so it never exceeds `lastSuccess + max_key_age` (jitter never extends trust). |
 
 Example with two issuers:
 

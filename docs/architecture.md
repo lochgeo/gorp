@@ -109,7 +109,7 @@ Each issuer gets an `IssuerJWKS` cache with:
 Refresh behavior:
 
 - **Conditional GET:** if a cached `ETag`/`Last-Modified` exists, the request sends `If-None-Match` / `If-Modified-Since`; `304 Not Modified` keeps the existing keys and counts as a successful refresh (`result="not_modified"`).
-- **Scheduling:** `Cache-Control: max-age=N` (positive N) sets the next refresh time; otherwise `refresh_interval` is used (default 5m). Failed refreshes retry after 5s once a previous document was loaded; a cache that has never loaded retries on every background pass.
+- **Scheduling:** `Cache-Control: max-age=N` (positive N) sets the base next refresh interval; otherwise `refresh_interval` is used (default 5m). Successful schedules and failed-refresh retries (`RetryInterval`, default 5s) are jittered symmetrically by ±15% via an injectable `JWKSOptions.Jitter` source; jitter is multiplicative so deadlines cannot move into the past, and when `max_key_age` is configured the jittered deadline is capped at `lastSuccess + max_key_age`. `nextRefresh` stores the jittered next refresh time on success or the jittered retry deadline after a failure, which is what `/admin/jwks` reports.
 - **Background loop:** `JWKSManager.Run` ticks every 15s and calls `MaybeRefresh` on each issuer. It never blocks request goroutines except when serializing with an in-progress refresh.
 - **Unknown `kid`:** triggers a synchronous refresh attempt if `now - lastAttempt >= 10s` (cooldown). This avoids fetching per bogus token while allowing fast key rotation pickup.
 - **Initial fetch:** startup fetches each issuer sequentially within a 10s context; failures leave readiness false (`jwks_unavailable`) and log a warning, while the process keeps running and retries in the background.
