@@ -1732,6 +1732,159 @@ func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
 	}
 }
 
+func TestMatchIndexedEquivalence(t *testing.T) {
+	routes := []config.RouteConfig{}
+	for _, p := range []string{"/", "/api", "/api/v2", "/api/v2/items", "/apiary", "/files"} {
+		routes = append(routes, config.RouteConfig{Path: p, Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)})
+	}
+	h := newProxyForTest(t, routes, &stubVerifier{})
+
+	cases := []struct{ path, want string }{
+		{"/", "/"},
+		{"/api", "/api"},
+		{"/api/", "/api"},
+		{"/api/x", "/api"},
+		{"/api/v2", "/api/v2"},
+		{"/api/v2/", "/api/v2"},
+		{"/api/v2/other", "/api/v2"},
+		{"/api/v2/items", "/api/v2/items"},
+		{"/api/v2/items/42", "/api/v2/items"},
+		{"/apiary", "/apiary"},
+		{"/apiary/x", "/apiary"},
+		// Segment boundary: /api must not claim /apix; root falls back.
+		{"/apix", "/"},
+		{"/ap", "/"},
+		{"/other", "/"},
+		{"/files/report.pdf", "/files"},
+	}
+	for _, tc := range cases {
+		r := h.match(tc.path)
+		if r == nil {
+			t.Fatalf("match(%q) = nil, want %q", tc.path, tc.want)
+		}
+		if r.path != tc.want {
+			t.Fatalf("match(%q) = %q, want %q", tc.path, r.path, tc.want)
+		}
+	}
+
+	// Without a root route, unmatched segments and boundary misses return nil.
+	h2 := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/api", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	for _, p := range []string{"/", "/apiary", "/other", "/apix"} {
+		if r := h2.match(p); r != nil {
+			t.Fatalf("match(%q) without root = %q, want nil", p, r.path)
+		}
+	}
+	if r := h2.match("/api/x"); r == nil || r.path != "/api" {
+		t.Fatalf("match(/api/x) without root = %v, want /api", r)
+	}
+}
+
+func BenchmarkMatchManyRoutes(b *testing.B) {
+	routes := make([]config.RouteConfig, 0, 400)
+	for i := 0; i < 200; i++ {
+		routes = append(routes, config.RouteConfig{
+			Path: fmt.Sprintf("/svc%03d", i), Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false),
+		})
+		routes = append(routes, config.RouteConfig{
+			Path: fmt.Sprintf("/svc%03d/sub", i), Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false),
+		})
+	}
+	h, err := New(&config.Config{Routes: routes}, &stubVerifier{}, metrics.New("test"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	paths := []string{
+		"/svc199/sub/thing", // deep hit, longest-prefix
+		"/svc000",           // first-segment hit
+		"/svc150/other",     // mid-table hit
+		"/nope/nothing",     // miss (root fallback bucket empty)
+		"/svc199x",          // boundary miss
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = h.match(paths[i%len(paths)])
+	}
+}
+func TestTrailersStrippedBeforeUpstream(t *testing.T) {
+	type capture struct {
+		trailer http.Header
+		header  http.Header
+		body    string
+	}
+	capCh := make(chan capture, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		capCh <- capture{trailer: r.Trailer.Clone(), header: r.Header.Clone(), body: string(body)}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	send := func(t *testing.T, h *Handler) capture {
+		t.Helper()
+		// Handler-level request with trailers preset (the embedder/test
+		// shape): values are present in r.Trailer before proxying, and the
+		// chunked (-1) length makes the transport actually send them.
+		req := httptest.NewRequest(http.MethodPost, "/submit", strings.NewReader("hello"))
+		req.ContentLength = -1
+		req.Trailer = http.Header{
+			"X-Gorp-Subject":   {"evil-trailer"},
+			"Authorization":    {"Bearer evil-trailer"},
+			"X-Custom-Trailer": {"keep-trailer"},
+			"X-Other-Trailer":  {"other-trailer"},
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		select {
+		case got := <-capCh:
+			return got
+		default:
+			t.Fatal("upstream did not capture request")
+			return capture{}
+		}
+	}
+
+	// Pass-through mode: identity/credential trailers stripped, legitimate
+	// non-reserved trailers still reach the upstream.
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/", Upstream: upstream.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	got := send(t, h)
+	if got.body != "hello" {
+		t.Fatalf("upstream body=%q", got.body)
+	}
+	if v := got.trailer.Get("X-Gorp-Subject"); v != "" {
+		t.Fatalf("spoofed identity trailer reached upstream: %q (%v)", v, got.trailer)
+	}
+	if v := got.trailer.Get("Authorization"); v != "" {
+		t.Fatalf("credential trailer reached upstream: %q (%v)", v, got.trailer)
+	}
+	if v := got.header.Get("X-Gorp-Subject"); v != "" {
+		t.Fatalf("spoofed identity header reached upstream: %q", v)
+	}
+	if v := got.trailer.Get("X-Custom-Trailer"); v != "keep-trailer" {
+		t.Fatalf("legitimate trailer lost: %q (%v)", v, got.trailer)
+	}
+
+	// Allowlist mode: non-allowlisted trailers are pruned as well.
+	h = newProxyForTest(t, []config.RouteConfig{
+		{Path: "/", Upstream: upstream.URL, Auth: boolPtr(false), HeaderAllowlist: []string{"X-Custom-Trailer"}},
+	}, &stubVerifier{})
+	got = send(t, h)
+	if v := got.trailer.Get("X-Gorp-Subject"); v != "" {
+		t.Fatalf("allowlist mode: spoofed identity trailer reached upstream: %q", v)
+	}
+	if v := got.trailer.Get("X-Other-Trailer"); v != "" {
+		t.Fatalf("allowlist mode: non-allowlisted trailer reached upstream: %q", v)
+	}
+	if v := got.trailer.Get("X-Custom-Trailer"); v != "keep-trailer" {
+		t.Fatalf("allowlist mode: allowed trailer lost: %q (%v)", v, got.trailer)
+	}
+}
 func TestStripTrustedHeadersUnderscoreVariants(t *testing.T) {
 	cfg := &config.Config{
 		Headers: config.HeadersConfig{
@@ -1914,5 +2067,132 @@ func TestDotSegmentPathsRejected(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("benign target %q status=%d body=%s, want 200", target, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestHalfOpenProbeGateConcurrent(t *testing.T) {
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-gate
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	rt, err := newRouteTransport("/", config.RouteConfig{
+		Upstreams:        []string{upstream.URL},
+		UpstreamCooldown: config.Duration{Duration: time.Hour},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.targets[0].markDown(time.Now(), time.Hour)
+
+	const n = 8
+	results := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, upstream.URL+"/", nil)
+			resp, err := rt.RoundTrip(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			results <- err
+		}()
+	}
+
+	// Exactly one probe reaches the upstream; all others fail fast.
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits while probe blocked = %d, want 1", hits.Load())
+	}
+	time.Sleep(100 * time.Millisecond)
+	fastFailures := 0
+drain:
+	for {
+		select {
+		case err := <-results:
+			if !errors.Is(err, errAllUpstreamsDown) {
+				t.Fatalf("concurrent request error = %v, want errAllUpstreamsDown", err)
+			}
+			fastFailures++
+		default:
+			break drain
+		}
+	}
+	if fastFailures != n-1 {
+		t.Fatalf("fast failures before probe release = %d, want %d", fastFailures, n-1)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits before release = %d, want exactly 1 probe", hits.Load())
+	}
+
+	release()
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("probe successes = %d, want 1", successes)
+	}
+
+	// Recovery: the successful probe marked the target up, so subsequent
+	// requests are proxied normally without waiting out the cooldown.
+	if !rt.targets[0].healthy(time.Now()) {
+		t.Fatal("target should be marked up after successful probe")
+	}
+	req := httptest.NewRequest(http.MethodGet, upstream.URL+"/", nil)
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("post-recovery RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("post-recovery status=%d hits=%d, want 200/2", resp.StatusCode, hits.Load())
+	}
+}
+
+func TestHalfOpenProbeWindowAfterFailure(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	u, _ := url.Parse(deadURL)
+	rt := &routeTransport{
+		targets:  []*upstreamTarget{{url: u}},
+		base:     http.DefaultTransport.(*http.Transport).Clone(),
+		cooldown: 150 * time.Millisecond,
+	}
+	rt.targets[0].markDown(time.Now(), time.Hour)
+
+	newReq := func() *http.Request { return httptest.NewRequest(http.MethodGet, deadURL+"/", nil) }
+
+	// First request probes (and fails against the dead upstream).
+	if _, err := rt.RoundTrip(newReq()); err == nil || errors.Is(err, errAllUpstreamsDown) {
+		t.Fatalf("first probe error = %v, want dial failure", err)
+	}
+	// Immediate retry is gated: no new upstream attempt within the window.
+	if _, err := rt.RoundTrip(newReq()); !errors.Is(err, errAllUpstreamsDown) {
+		t.Fatalf("gated error = %v, want errAllUpstreamsDown", err)
+	}
+	// After the window, a new probe is admitted (and fails again).
+	time.Sleep(200 * time.Millisecond)
+	if _, err := rt.RoundTrip(newReq()); err == nil || errors.Is(err, errAllUpstreamsDown) {
+		t.Fatalf("probe after window error = %v, want dial failure", err)
 	}
 }

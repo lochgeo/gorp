@@ -157,7 +157,7 @@ Sample response (some fields omitted when empty):
 }
 ```
 
-Use it to confirm which generation is active, whether JWKS is ready, why the last reload failed, and which policy is attached to each route. It does not print tokens or secrets (the configuration contains none; JWKS/private keys are not part of config).
+Use it to confirm which generation is active, whether JWKS is ready, why the last reload failed, and which policy is attached to each route. It does not print tokens or secrets (the configuration contains none; JWKS/private keys are not part of config). Issuer and upstream URLs containing userinfo or fragments are rejected at load, so these endpoints can never disclose embedded URL credentials; a plaintext `http://` JWKS URL on a non-loopback host logs a startup/reload warning (use https remotely).
 
 ### `GET /admin/jwks`
 

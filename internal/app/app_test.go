@@ -292,6 +292,61 @@ func TestPassThroughHeaderModeWarning(t *testing.T) {
 	}
 }
 
+func TestPlaintextJWKSURLWarning(t *testing.T) {
+	const warning = "issuer JWKS URL uses plaintext http with a non-loopback host"
+
+	// Loopback http JWKS (the test env default) loads without the warning.
+	env := newTestEnv(t)
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	if _, err := New(env.configPath, "testver", "commit1", "date1", logger, metrics.New("testver")); err != nil {
+		t.Fatalf("New loopback: %v", err)
+	}
+	if strings.Contains(logs.String(), warning) {
+		t.Fatalf("unexpected plaintext warning for loopback JWKS URL:\n%s", logs.String())
+	}
+
+	// Non-loopback http JWKS warns once per state build.
+	content := env.configYAML("v1", time.Second)
+	content = strings.Replace(content, fmt.Sprintf("jwks_url: %q", env.jwksServer.URL), `jwks_url: "http://192.0.2.10:19093/.well-known/jwks.json"`, 1)
+	content = strings.Replace(content, "refresh_timeout: 2s", "refresh_timeout: 200ms", 1)
+	if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs2 := &lockedBuffer{}
+	logger2 := slog.New(slog.NewTextHandler(logs2, nil))
+	if _, err := New(env.configPath, "testver", "commit1", "date1", logger2, metrics.New("testver")); err != nil {
+		t.Fatalf("New non-loopback: %v", err)
+	}
+	if got := strings.Count(logs2.String(), warning); got != 1 {
+		t.Fatalf("plaintext warning count = %d, want 1\n%s", got, logs2.String())
+	}
+}
+
+func TestIsPlaintextNonLoopbackURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"https://idp.example.com/jwks.json", false},
+		{"http://127.0.0.1:9001/jwks.json", false},
+		{"http://[::1]:9001/jwks.json", false},
+		{"http://localhost:9001/jwks.json", false},
+		{"http://app.localhost:9001/jwks.json", false},
+		{"http://192.168.1.10/jwks.json", true},
+		{"http://10.0.0.5/jwks.json", true},
+		{"http://idp.example.com/jwks.json", true},
+		{"http://[2001:db8::1]/jwks.json", true},
+		{"not a url", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isPlaintextNonLoopbackURL(tc.raw); got != tc.want {
+			t.Fatalf("isPlaintextNonLoopbackURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
 func TestAllowlistConfiguredDoesNotWarnPassThrough(t *testing.T) {
 	env := newTestEnv(t)
 	logs := &lockedBuffer{}

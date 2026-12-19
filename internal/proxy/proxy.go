@@ -144,7 +144,11 @@ type compiledRoute struct {
 
 // Handler routes and authenticates incoming requests before proxying them upstream.
 type Handler struct {
-	routes              []compiledRoute
+	routes []compiledRoute
+	// routesBySegment indexes routes by first path segment ("" holds the
+	// root/fallback routes). Each bucket preserves the global
+	// length-descending order, so match results are unchanged.
+	routesBySegment     map[string][]*compiledRoute
 	verifier            TokenVerifier
 	metrics             *metrics.Metrics
 	unmatchedMetrics    *metrics.RouteMetrics
@@ -308,6 +312,11 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 	sort.SliceStable(routes, func(i, j int) bool {
 		return len(routes[i].path) > len(routes[j].path)
 	})
+	routesBySegment := make(map[string][]*compiledRoute)
+	for i := range routes {
+		seg := firstPathSegment(routes[i].path)
+		routesBySegment[seg] = append(routesBySegment[seg], &routes[i])
+	}
 
 	var prefix [4]byte
 	if _, err := rand.Read(prefix[:]); err != nil {
@@ -333,6 +342,7 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 
 	return &Handler{
 		routes:               routes,
+		routesBySegment:      routesBySegment,
 		verifier:             verifier,
 		metrics:              m,
 		unmatchedMetrics:     m.Route("unmatched"),
@@ -511,6 +521,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route.allowedHeaders != nil {
 		pruneHeaders(r.Header, route.allowedHeaders)
 	}
+	if r.Trailer != nil {
+		h.stripTrustedHeaders(r.Trailer)
+		if route.allowedHeaders != nil {
+			pruneHeaders(r.Trailer, route.allowedHeaders)
+		}
+	}
 	if len(forwardedAuthorization) > 0 {
 		r.Header["Authorization"] = forwardedAuthorization
 	}
@@ -548,6 +564,20 @@ func (h *Handler) applyRequestLimits(rec *statusRecorder, r *http.Request, route
 	return r
 }
 
+// firstPathSegment returns the first segment of a slash-rooted path
+// ("" for "/" or "").
+func firstPathSegment(path string) string {
+	rest := strings.TrimPrefix(path, "/")
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[:i]
+	}
+	return rest
+}
+
+func routeMatches(r *compiledRoute, path string) bool {
+	return r.path == "/" || path == r.path || strings.HasPrefix(path, r.path+"/")
+}
+
 // hasDotSegment reports whether the decoded request path contains a "." or
 // ".." segment. Segments are split on '/' and '\' (for Windows-flavored
 // upstreams), and any ";..." path-parameter suffix is ignored so forms like
@@ -570,10 +600,30 @@ func hasDotSegment(path string) bool {
 }
 
 func (h *Handler) match(path string) *compiledRoute {
-	for i := range h.routes {
-		r := &h.routes[i]
-		if r.path == "/" || path == r.path || strings.HasPrefix(path, r.path+"/") {
+	if h.routesBySegment == nil {
+		// Defensive fallback for handlers not built via New.
+		for i := range h.routes {
+			if routeMatches(&h.routes[i], path) {
+				return &h.routes[i]
+			}
+		}
+		return nil
+	}
+	// Any non-root matching route shares the path's first segment (exact
+	// match, or prefix ending at a segment boundary), so only that bucket
+	// needs scanning; the "" bucket (root/fallback routes) is checked last,
+	// preserving longest-prefix-wins overall.
+	seg := firstPathSegment(path)
+	for _, r := range h.routesBySegment[seg] {
+		if routeMatches(r, path) {
 			return r
+		}
+	}
+	if seg != "" {
+		for _, r := range h.routesBySegment[""] {
+			if routeMatches(r, path) {
+				return r
+			}
 		}
 	}
 	return nil
@@ -954,6 +1004,10 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 
 // routeTransport load-balances across route upstreams with passive health
 // tracking and bounded retries for bodyless idempotent requests.
+// errAllUpstreamsDown is returned (surfacing as 502 bad_gateway) when all
+// targets are down and no half-open probe is currently admitted.
+var errAllUpstreamsDown = errors.New("all upstream targets are down")
+
 type routeTransport struct {
 	routePath    string
 	targets      []*upstreamTarget
@@ -968,6 +1022,9 @@ type routeTransport struct {
 	// CloseIdleConnections — the cache evicts and closes them.
 	baseShared bool
 	fastTarget *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
+	// Half-open probe gate state, used only when every target is down.
+	probeInFlight atomic.Bool
+	lastProbeNano atomic.Int64
 }
 
 type upstreamTarget struct {
@@ -1061,7 +1118,82 @@ func (t *routeTransport) pickTarget(now time.Time) *upstreamTarget {
 	return t.targets[start]
 }
 
+func (t *routeTransport) allTargetsDown(now time.Time) bool {
+	for _, target := range t.targets {
+		if target.healthy(now) {
+			return false
+		}
+	}
+	return true
+}
+
+// tryAcquireProbe admits a single half-open probe attempt when all targets
+// are down, at most one per cooldown window. It returns false quickly when a
+// probe is already in flight or the window since the last probe has not
+// elapsed, so concurrent requests fail fast instead of piling half-open
+// attempts onto dead upstreams.
+func (t *routeTransport) tryAcquireProbe(now time.Time) bool {
+	if t.probeInFlight.Load() {
+		return false
+	}
+	if last := t.lastProbeNano.Load(); last != 0 && t.cooldown > 0 && now.Sub(time.Unix(0, last)) < t.cooldown {
+		return false
+	}
+	if !t.probeInFlight.CompareAndSwap(false, true) {
+		return false
+	}
+	// Re-check the window after acquiring: a previous probe holder may have
+	// recorded its start between our first check and the CAS.
+	if last := t.lastProbeNano.Load(); last != 0 && t.cooldown > 0 && now.Sub(time.Unix(0, last)) < t.cooldown {
+		t.probeInFlight.Store(false)
+		return false
+	}
+	t.lastProbeNano.Store(now.UnixNano())
+	return true
+}
+
+func (t *routeTransport) releaseProbe() {
+	t.probeInFlight.Store(false)
+}
+
+// probeRoundTrip makes the single admitted half-open attempt. A successful
+// attempt marks the target up and normal rotation resumes.
+func (t *routeTransport) probeRoundTrip(req *http.Request) (*http.Response, error) {
+	if t.fastTarget != nil {
+		start := time.Now()
+		resp, err := t.base.RoundTrip(req)
+		t.metrics.ObserveUpstream(time.Since(start))
+		if err != nil {
+			t.fastTarget.markDown(time.Now(), t.cooldown)
+			return nil, err
+		}
+		t.fastTarget.markUp()
+		return resp, nil
+	}
+	target := t.pickTarget(time.Now())
+	outreq := rewriteTarget(req, target.url, t.preserveHost)
+	start := time.Now()
+	resp, err := t.base.RoundTrip(outreq)
+	t.metrics.ObserveUpstream(time.Since(start))
+	if err != nil {
+		target.markDown(time.Now(), t.cooldown)
+		return nil, err
+	}
+	target.markUp()
+	return resp, nil
+}
+
 func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if len(t.targets) == 0 {
+		return nil, errAllUpstreamsDown
+	}
+	if t.allTargetsDown(time.Now()) {
+		if !t.tryAcquireProbe(time.Now()) {
+			return nil, errAllUpstreamsDown
+		}
+		defer t.releaseProbe()
+		return t.probeRoundTrip(req)
+	}
 	if t.fastTarget != nil {
 		start := time.Now()
 		resp, err := t.base.RoundTrip(req)

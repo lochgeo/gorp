@@ -343,6 +343,51 @@ func TestDefaultConfigValues(t *testing.T) {
 	}
 }
 
+func TestURLUserinfoAndFragmentRejected(t *testing.T) {
+	// Loopback http URLs (as in validYAML) load fine.
+	if _, err := Load(writeTempConfig(t, validYAML)); err != nil {
+		t.Fatalf("loopback http config should load: %v", err)
+	}
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			"jwks userinfo",
+			strings.Replace(validYAML, `jwks_url: "http://localhost:9001/.well-known/jwks.json"`, `jwks_url: "http://user:pass@localhost:9001/.well-known/jwks.json"`, 1),
+			"userinfo",
+		},
+		{
+			"jwks fragment",
+			strings.Replace(validYAML, `jwks_url: "http://localhost:9001/.well-known/jwks.json"`, `jwks_url: "http://localhost:9001/.well-known/jwks.json#fragment"`, 1),
+			"fragment",
+		},
+		{
+			"upstream userinfo",
+			strings.Replace(validYAML, `upstream: "http://localhost:9002"`, `upstream: "http://user:pass@localhost:9002"`, 1),
+			"userinfo",
+		},
+		{
+			"upstream fragment",
+			strings.Replace(validYAML, `upstream: "http://localhost:9002"`, `upstream: "http://localhost:9002#fragment"`, 1),
+			"fragment",
+		},
+		{
+			"upstreams list userinfo",
+			strings.Replace(validYAML, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstreams: [\"http://user:pass@localhost:9002\"]", 1),
+			"userinfo",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(writeTempConfig(t, tc.content)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestMaxLifetimeConfig(t *testing.T) {
 	content := strings.Replace(validYAML, "  clock_skew: 30s\n", "  clock_skew: 30s\n  max_lifetime: 20m\n", 1)
 	cfg, err := Load(writeTempConfig(t, content))
