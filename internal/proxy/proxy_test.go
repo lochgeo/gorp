@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1149,5 +1151,127 @@ func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
 	body = decodeJSONMap(t, rec)
 	if body["error"] != "bad_gateway" {
 		t.Fatalf("dead upstream body = %v", body)
+	}
+}
+
+func TestCopyBufferPool(t *testing.T) {
+	var nilPool *copyBufferPool
+	if got := len(nilPool.Get()); got != proxyCopyBufferSize {
+		t.Fatalf("nil pool Get len = %d, want %d", got, proxyCopyBufferSize)
+	}
+	nilPool.Put(make([]byte, proxyCopyBufferSize))
+
+	p := newCopyBufferPool()
+	buf := p.Get()
+	if len(buf) != proxyCopyBufferSize || cap(buf) != proxyCopyBufferSize {
+		t.Fatalf("Get returned len=%d cap=%d, want %d", len(buf), cap(buf), proxyCopyBufferSize)
+	}
+	p.Put(buf[:proxyCopyBufferSize-1])
+	p.Put(buf)
+	if got := len(p.Get()); got != proxyCopyBufferSize {
+		t.Fatalf("pooled Get len = %d, want %d", got, proxyCopyBufferSize)
+	}
+}
+
+func TestReverseProxyUsesBufferPool(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdef", 8192)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/a", Upstream: upstream.URL, Auth: boolPtr(false)},
+		{Path: "/b", Upstream: upstream.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	if h.bufferPool == nil {
+		t.Fatal("handler bufferPool is nil")
+	}
+	for i := range h.routes {
+		if h.routes[i].proxy.BufferPool != h.bufferPool {
+			t.Fatalf("route %d ReverseProxy.BufferPool not wired to handler pool", i)
+		}
+	}
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/a", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if rec.Body.String() != payload {
+		t.Fatalf("body length = %d, want %d", rec.Body.Len(), len(payload))
+	}
+}
+
+func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: two\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/events", Upstream: upstream.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	firstLine := make(chan string, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			firstErr <- err
+			return
+		}
+		firstLine <- line
+	}()
+	select {
+	case line := <-firstLine:
+		if line != "data: one\n" {
+			t.Fatalf("first event line = %q", line)
+		}
+	case err := <-firstErr:
+		t.Fatalf("read first event: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("first SSE event was not flushed through proxy")
+	}
+
+	unblock()
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rest), "data: two") {
+		t.Fatalf("second SSE event missing: %q", string(rest))
 	}
 }
