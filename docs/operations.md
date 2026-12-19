@@ -275,6 +275,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 
 ## Security operations
 
+- **Reporting vulnerabilities:** follow [`SECURITY.md`](https://github.com/lochgeo/gorp/blob/main/SECURITY.md) and report privately through GitHub Private Vulnerability Reporting; do not open a public issue for a suspected vulnerability.
 - **TLS:** Gorp listeners are plain HTTP. Terminate TLS at an ingress/load balancer/service mesh and keep Gorp on a private network. The `X-Gorp-*` identity trust model depends on clients not reaching upstreams or upstream-facing listeners directly.
 - **No token/private-key storage:** Gorp fetches public JWKS only, never private keys. Private signing keys stay with your IdP/lab. By default `Authorization` is stripped before proxying; if a route sets `forward_authorization: true`, the original token is forwarded and upstream/tracing/logging systems in that path must treat it as sensitive.
 - **Admin and metrics exposure:** neither has authentication. Bind admin to `127.0.0.1` (or a management port protected by NetworkPolicy); restrict metrics scraping to Prometheus/management networks.
