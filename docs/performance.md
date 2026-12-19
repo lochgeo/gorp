@@ -59,27 +59,27 @@ Measured by running a 2,000 RPS, 5-second, 50-concurrency load against the mixed
 | ML-DSA-65 only | ~0.94 ms | Post-quantum verification |
 | ML-DSA-87 only | ~1.58 ms | Largest signatures and highest verification cost |
 | Mixed 8-algorithm equal-weight | ~1.31 ms | Weighted average of the eight lab algorithms |
-| EdDSA (microbenchmark only) | ~0.6–0.7 ms equivalent | Microbenchmark verify ~93µs vs ES256 ~113µs |
+| EdDSA (microbenchmark only) | ~0.55–0.65 ms equivalent | Microbenchmark verify ~87µs vs ES256 ~97µs |
 
 These numbers include the full Gorp process work: HTTP proxy, metrics label observations, in-flight atomics, request ID generation, header filtering, identity injection, verification, and response copying. Measurements have normal laptop noise (±10–15%); remeasure on your hardware/container platform for authoritative capacity planning.
 
 ### Verifier microbenchmarks
 
-`make bench` (Go benchmarks, `-benchmem`) isolates `auth.Verifier.Verify` including parsing, JWKS lookup, prepared key validation, signature verification, and claims checks:
+`make bench` (Go benchmarks, `-benchmem`) isolates `auth.Verifier.Verify` including parsing, JWKS lookup, prepared key validation, signature verification, and claims checks. The table below is from a fresh local `go test -run '^$' -bench BenchmarkVerify -benchmem ./internal/auth` run on 2026-12-19 against the go-jose-based verifier on the laptop above, using the test-harness key sizes: RSA **3072-bit** (`token.min_rsa_bits` default) for PS256/PS384/RS256, ECDSA P-256 (ES256) / P-384 (ES384), Ed25519 (EdDSA), and the ML-DSA parameter sets for ML-DSA-44/65/87.
 
 | Algorithm | Time per verify | Bytes allocated | Allocations |
 |---|---:|---:|---:|
-| PS256 | ~58.6 µs | ~9,966 B | 129 |
-| PS384 | ~61.0 µs | ~10,187 B | 129 |
-| RS256 | ~61.7 µs | ~9,995 B | 125 |
-| ES256 | ~113.4 µs | ~9,382 B | 136 |
-| ES384 | ~876.0 µs | ~9,942 B | 144 |
-| ML-DSA-44 | ~209.2 µs | ~14,523 B | 114 |
-| ML-DSA-65 | ~249.3 µs | ~16,110 B | 114 |
-| ML-DSA-87 | ~386.0 µs | ~19,111 B | 114 |
-| EdDSA | ~93.4 µs | ~8,037 B | 114 |
+| PS256 | ~226.8 µs | ~53,303 B | 209 |
+| PS384 | ~237.9 µs | ~53,545 B | 209 |
+| RS256 | ~207.2 µs | ~53,485 B | 205 |
+| ES256 | ~96.8 µs | ~9,694 B | 132 |
+| ES384 | ~761.7 µs | ~10,297 B | 140 |
+| ML-DSA-44 | ~171.9 µs | ~14,884 B | 110 |
+| ML-DSA-65 | ~252.1 µs | ~16,429 B | 110 |
+| ML-DSA-87 | ~393.6 µs | ~19,523 B | 110 |
+| EdDSA | ~87.3 µs | ~8,361 B | 110 |
 
-(ES384 uses P-384, which is noticeably slower than P-256 on this CPU. These microbenchmarks run in isolation; full proxy CPU per request above includes HTTP, metrics, and copy overhead.)
+(ES384 uses P-384, which is noticeably slower than P-256 on this CPU. RSA rows are larger than in older 2048-bit-key releases because the default RSA floor is now 3072-bit and verification goes through go-jose. These microbenchmarks run in isolation; full proxy CPU per request above includes HTTP, metrics, and copy overhead. Absolute times vary with hardware and load; use the regression workflow below for commit-to-commit comparisons.)
 
 Run them yourself:
 
@@ -178,8 +178,26 @@ make lab-down
 
 For cluster testing, place the load generator on a separate node or run multiple generator processes, and include your real ingress/TLS/DNS path plus realistic token sizes and upstream latency. Compare Gorp's process/container CPU (`container_cpu_usage_seconds_total`) against achieved RPS to derive your own `cpu_seconds_per_request`, then apply the sizing formula above.
 
+## Benchmark regression tracking
+
+A scheduled/manual workflow (`.github/workflows/benchmarks.yml`; Mondays 06:00 UTC and `workflow_dispatch`) tracks microbenchmark regressions against the committed baseline in `benchmarks/baseline.txt`:
+
+- Runs `go test -run '^$' -bench . -benchmem -benchtime=1s -count=6 ./internal/auth ./internal/proxy` with `GOMAXPROCS=4`.
+- Compares the fresh run with `benchstat -ignore goos,goarch,cpu -alpha 0.05` so a runner with a different CPU model/core count can be compared against the baseline (the `-4` GOMAXPROCS suffix keeps benchmark names aligned).
+- Fails when a statistically significant regression exceeds the thresholds: `sec/op` **+25%**, `B/op` **+10%**, or `allocs/op` **+10%** (overridable via `BENCH_MAX_TIME_REGRESSION_PCT`, `BENCH_MAX_BYTES_REGRESSION_PCT`, and `BENCH_MAX_ALLOCS_REGRESSION_PCT`). The benchstat report is written to the job summary, and `benchmarks/baseline.txt`, `current.txt`, `report.txt`, and `comparison.csv` are uploaded as the `benchmark-results` artifact.
+
+### Refreshing the baseline
+
+Refresh `benchmarks/baseline.txt` when test keys, dependencies/toolchain, benchmark definitions, or the reference environment change, or when an intentional performance trade-off is accepted:
+
+```sh
+GOMAXPROCS=4 go test -run '^$' -bench . -benchmem -benchtime=1s -count=6 ./internal/auth ./internal/proxy > benchmarks/baseline.txt
+```
+
+Run the command on the reference laptop described above, or download `current.txt` from a green workflow run on `ubuntu-latest` and commit it as the baseline. Keep `GOMAXPROCS=4`, `-benchtime=1s`, and `-count=6` in sync with the workflow, commit the refreshed file (for example `perf(bench): refresh benchmark baseline`), and explain the reason in the PR description.
+
 ## Reproducibility notes
 
 - All local numbers above are from this workspace's 6-core/12-thread laptop on Windows; Linux containers on server CPUs may be faster or slower depending on frequency and throttling. Re-run `make benchmark` and the CPU spot check on the target platform.
-- `make bench` microbenchmarks are deterministic enough to track regressions across commits; keep an eye on allocations and ns/op per algorithm.
+- `make bench` microbenchmarks are deterministic enough to track regressions across commits; the Benchmarks workflow compares them against `benchmarks/baseline.txt` with benchstat (see [Benchmark regression tracking](#benchmark-regression-tracking)).
 - CI runs `go test -race ./...`, fuzz smoke (`FuzzVerifierVerify`), and a benchmark smoke (`-benchtime=100ms`) on Linux. Use CI for correctness/regression signals and a dedicated load environment for capacity numbers.

@@ -24,7 +24,7 @@ This documentation describes the configuration and behavior of the Gorp code in 
 | [Routing and resilience](routing-and-resilience.md) | Prefix routing, multiple upstreams, round-robin, passive health, retries, timeouts, connection pools, request limits, overload protection |
 | [Operations](operations.md) | Process lifecycle, hot reload, graceful drain, health/admin endpoints, metrics reference, logging, security operations |
 | [Kubernetes](kubernetes.md) | Reference manifests, probes, termination flow, ConfigMap reloads, scaling, network policy, zero-downtime checklist |
-| [Performance and sizing](performance.md) | Measured CPU/latency data, capacity planning, Kubernetes sizing math, tuning guidance, benchmark methodology |
+| [Performance and sizing](performance.md) | Measured CPU/latency data, capacity planning, Kubernetes sizing math, tuning guidance, benchmark methodology and regression tracking |
 | [Troubleshooting](troubleshooting.md) | Failure reasons, status codes, startup errors, JWKS issues, reload problems, performance diagnosis |
 | [Enterprise recipes](enterprise-recipes.md) | Index and selection guide for the recipe library |
 | [Banking: tiered access](recipes/banking-tiered-access.md) | Separation of read/write payment routes, scopes, strict headers, idempotency keys, auditability |
