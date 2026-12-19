@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -41,6 +42,128 @@ func TestJWKSPrivateKeyRejected(t *testing.T) {
 	if mgr.Ready() {
 		t.Fatal("manager should not be ready after rejected JWKS")
 	}
+}
+
+func TestJWKSRedirectPolicy(t *testing.T) {
+	keys := allTestKeys(t)
+	jwks := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}}
+
+	t.Run("same-origin redirects up to limit succeed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/r0":
+				http.Redirect(w, r, "/r1", http.StatusFound)
+			case "/r1":
+				http.Redirect(w, r, "/r2", http.StatusFound)
+			case "/r2":
+				http.Redirect(w, r, "/r3", http.StatusFound)
+			case "/r3":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(jwks)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		// Caller-supplied client without a redirect policy still gets enforcement.
+		src := &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}
+		res, err := src.Fetch(context.Background(), JWKSRequest{URL: srv.URL + "/r0"})
+		if err != nil {
+			t.Fatalf("same-origin redirect chain should succeed: %v", err)
+		}
+		if res.KeySet == nil || len(res.KeySet.Keys) != 1 {
+			t.Fatalf("unexpected keyset: %+v", res.KeySet)
+		}
+	})
+
+	t.Run("redirect limit and loops rejected", func(t *testing.T) {
+		var finalHits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/t0":
+				http.Redirect(w, r, "/t1", http.StatusFound)
+			case "/t1":
+				http.Redirect(w, r, "/t2", http.StatusFound)
+			case "/t2":
+				http.Redirect(w, r, "/t3", http.StatusFound)
+			case "/t3":
+				http.Redirect(w, r, "/t4", http.StatusFound)
+			case "/t4":
+				finalHits++
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(jwks)
+			case "/loop":
+				http.Redirect(w, r, "/loop", http.StatusFound)
+			}
+		}))
+		defer srv.Close()
+		src := &HTTPJWKSSource{}
+		if _, err := src.Fetch(context.Background(), JWKSRequest{URL: srv.URL + "/t0"}); err == nil || !strings.Contains(err.Error(), "redirect") {
+			t.Fatalf("4 redirects should be rejected, got %v", err)
+		}
+		if finalHits != 0 {
+			t.Fatalf("redirect target was fetched %d times", finalHits)
+		}
+		if _, err := src.Fetch(context.Background(), JWKSRequest{URL: srv.URL + "/loop"}); err == nil || !strings.Contains(err.Error(), "redirect") {
+			t.Fatalf("redirect loop should be rejected, got %v", err)
+		}
+	})
+
+	t.Run("cross-origin redirect rejected and surfaces in metrics", func(t *testing.T) {
+		var targetHits int
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(jwks)
+		}))
+		defer target.Close()
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/jwks", http.StatusFound)
+		}))
+		defer source.Close()
+		src := &HTTPJWKSSource{}
+		if _, err := src.Fetch(context.Background(), JWKSRequest{URL: source.URL + "/jwks"}); err == nil || !strings.Contains(err.Error(), "redirect") {
+			t.Fatalf("cross-origin redirect should be rejected, got %v", err)
+		}
+		if targetHits != 0 {
+			t.Fatalf("cross-origin target was fetched %d times", targetHits)
+		}
+
+		m := metrics.New("test")
+		mgr := NewJWKSManager([]IssuerSpec{{Issuer: source.URL, JWKSURL: source.URL + "/jwks"}},
+			src, DefaultJWKSOptions(), m)
+		errs := mgr.Start(context.Background())
+		if len(errs) != 1 {
+			t.Fatalf("expected JWKS manager error, got %v", errs)
+		}
+		rec := httptest.NewRecorder()
+		m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		want := `gorp_jwks_refreshes_total{issuer="` + source.URL + `",result="error"} 1`
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("missing JWKS error metric %q\n%s", want, rec.Body.String())
+		}
+	})
+
+	t.Run("https to http downgrade rejected", func(t *testing.T) {
+		var plainHits int
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plainHits++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(jwks)
+		}))
+		defer plain.Close()
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL+"/jwks", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+		src := &HTTPJWKSSource{Client: tlsSrv.Client()}
+		if _, err := src.Fetch(context.Background(), JWKSRequest{URL: tlsSrv.URL + "/jwks"}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+			t.Fatalf("https to http redirect should be rejected, got %v", err)
+		}
+		if plainHits != 0 {
+			t.Fatalf("http downgrade target was fetched %d times", plainHits)
+		}
+	})
 }
 
 func TestJWKSMaxKeyAgeStaleness(t *testing.T) {

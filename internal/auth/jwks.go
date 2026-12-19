@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,10 @@ import (
 	"github.com/lochgeo/gorp/internal/metrics"
 )
 
-const maxJWKSBytes = 1 << 20
+const (
+	maxJWKSBytes     = 1 << 20
+	maxJWKSRedirects = 3
+)
 
 // ErrUnknownKey indicates that no key with the requested kid is cached.
 var ErrUnknownKey = errors.New("unknown key id")
@@ -49,12 +53,78 @@ type HTTPJWKSSource struct {
 	Client *http.Client
 }
 
+// NewJWKSHTTPClient returns an HTTP client for JWKS fetches with a strict
+// same-origin redirect policy.
+func NewJWKSHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: jwksRedirectPolicy(nil),
+	}
+}
+
+func (s *HTTPJWKSSource) fetchClient() *http.Client {
+	if s.Client == nil {
+		return NewJWKSHTTPClient(5 * time.Second)
+	}
+	// Preserve the caller's transport/timeout/jar but always enforce the
+	// JWKS redirect policy (composed with any caller-provided check).
+	return &http.Client{
+		Transport:     s.Client.Transport,
+		Jar:           s.Client.Jar,
+		Timeout:       s.Client.Timeout,
+		CheckRedirect: jwksRedirectPolicy(s.Client.CheckRedirect),
+	}
+}
+
+func jwksRedirectPolicy(base func(req *http.Request, via []*http.Request) error) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) > maxJWKSRedirects {
+			return fmt.Errorf("jwks redirect rejected: stopped after %d redirects", maxJWKSRedirects)
+		}
+		if len(via) == 0 {
+			return errors.New("jwks redirect rejected: missing redirect chain")
+		}
+		origin := via[0].URL
+		if origin == nil || req.URL == nil {
+			return errors.New("jwks redirect rejected: missing URL")
+		}
+		if origin.Scheme == "https" && req.URL.Scheme == "http" {
+			return errors.New("jwks redirect rejected: https to http downgrade is not allowed")
+		}
+		if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || !sameOrigin(origin, req.URL) {
+			return fmt.Errorf("jwks redirect rejected: cross-origin redirect from %s to %s is not allowed", origin.Redacted(), req.URL.Redacted())
+		}
+		if base != nil {
+			return base(req, via)
+		}
+		return nil
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	as, ah, ap := originParts(a)
+	bs, bh, bp := originParts(b)
+	return as == bs && strings.EqualFold(ah, bh) && ap == bp
+}
+
+func originParts(u *url.URL) (scheme, host, port string) {
+	scheme = strings.ToLower(u.Scheme)
+	host = strings.ToLower(u.Hostname())
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return scheme, host, port
+}
+
 // Fetch performs an HTTP GET (optionally conditional) and parses a public JWKS document.
 func (s *HTTPJWKSSource) Fetch(ctx context.Context, jreq JWKSRequest) (*JWKSFetchResult, error) {
-	client := s.Client
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
+	client := s.fetchClient()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jreq.URL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create jwks request: %w", err)
