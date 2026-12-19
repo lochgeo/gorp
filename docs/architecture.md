@@ -152,6 +152,8 @@ Error mapping in `ErrorHandler`:
 
 Upstream latency is observed per round-trip attempt (`gorp_upstream_request_duration_seconds`), and non-413 proxy errors increment `gorp_upstream_errors_total`.
 
+Passive health is observable through `Handler.RouteHealth()`, which returns a point-in-time snapshot per route: each target's URL and healthy state (with `down_until`/`down_for` while cooling down) plus the route's `probe_in_flight` half-open gate flag. `/admin/status` embeds this snapshot in each route summary as `upstream_health` and `probe_in_flight`; the state is in-memory per handler generation and resets on reload.
+
 ## Concurrency and performance characteristics
 
 - Route matching uses the first-segment index (`routesBySegment`): each bucket preserves longest-first order and the `""` root/fallback bucket is checked last, so only the request segment's bucket plus the root bucket are scanned while preserving longest-prefix-wins semantics (`TestMatchIndexedEquivalence`).
