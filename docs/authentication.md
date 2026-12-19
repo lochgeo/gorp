@@ -36,7 +36,7 @@ Rejected regardless of configuration: `none`, `HS256`/`HS384`/`HS512` and any HM
 
 > **Note - RSA floor:** the default minimum RSA key size is **2048 bits** (`token.min_rsa_bits`, allowed range 2048+). Set `token.min_rsa_bits: 3072` explicitly to require stronger issuer keys; requests signed with keys below the configured floor fail closed with `401 weak_key`.
 
-> Gorp supports EdDSA in code and tests, but the local `gorp-lab` key generator currently ships the original eight algorithms (RSA/ECDSA/ML-DSA). Use your own issuer keys or extend the lab if you want to exercise EdDSA locally.
+> The local [`gorp-lab`](https://github.com/lochgeo/gorp-lab) key generator ships keys for all nine algorithms above, including EdDSA (OKP), so every supported algorithm can be exercised end to end locally.
 
 > **FIPS note:** ML-DSA support implements the FIPS 204 algorithm (using Go's `crypto/mldsa`); Gorp itself is not a FIPS 140-3 validated cryptographic module.
 
