@@ -704,6 +704,71 @@ func TestFailedExternalReloadNotRetriedByWatcher(t *testing.T) {
 	}
 }
 
+func TestReloadEditDuringSlowRebuildIsNotMissed(t *testing.T) {
+	env := newTestEnv(t)
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// A deliberately slow JWKS endpoint for the v2 issuer keeps the reload in
+	// buildState long enough to edit the config file underneath it.
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSlow := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseSlow()
+	jwk := jose.JSONWebKey{Key: &env.priv.PublicKey, KeyID: env.kid, Algorithm: "PS256", Use: "sig"}
+	slowJWKS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
+	}))
+	defer slowJWKS.Close()
+
+	a.watchInterval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		a.WatchConfig(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher did not stop")
+		}
+	}()
+
+	v2 := strings.ReplaceAll(env.configYAML("v2", time.Second), env.issuerURL, slowJWKS.URL)
+	if err := os.WriteFile(env.configPath, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not start the slow v2 reload")
+	}
+
+	// Edit the config again while the v2 rebuild is blocked in buildState.
+	env.writeConfig(t, "v3", 2*time.Second)
+	releaseSlow()
+
+	// The in-flight v2 reload settles at generation 2, then the watcher must
+	// notice that disk content (v3) differs from the bytes v2 loaded and apply
+	// it without any further file edit.
+	waitForGeneration(t, a, 3)
+	if got := a.State().Config.Headers.ResponseHeaders.Set["X-Config-Version"]; got != "v3" {
+		t.Fatalf("final config version = %q, want v3", got)
+	}
+}
+
 func TestAppWatchConfigAndAllowlist(t *testing.T) {
 	env := newTestEnv(t)
 	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
