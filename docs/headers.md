@@ -4,6 +4,8 @@ Headers are where authentication results turn into upstream identity and where e
 
 ## Default behavior (no allowlist configured)
 
+> **Production recommendation:** configure `headers.allowlist_file` (and/or per-route `header_allowlist`) so only expected client headers reach upstreams. When no allowlist file is configured, Gorp logs a `WARN` on startup and on each successful reload reminding you that non-reserved client headers are passed through upstream. Forwarding behavior itself is unchanged in this release. A future major release is intended to require either an allowlist file or an explicit pass-through opt-in (for example `headers.mode: passthrough`) instead of silently enabling pass-through; no such mode field exists today.
+
 For every request handled by a proxy route, Gorp:
 
 1. If `forward_authorization: true` on the route, remembers the incoming `Authorization` header value(s) for later restoration. It always removes `Proxy-Authorization`; it removes `Authorization` unless that route opted in.
@@ -42,6 +44,8 @@ Consequences worth knowing:
 - **`forward_authorization` bypasses the allowlist for `Authorization` only.** Other non-allowlisted client headers are still dropped, and `Proxy-Authorization` is always stripped.
 - **Request ID bypasses the allowlist** because it is set after pruning. A valid incoming `X-Request-Id` is reused even if `X-Request-Id` is not on the allowlist; otherwise one is generated.
 - **Header names are matched case-insensitively** and canonicalized (`x-request-id` becomes `X-Request-Id`).
+- **Underscore variants of reserved headers are stripped too.** CGI-style upstreams (PHP-FPM/Apache and similar) normalize `-` and `_` to the same environment variable, so `X_Gorp_Subject` could otherwise collide with the injected `X-Gorp-Subject` (`HTTP_X_GORP_SUBJECT`). Trusted-header stripping therefore also removes dash/underscore variants of `X-Gorp-*`, `Authorization`/`Proxy-Authorization`, and every configured identity/extra-claim header name, in either direction (including configured names that themselves contain underscores).
+- **Trailers get the same filtering as headers.** Reserved identity headers, `Authorization`/`Proxy-Authorization`, and (when an allowlist is configured) non-allowlisted names are removed from request trailers as well as headers, so credentials or identity values cannot be smuggled past filtering in chunked trailers. Legitimate non-reserved trailers still pass in pass-through mode, and allowlisted trailers still pass when an allowlist is configured.
 - **`Host` is not in the header map.** By default (`preserve_host: true`) the client's `Host` is forwarded to upstreams; set route `preserve_host: false` to set `Host` to the selected upstream URL's host and avoid virtual-host confusion on shared upstreams. See [Routing and resilience](routing-and-resilience.md#upstreams).
 - Go's reverse proxy/transport still adds `X-Forwarded-For` (and may add default `User-Agent`/`Accept-Encoding` when absent), because those are generated on the outbound request rather than passed through from the client.
 

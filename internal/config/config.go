@@ -70,6 +70,8 @@ type ServerConfig struct {
 	ShutdownTimeout     Duration `yaml:"shutdown_timeout"`
 	ReadHeaderTimeout   Duration `yaml:"read_header_timeout"`
 	IdleTimeout         Duration `yaml:"idle_timeout"`
+	ReadTimeout         Duration `yaml:"read_timeout"`
+	WriteTimeout        Duration `yaml:"write_timeout"`
 }
 
 // MetricsConfig configures the metrics and operational health listener.
@@ -88,12 +90,27 @@ type LoggingConfig struct {
 	AccessLogSampleRate float64 `yaml:"access_log_sample_rate"`
 }
 
+// DefaultMinRSABits is the default minimum accepted RSA key size.
+const DefaultMinRSABits = 3072
+
+// MinimumAllowedRSABits is the lowest explicit RSA key size that may be configured.
+const MinimumAllowedRSABits = 2048
+
 // TokenConfig configures token verification limits and the global algorithm allowlist.
 type TokenConfig struct {
 	ClockSkew    Duration `yaml:"clock_skew"`
 	MaxLifetime  Duration `yaml:"max_lifetime"`
 	MaxSizeBytes int      `yaml:"max_size_bytes"`
+	MinRSABits   int      `yaml:"min_rsa_bits"`
 	Algorithms   []string `yaml:"algorithms"`
+}
+
+// EffectiveMinRSABits returns the configured RSA floor, or the default when unset.
+func (t TokenConfig) EffectiveMinRSABits() int {
+	if t.MinRSABits == 0 {
+		return DefaultMinRSABits
+	}
+	return t.MinRSABits
 }
 
 // IssuerConfig configures one trusted token issuer.
@@ -190,6 +207,7 @@ func Default() Config {
 		Token: TokenConfig{
 			ClockSkew:    Duration{Duration: 30 * time.Second},
 			MaxSizeBytes: 12288,
+			MinRSABits:   DefaultMinRSABits,
 		},
 		Headers: HeadersConfig{
 			Identity: IdentityHeadersConfig{
@@ -395,6 +413,13 @@ func (c *Config) ApplyEnv() error {
 		}
 		c.Token.MaxSizeBytes = parsed
 	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_MIN_RSA_BITS"); ok {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("GORP_TOKEN_MIN_RSA_BITS: must be an integer")
+		}
+		c.Token.MinRSABits = parsed
+	}
 	return nil
 }
 
@@ -450,6 +475,12 @@ func (c *Config) Validate() error {
 	if c.Server.IdleTimeout.Duration < 0 {
 		return fmt.Errorf("server.idle_timeout must not be negative")
 	}
+	if c.Server.ReadTimeout.Duration < 0 {
+		return fmt.Errorf("server.read_timeout must not be negative")
+	}
+	if c.Server.WriteTimeout.Duration < 0 {
+		return fmt.Errorf("server.write_timeout must not be negative")
+	}
 
 	if c.Admin.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.Admin.Listen); err != nil {
@@ -470,6 +501,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Token.MaxSizeBytes <= 0 {
 		return fmt.Errorf("token.max_size_bytes must be positive")
+	}
+	if c.Token.MinRSABits < 0 || (c.Token.MinRSABits > 0 && c.Token.MinRSABits < MinimumAllowedRSABits) {
+		return fmt.Errorf("token.min_rsa_bits must be at least %d (or 0 for the default %d)", MinimumAllowedRSABits, DefaultMinRSABits)
 	}
 	global, err := validateAlgorithmList("token.algorithms", c.Token.Algorithms)
 	if err != nil {

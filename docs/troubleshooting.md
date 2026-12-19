@@ -64,7 +64,7 @@ Each response includes `reason`. Match it here, then check `gorp_auth_failures_t
 | `unsupported_alg` | Token `alg` not in the issuer list or global list (includes `none`, HMAC, `PS512`, etc.) | Add algorithm to both `token.algorithms` and `issuers[].algorithms`; confirm header `alg` |
 | `unknown_kid` | Key rotation not picked up, wrong `kid`, JWKS URL stale, cooldown blocked refresh, key rotated in/out too fast | Check `/admin/jwks` `kids` and `last_success`, curl `jwks_url`, wait for refresh or unknown-kid cooldown (10s), verify issuer publishes new key |
 | `key_algorithm_mismatch` | JWKS key has `alg` different from token header `alg` (e.g. key says PS256, token says PS384) | Sign with the matching key/alg or fix the JWK `alg` |
-| `weak_key` | RSA key < 2048 bits | Rotate issuer key to ≥ 2048 (3072 recommended) |
+| `weak_key` | RSA key smaller than `token.min_rsa_bits` (default 3072; minimum configurable 2048) | Rotate issuer key to at least the configured floor (default ≥ 3072), or explicitly set `token.min_rsa_bits: 2048` if the issuer cannot be upgraded |
 | `bad_signature` | Tampered token, wrong key for `kid`, corrupted header/payload, issuer signing mismatch | Verify issuer uses the private key matching the published JWK for `kid`; check gateway/proxy didn't modify Authorization header |
 | `expired` | `now > exp + clock_skew`; clock skew between issuer/Gorp/client | Check clocks (NTP); inspect `exp`; raise `token.clock_skew` modestly (e.g. 60s) if needed |
 | `not_yet_valid` | `nbf` or `iat` more than `clock_skew` in the future | Check clock sync and token issuer time; adjust clock skew only if justified |
@@ -100,7 +100,7 @@ Notes:
 **Keys not removed after rotation**
 
 - Gorp only removes keys on a successful `200` JWKS refresh. If the issuer sends `Cache-Control: max-age` larger than expected, or `refresh_interval` is long, the old key can remain cached until the next fetch.
-- Check `/admin/jwks` `next_refresh`/`seconds_until_refresh` and the issuer's `Cache-Control`. For faster propagation, reduce `refresh_interval`/max-age or reload with a tightened `algorithms` list as an emergency measure.
+- Check `/admin/jwks` `next_refresh`/`seconds_until_refresh` (the actual jittered deadline, or retry deadline after a failure) and the issuer's `Cache-Control`. For faster propagation, reduce `refresh_interval`/max-age or reload with a tightened `algorithms` list as an emergency measure.
 
 **`localhost` issues on Windows or containers**
 
