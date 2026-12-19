@@ -99,7 +99,7 @@ Notes:
 
 **Keys not removed after rotation**
 
-- Gorp only removes keys on a successful `200` JWKS refresh. If the issuer sends `Cache-Control: max-age` larger than expected, or `refresh_interval` is long, the old key can remain cached until the next fetch.
+- Gorp only removes keys on a successful `200` JWKS refresh. `Cache-Control: max-age` can shorten `refresh_interval` but is capped at it (30s floor), so a long `refresh_interval` still delays removal; lower `refresh_interval` to bound revocation propagation even if the issuer advertises a huge max-age.
 - Check `/admin/jwks` `next_refresh`/`seconds_until_refresh` (the actual jittered deadline, or retry deadline after a failure) and the issuer's `Cache-Control`. For faster propagation, reduce `refresh_interval`/max-age or reload with a tightened `algorithms` list as an emergency measure.
 
 **`localhost` issues on Windows or containers**
@@ -141,7 +141,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | Allowlist change not applied | Watcher only reloads when config or active allowlist file content hash changes; if reload failed, old allowlist stays active | Check `last_reload_error` and config path resolution (relative to config directory) |
 | Old routes still active after bad edit | Reload validation failed; previous state intentionally stays active | Fix config, save again (or SIGHUP on Unix) |
 
-On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, save the file and wait for the watcher interval. A reload failure does not require a restart unless you changed immutable fields.
+On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, save the file and wait for the watcher interval. A reload failure does not require a restart unless you changed immutable fields. A failed `SIGHUP` reload is not retried by the watcher for unchanged file contents; fix and save the file or send another `SIGHUP`.
 
 ## Overload, timeouts, and 5xx
 

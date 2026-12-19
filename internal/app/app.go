@@ -51,11 +51,11 @@ type App struct {
 	state    atomic.Pointer[State]
 	draining atomic.Bool
 
-	reloadMu        sync.Mutex
-	watchInterval   time.Duration
-	watchInitialSig string
-	lastReloadAt    atomic.Int64
-	lastReloadErr   atomic.Value // string
+	reloadMu      sync.Mutex
+	watchInterval time.Duration
+	watchSig      atomic.Value // string: last attempted config/allowlist signature
+	lastReloadAt  atomic.Int64
+	lastReloadErr atomic.Value // string
 }
 
 // New loads the initial configuration and builds the active runtime state.
@@ -84,7 +84,7 @@ func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *
 		return nil, err
 	}
 	a.state.Store(state)
-	a.watchInitialSig = a.configSignature(state)
+	a.watchSig.Store(a.configSignature(state))
 	a.metrics.SetConfigGeneration(float64(state.Generation))
 	a.lastReloadAt.Store(state.LoadedAt.UnixNano())
 	return a, nil
@@ -210,10 +210,21 @@ func (a *App) State() *State {
 }
 
 // Reload loads and validates configuration, then atomically swaps runtime state.
+// It records the attempted config/allowlist signature for the file watcher on
+// both success and failure so external reloads (SIGHUP) and failed reloads are
+// not repeated by the watcher until the watched files change again.
 func (a *App) Reload() error {
 	a.reloadMu.Lock()
 	defer a.reloadMu.Unlock()
 
+	err := a.reloadLocked()
+	if st := a.state.Load(); st != nil {
+		a.watchSig.Store(a.configSignature(st))
+	}
+	return err
+}
+
+func (a *App) reloadLocked() error {
 	old := a.state.Load()
 	cfg, err := config.Load(a.configPath)
 	if err != nil {
@@ -277,10 +288,6 @@ func (a *App) WatchConfig(ctx context.Context) {
 	if a.watchInterval <= 0 {
 		a.watchInterval = 2 * time.Second
 	}
-	lastSig := a.watchInitialSig
-	if lastSig == "" {
-		lastSig = a.configSignature(a.State())
-	}
 	ticker := time.NewTicker(a.watchInterval)
 	defer ticker.Stop()
 	for {
@@ -293,16 +300,14 @@ func (a *App) WatchConfig(ctx context.Context) {
 				continue
 			}
 			sig := a.configSignature(st)
-			if sig == lastSig {
+			if last, _ := a.watchSig.Load().(string); last == sig {
 				continue
 			}
-			lastSig = sig
 			if err := a.Reload(); err != nil {
 				a.logger.Error("config reload failed", "source", "file-watch", "error", err.Error())
 				continue
 			}
 			newState := a.State()
-			lastSig = a.configSignature(newState)
 			a.logger.Info("config reloaded", "source", "file-watch", "generation", newState.Generation)
 		}
 	}

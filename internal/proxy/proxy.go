@@ -966,10 +966,15 @@ func (r *statusRecorder) WriteHeader(code int) {
 	if r.wrote {
 		return
 	}
-	if code >= 200 {
-		if r.handler != nil {
-			r.handler.applyResponseHeaders(r.Header(), r.requestIDHeader, r.requestID)
-		}
+	// Informational responses other than 101 Switching Protocols may precede
+	// the final response. Forward them without latching status/wrote or
+	// applying final-response headers, which belong on the final response.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		r.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if code >= 200 && r.handler != nil {
+		r.handler.applyResponseHeaders(r.Header(), r.requestIDHeader, r.requestID)
 	}
 	r.status = code
 	r.wrote = true
