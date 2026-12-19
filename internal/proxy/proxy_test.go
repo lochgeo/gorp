@@ -1731,3 +1731,79 @@ func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
 		t.Fatalf("second SSE event missing: %q", string(rest))
 	}
 }
+
+func TestMatchIndexedEquivalence(t *testing.T) {
+	routes := []config.RouteConfig{}
+	for _, p := range []string{"/", "/api", "/api/v2", "/api/v2/items", "/apiary", "/files"} {
+		routes = append(routes, config.RouteConfig{Path: p, Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)})
+	}
+	h := newProxyForTest(t, routes, &stubVerifier{})
+
+	cases := []struct{ path, want string }{
+		{"/", "/"},
+		{"/api", "/api"},
+		{"/api/", "/api"},
+		{"/api/x", "/api"},
+		{"/api/v2", "/api/v2"},
+		{"/api/v2/", "/api/v2"},
+		{"/api/v2/other", "/api/v2"},
+		{"/api/v2/items", "/api/v2/items"},
+		{"/api/v2/items/42", "/api/v2/items"},
+		{"/apiary", "/apiary"},
+		{"/apiary/x", "/apiary"},
+		// Segment boundary: /api must not claim /apix; root falls back.
+		{"/apix", "/"},
+		{"/ap", "/"},
+		{"/other", "/"},
+		{"/files/report.pdf", "/files"},
+	}
+	for _, tc := range cases {
+		r := h.match(tc.path)
+		if r == nil {
+			t.Fatalf("match(%q) = nil, want %q", tc.path, tc.want)
+		}
+		if r.path != tc.want {
+			t.Fatalf("match(%q) = %q, want %q", tc.path, r.path, tc.want)
+		}
+	}
+
+	// Without a root route, unmatched segments and boundary misses return nil.
+	h2 := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/api", Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	for _, p := range []string{"/", "/apiary", "/other", "/apix"} {
+		if r := h2.match(p); r != nil {
+			t.Fatalf("match(%q) without root = %q, want nil", p, r.path)
+		}
+	}
+	if r := h2.match("/api/x"); r == nil || r.path != "/api" {
+		t.Fatalf("match(/api/x) without root = %v, want /api", r)
+	}
+}
+
+func BenchmarkMatchManyRoutes(b *testing.B) {
+	routes := make([]config.RouteConfig, 0, 400)
+	for i := 0; i < 200; i++ {
+		routes = append(routes, config.RouteConfig{
+			Path: fmt.Sprintf("/svc%03d", i), Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false),
+		})
+		routes = append(routes, config.RouteConfig{
+			Path: fmt.Sprintf("/svc%03d/sub", i), Upstream: "http://127.0.0.1:9002", Auth: boolPtr(false),
+		})
+	}
+	h, err := New(&config.Config{Routes: routes}, &stubVerifier{}, metrics.New("test"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	paths := []string{
+		"/svc199/sub/thing", // deep hit, longest-prefix
+		"/svc000",           // first-segment hit
+		"/svc150/other",     // mid-table hit
+		"/nope/nothing",     // miss (root fallback bucket empty)
+		"/svc199x",          // boundary miss
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = h.match(paths[i%len(paths)])
+	}
+}
