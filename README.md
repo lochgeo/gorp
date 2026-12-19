@@ -1,3 +1,16 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="gorp — verify, route, forward" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/lochgeo/gorp/releases/tag/v0.1.0"><img src="https://img.shields.io/github/v/release/lochgeo/gorp?include_prereleases&amp;style=for-the-badge&amp;logo=github" alt="Release"></a>
+  <a href="https://github.com/lochgeo/gorp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lochgeo/gorp/ci.yml?style=for-the-badge&amp;label=CI" alt="CI"></a>
+  <a href="https://github.com/lochgeo/gorp/actions/workflows/pages.yml"><img src="https://img.shields.io/github/actions/workflow/status/lochgeo/gorp/pages.yml?style=for-the-badge&amp;label=Docs" alt="Docs"></a>
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27.5-00ADD8?style=for-the-badge&amp;logo=go&amp;logoColor=white" alt="Go 1.27.5"></a>
+  <a href="Dockerfile"><img src="https://img.shields.io/badge/Docker-Distroless-2496ED?style=for-the-badge&amp;logo=docker&amp;logoColor=white" alt="Docker: distroless"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/lochgeo/gorp?style=for-the-badge" alt="License: MIT"></a>
+</p>
+
 # gorp
 
 Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens before forwarding requests to upstream services.

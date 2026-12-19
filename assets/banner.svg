@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
+  <title id="title">gorp</title>
+  <desc id="desc">Gorp — a lightweight Go reverse proxy that verifies compact JWS access tokens before forwarding requests.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#03211E"/>
+      <stop offset="0.55" stop-color="#064E4A"/>
+      <stop offset="1" stop-color="#0B7A6E"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2DD4BF"/>
+      <stop offset="1" stop-color="#0D9488"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1200" height="380" rx="24" fill="url(#bg)"/>
+  <circle cx="1020" cy="60" r="340" fill="url(#glow)"/>
+  <circle cx="120" cy="360" r="220" fill="url(#glow)" opacity="0.6"/>
+
+  <!-- faint route graph, right side -->
+  <g fill="none" stroke="#5EEAD4" stroke-opacity="0.35" stroke-width="2">
+    <path d="M820 300 L930 220 L1040 260 L1120 150"/>
+    <path d="M930 220 L1010 110" stroke-opacity="0.22"/>
+  </g>
+  <g fill="#99F6E4">
+    <circle cx="820" cy="300" r="6" fill-opacity="0.8"/>
+    <circle cx="930" cy="220" r="8"/>
+    <circle cx="1040" cy="260" r="6" fill-opacity="0.8"/>
+    <circle cx="1120" cy="150" r="5" fill-opacity="0.7"/>
+    <circle cx="1010" cy="110" r="5" fill-opacity="0.55"/>
+  </g>
+  <g fill="none" stroke="#5EEAD4" stroke-opacity="0.3">
+    <circle cx="1060" cy="70" r="34"/>
+    <circle cx="1095" cy="310" r="22"/>
+    <circle cx="760" cy="80" r="16"/>
+  </g>
+
+  <!-- logo mark: shield with check -->
+  <rect x="72" y="108" width="164" height="164" rx="38" fill="#FFFFFF" fill-opacity="0.08" stroke="#5EEAD4" stroke-opacity="0.45" stroke-width="2"/>
+  <path d="M154 132 L206 150 V196 C206 232 184 254 154 268 C124 254 102 232 102 196 V150 Z" fill="url(#shield)"/>
+  <path d="M128 198 L148 218 L184 170" fill="none" stroke="#FFFFFF" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- wordmark + tagline -->
+  <text x="272" y="200" font-family="Arial, Helvetica, sans-serif" font-size="112" font-weight="bold" letter-spacing="-3" fill="#FFFFFF">gorp</text>
+  <text x="278" y="246" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="bold" letter-spacing="8" fill="#5EEAD4">VERIFY · ROUTE · FORWARD</text>
+  <text x="276" y="296" font-family="Arial, Helvetica, sans-serif" font-size="26" fill="#CCFBF1">A lightweight Go reverse proxy that verifies</text>
+  <text x="276" y="332" font-family="Arial, Helvetica, sans-serif" font-size="26" fill="#CCFBF1">compact JWS access tokens before forwarding.</text>
+
+  <!-- token pills -->
+  <g font-family="Courier New, monospace" font-size="16" font-weight="bold">
+    <rect x="760" y="58" width="92" height="28" rx="14" fill="#99F6E4"/>
+    <text x="806" y="77" text-anchor="middle" fill="#04211E">header</text>
+    <rect x="860" y="58" width="92" height="28" rx="14" fill="#5EEAD4" fill-opacity="0.85"/>
+    <text x="906" y="77" text-anchor="middle" fill="#04211E">payload</text>
+    <rect x="960" y="58" width="104" height="28" rx="14" fill="#2DD4BF" fill-opacity="0.7"/>
+    <text x="1012" y="77" text-anchor="middle" fill="#04211E">signature</text>
+  </g>
+</svg>
