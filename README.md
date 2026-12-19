@@ -111,7 +111,7 @@ issuers:
     refresh_timeout: 5s
 ```
 
-Algorithm policy is enforced per issuer against the intersection with the global `token.algorithms` list. Keys are pre-validated at JWKS load time (type, curve, RSA modulus >= `token.min_rsa_bits` (default 3072), ML-DSA parameter set). Removed keys stop being accepted at the next successful refresh.
+Algorithm policy is enforced per issuer against the intersection with the global `token.algorithms` list. Keys are pre-validated at JWKS load time (type, curve, RSA modulus >= `token.min_rsa_bits` (default 2048), ML-DSA parameter set). Removed keys stop being accepted at the next successful refresh.
 
 ### Headers
 

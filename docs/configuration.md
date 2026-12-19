@@ -124,12 +124,12 @@ Unmatched-route requests are logged with `"route":"unmatched"` when sampled. Hea
 | `clock_skew` | duration | `30s` | Leeway applied to `exp`, `nbf`, and `iat`. Must be ≥ 0. `exp` is valid while `now <= exp + skew`; `nbf` is valid when `now + skew >= nbf`; `iat` must not be more than `skew` in the future. |
 | `max_lifetime` | duration | `0s` (disabled) | Maximum allowed token lifetime (`exp - iat`). When > 0, `iat` is required (`invalid_claims` if missing/invalid) and tokens with `exp - iat > max_lifetime + clock_skew` are rejected with `401 token_too_long_lived`. Must be ≥ 0. Recommend a finite value aligned with issuer token TTLs (e.g. up to 2x expected access-token lifetime). |
 | `max_size_bytes` | int | `12288` | Maximum accepted compact token length in bytes (the token string, not including the `Bearer ` prefix). Must be > 0. |
-| `min_rsa_bits` | int | `3072` | Minimum accepted RSA modulus size for `PS256`, `PS384`, and `RS256`. `2048` or greater, or `0` to use the default `3072`; values `1`–`2047` and negatives are rejected. Keys below the floor fail verification with `401 weak_key`. Set `2048` explicitly only for issuer interoperability. |
+| `min_rsa_bits` | int | `2048` | Minimum accepted RSA modulus size for `PS256`, `PS384`, and `RS256`. `2048` or greater, or `0` to use the default `2048`; values `1`–`2047` and negatives are rejected. Keys below the floor fail verification with `401 weak_key`. Set `3072` explicitly for stricter issuer keys. |
 | `algorithms` | list of strings | (required) | Global supported-algorithm allowlist. Must be non-empty, contain only supported names, without duplicates. Supported: `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`. |
 
 `algorithms` is an outer bound. Each issuer must also declare its own `algorithms`; the effective set for that issuer is the **intersection** of the two lists. Listing an algorithm for an issuer that is not in `token.algorithms` fails validation.
 
-> **Upgrade note:** `token.min_rsa_bits` defaults to **3072** (previously 2048). If your issuer publishes 2048-bit RSA keys, set `token.min_rsa_bits: 2048` explicitly or tokens signed with those keys will fail with `weak_key`. Changes to `min_rsa_bits` take effect on hot reload with the new state.
+> **Note:** `token.min_rsa_bits` defaults to **2048**. Set it to `3072` (or higher) to require stronger issuer keys; tokens signed with keys below the configured floor fail with `weak_key`. Changes to `min_rsa_bits` take effect on hot reload with the new state.
 
 Token size guidance: typical RSA/ECDSA/EdDSA compact tokens are well under 2 KB; ML-DSA-87 signatures are ~4.6 KB raw (~6.2 KB base64url), so leave headroom above 12288 if you use larger claim sets. Requests exceeding `max_size_bytes` fail with `reason: token_too_large`.
 

@@ -91,7 +91,7 @@ type LoggingConfig struct {
 }
 
 // DefaultMinRSABits is the default minimum accepted RSA key size.
-const DefaultMinRSABits = 3072
+const DefaultMinRSABits = 2048
 
 // MinimumAllowedRSABits is the lowest explicit RSA key size that may be configured.
 const MinimumAllowedRSABits = 2048

@@ -427,8 +427,22 @@ func TestKeyValidation(t *testing.T) {
 			jwk := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: kid, Algorithm: alg, Use: "sig"}
 			key := &testKey{alg: alg, kid: kid, joseAlg: joseAlg, signerKey: priv, publicKey: &priv.PublicKey}
 
-			t.Run(alg+"/rejected at default 3072 floor", func(t *testing.T) {
+			t.Run(alg+"/accepted at default 2048 floor", func(t *testing.T) {
 				verifier, server := newHarnessWithJWKS(t, []jose.JSONWebKey{jwk}, []string{alg})
+				token := signToken(t, key, baseClaims(server.URL()))
+				id, err := verifier.Verify(context.Background(), token)
+				if err != nil {
+					t.Fatalf("Verify(%s) at default floor: %v", alg, err)
+				}
+				if id.Algorithm != alg || id.Subject != "lochan" {
+					t.Fatalf("unexpected identity: %+v", id)
+				}
+			})
+
+			t.Run(alg+"/rejected when min_rsa_bits is 3072", func(t *testing.T) {
+				opts := DefaultJWKSOptions()
+				opts.MinRSABits = 3072
+				verifier, server := newHarnessWithJWKSAndOptions(t, []jose.JSONWebKey{jwk}, []string{alg}, opts)
 				token := signToken(t, key, baseClaims(server.URL()))
 				_, err := verifier.Verify(context.Background(), token)
 				requireAuthError(t, err, ReasonWeakKey)
