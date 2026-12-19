@@ -1030,6 +1030,74 @@ func TestUpstreamAndRequestTimeouts(t *testing.T) {
 	})
 }
 
+func TestUpstreamErrorLoggingRateLimited(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	m := metrics.New("test")
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{{Path: "/", Upstream: deadURL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, m, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := h.routes[0].errorLogLimiter
+	now := time.Now()
+	limiter.window = 10 * time.Second
+	limiter.now = func() time.Time { return now }
+
+	for i := 0; i < 5; i++ {
+		rec := doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("request %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 warning line for 5 errors in window, got %d:\n%s", len(lines), buf.String())
+	}
+	var first map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first["msg"] != "upstream proxy error" || first["route"] != "/" {
+		t.Fatalf("unexpected warning line: %v", first)
+	}
+	if _, ok := first["suppressed"]; ok {
+		t.Fatalf("first warning should not have suppressed count: %v", first)
+	}
+
+	// After the window, the next error logs again and accounts for the 4
+	// suppressed errors since the previous line.
+	now = now.Add(11 * time.Second)
+	rec := doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("post-window status=%d", rec.Code)
+	}
+	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 warning lines after window, got %d:\n%s", len(lines), buf.String())
+	}
+	var second map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if second["suppressed"] != float64(4) {
+		t.Fatalf("suppressed = %v, want 4", second["suppressed"])
+	}
+
+	// Metrics and client-visible statuses are unaffected by log rate limiting.
+	rec = httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), `gorp_upstream_errors_total{route="/"} 6`) {
+		t.Fatalf("metrics count mismatch:\n%s", rec.Body.String())
+	}
+}
+
 func TestAccessLogSampling(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()

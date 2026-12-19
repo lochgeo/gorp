@@ -96,6 +96,7 @@ type compiledRoute struct {
 	config               config.RouteConfig
 	requiresAuth         bool
 	forwardAuthorization bool
+	errorLogLimiter      *errorLogLimiter
 	allowedIssuers       map[string]struct{}
 	allowedAudiences     map[string]struct{}
 	requiredScopes       []string
@@ -196,6 +197,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 				req.URL.Host = "gorp-upstream.invalid"
 			}
 		}
+		errLimiter := newErrorLogLimiter(defaultErrorLogWindow)
 		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			status, code := proxyErrorResponse(err)
 			if status == http.StatusRequestEntityTooLarge {
@@ -203,7 +205,13 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			} else {
 				m.IncUpstreamError(routePath)
 			}
-			logger.Warn("upstream proxy error", "route", routePath, "error", err)
+			if emit, suppressed := errLimiter.allow(); emit {
+				attrs := []any{"route", routePath, "error", err}
+				if suppressed > 0 {
+					attrs = append(attrs, "suppressed", suppressed)
+				}
+				logger.Warn("upstream proxy error", attrs...)
+			}
 			writeJSON(w, status, map[string]string{"error": code})
 		}
 		var allowed map[string]struct{}
@@ -217,6 +225,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			config:               rc,
 			requiresAuth:         rc.RequiresAuth(),
 			forwardAuthorization: rc.ForwardAuthorization,
+			errorLogLimiter:      errLimiter,
 			allowedIssuers:       stringSet(rc.AllowedIssuers),
 			allowedAudiences:     stringSet(rc.AllowedAudiences),
 			requiredScopes:       append([]string(nil), rc.RequiredScopes...),
