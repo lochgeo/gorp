@@ -571,6 +571,116 @@ func TestReloadFailsWhenIssuerJWKSFetchFails(t *testing.T) {
 	}
 }
 
+func TestExternalReloadDoesNotTriggerRedundantWatcherReload(t *testing.T) {
+	env := newTestEnv(t)
+	m := metrics.New("testver")
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	a, err := New(env.configPath, "testver", "commit1", "date1", logger, m)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Simulate an external reload (SIGHUP path) before watcher ticks.
+	env.writeConfig(t, "v2", 2*time.Second)
+	a.ReloadAndLog("sighup")
+	if got := a.State().Generation; got != 2 {
+		t.Fatalf("generation after external reload = %d, want 2", got)
+	}
+
+	a.watchInterval = 25 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		a.WatchConfig(ctx)
+		close(done)
+	}()
+	time.Sleep(180 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not stop")
+	}
+
+	if got := a.State().Generation; got != 2 {
+		t.Fatalf("watcher redundantly reloaded after external reload: generation = %d, want 2", got)
+	}
+	logText := logs.String()
+	if got := strings.Count(logText, `"msg":"config reloaded"`); got != 1 {
+		t.Fatalf("config reloaded log count = %d, want 1\n%s", got, logText)
+	}
+	if strings.Contains(logText, `"source":"file-watch"`) {
+		t.Fatalf("watcher reloaded unchanged files after external reload:\n%s", logText)
+	}
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `gorp_config_reloads_total{result="success"} 1`) {
+		t.Fatalf("expected exactly one successful reload metric\n%s", body)
+	}
+	if !strings.Contains(body, `gorp_config_generation 2`) {
+		t.Fatalf("expected generation 2 metric\n%s", body)
+	}
+}
+
+func TestFailedExternalReloadNotRetriedByWatcher(t *testing.T) {
+	env := newTestEnv(t)
+	m := metrics.New("testver")
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	a, err := New(env.configPath, "testver", "commit1", "date1", logger, m)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// External reload fails on invalid config content.
+	if err := os.WriteFile(env.configPath, []byte("not: [valid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.ReloadAndLog("sighup")
+	if got := a.State().Generation; got != 1 {
+		t.Fatalf("failed external reload changed generation to %d", got)
+	}
+
+	a.watchInterval = 25 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		a.WatchConfig(ctx)
+		close(done)
+	}()
+	time.Sleep(180 * time.Millisecond)
+
+	logText := logs.String()
+	if got := strings.Count(logText, `"msg":"config reload failed"`); got != 1 {
+		t.Fatalf("config reload failed log count = %d, want 1 (no watcher retry)\n%s", got, logText)
+	}
+	if strings.Contains(logText, `"source":"file-watch"`) {
+		t.Fatalf("watcher retried unchanged invalid config:\n%s", logText)
+	}
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `gorp_config_reloads_total{result="error"} 1`) {
+		t.Fatalf("expected exactly one failed reload metric\n%s", body)
+	}
+
+	// Changing the file content again lets the watcher retry and succeed.
+	env.writeConfig(t, "v2", 2*time.Second)
+	waitForGeneration(t, a, 2)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not stop")
+	}
+	if !strings.Contains(logs.String(), `"msg":"config reloaded","source":"file-watch","generation":2`) {
+		t.Fatalf("watcher did not log successful reload after content change:\n%s", logs.String())
+	}
+}
+
 func TestAppWatchConfigAndAllowlist(t *testing.T) {
 	env := newTestEnv(t)
 	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))

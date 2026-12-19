@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"runtime"
 	"strings"
@@ -588,6 +590,104 @@ func TestRoutePoliciesIssuerAndAudience(t *testing.T) {
 	rec = doProxyRequest(t, h, http.MethodGet, "/ok", map[string]string{"Authorization": "Bearer valid-token"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("allowed policy response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEarlyHintsPassThroughAndFinalResponseHeaders(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</early.css>; rel=preload; as=style")
+		w.Header().Set("X-Early-Only", "yes")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		w.Header().Del("X-Early-Only")
+		w.Header().Set("X-Final", "yes")
+		w.Header().Set("X-Strip-Me", "secret")
+		w.Header().Set("X-Upstream", "keep")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("final-body"))
+	}))
+	defer upstream.Close()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Listen: ":8080", RequestIDHeader: "X-Request-Id"},
+		Logging: config.LoggingConfig{AccessLogSampleRate: 1},
+		Headers: config.HeadersConfig{
+			ResponseHeaders: config.ResponseHeadersConfig{
+				Strip: []string{"X-Strip-Me"},
+				Set:   map[string]string{"X-Set": "gorp"},
+			},
+		},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: upstream.URL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, metrics.New("test"), logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	var earlyCodes []int
+	var earlyHeaders []http.Header
+	trace := &httptrace.ClientTrace{
+		Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+			earlyCodes = append(earlyCodes, code)
+			earlyHeaders = append(earlyHeaders, http.Header(header).Clone())
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(
+		httptrace.WithClientTrace(context.Background(), trace),
+		http.MethodGet, proxySrv.URL+"/hello", nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Request-Id", "early-req-1")
+	resp, err := proxySrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "final-body" {
+		t.Fatalf("final response: status=%d body=%q", resp.StatusCode, body)
+	}
+
+	if len(earlyCodes) != 1 || earlyCodes[0] != http.StatusEarlyHints {
+		t.Fatalf("forwarded 1xx codes = %v, want [103]", earlyCodes)
+	}
+	if link := earlyHeaders[0].Get("Link"); !strings.Contains(link, "early.css") {
+		t.Fatalf("103 Link header = %q, want early.css preload", link)
+	}
+	if earlyHeaders[0].Get("X-Early-Only") != "yes" {
+		t.Fatalf("103 headers = %v, want X-Early-Only", earlyHeaders[0])
+	}
+	// Final-response hygiene must not be applied to the informational response.
+	if earlyHeaders[0].Get("X-Set") != "" || earlyHeaders[0].Get("X-Request-Id") != "" {
+		t.Fatalf("103 response received final header hygiene: %v", earlyHeaders[0])
+	}
+
+	if got := resp.Header.Get("X-Request-Id"); got != "early-req-1" {
+		t.Fatalf("final X-Request-Id = %q, want early-req-1", got)
+	}
+	if got := resp.Header.Get("X-Set"); got != "gorp" {
+		t.Fatalf("final X-Set = %q, want gorp", got)
+	}
+	if got := resp.Header.Get("X-Strip-Me"); got != "" {
+		t.Fatalf("final X-Strip-Me leaked: %q", got)
+	}
+	if got := resp.Header.Get("X-Final"); got != "yes" {
+		t.Fatalf("final X-Final = %q, want yes", got)
+	}
+
+	logLine := logs.String()
+	if !strings.Contains(logLine, `"status":200`) || strings.Contains(logLine, `"status":103`) {
+		t.Fatalf("access log recorded wrong status: %s", logLine)
 	}
 }
 

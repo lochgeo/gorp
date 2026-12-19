@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -434,6 +435,193 @@ func TestJWKSBackgroundRefreshParallelAcrossIssuers(t *testing.T) {
 	}
 	if got := src.hits.Load(); got != 6 {
 		t.Fatalf("total fetch hits = %d, want 6 (3 initial + 3 refreshed)", got)
+	}
+}
+
+type blockingJWKSSource struct {
+	first   *jose.JSONWebKeySet
+	started chan struct{}
+	release chan struct{}
+	hits    atomic.Int32
+}
+
+func (s *blockingJWKSSource) Fetch(ctx context.Context, req JWKSRequest) (*JWKSFetchResult, error) {
+	n := s.hits.Add(1)
+	if n == 1 {
+		return &JWKSFetchResult{KeySet: s.first}, nil
+	}
+	if n == 2 {
+		close(s.started)
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &JWKSFetchResult{KeySet: s.first}, nil
+}
+
+func TestJWKSUnknownKidDoesNotBlockBehindInFlightRefresh(t *testing.T) {
+	keys := allTestKeys(t)
+	src := &blockingJWKSSource{
+		first:   &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	opts := DefaultJWKSOptions()
+	opts.Now = func() time.Time { return now }
+	opts.Cooldown = 10 * time.Second
+	cache := NewIssuerJWKS(IssuerSpec{Issuer: "issuer", JWKSURL: "http://issuer/jwks"}, src, opts, metrics.New("test"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("initial Refresh: %v", err)
+	}
+	if got := src.hits.Load(); got != 1 {
+		t.Fatalf("initial fetch hits = %d, want 1", got)
+	}
+
+	// Advance past the initial-fetch cooldown, then start one unknown-kid lookup
+	// that acquires refreshMu and blocks inside Fetch.
+	now = now.Add(11 * time.Second)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := cache.Lookup(ctx, "missing-kid")
+		firstDone <- err
+	}()
+	select {
+	case <-src.started:
+	case <-time.After(time.Second):
+		t.Fatal("triggering unknown-kid refresh did not start")
+	}
+
+	// Concurrent unknown-kid lookups must fail fast instead of queuing on
+	// refreshMu while the fetch is blocked.
+	const waiters = 16
+	errCh := make(chan error, waiters)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < waiters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := cache.Lookup(ctx, "missing-kid")
+			errCh <- err
+		}()
+	}
+	allDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+	select {
+	case <-allDone:
+	case <-time.After(500 * time.Millisecond):
+		close(src.release)
+		t.Fatalf("%d concurrent unknown-kid lookups blocked behind in-flight refresh", waiters)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		close(src.release)
+		t.Fatalf("concurrent unknown-kid lookups took %v, want prompt failure", elapsed)
+	}
+	close(errCh)
+	for err := range errCh {
+		if !errors.Is(err, ErrUnknownKey) {
+			t.Fatalf("concurrent unknown-kid lookup error = %v, want ErrUnknownKey", err)
+		}
+	}
+	if got := src.hits.Load(); got != 2 {
+		close(src.release)
+		t.Fatalf("fetch hits while one refresh is blocked = %d, want 2 (initial + one unknown-kid refresh)", got)
+	}
+
+	close(src.release)
+	select {
+	case err := <-firstDone:
+		if !errors.Is(err, ErrUnknownKey) {
+			t.Fatalf("triggering unknown-kid lookup error = %v, want ErrUnknownKey", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("triggering unknown-kid lookup did not finish after release")
+	}
+	if got := src.hits.Load(); got != 2 {
+		t.Fatalf("fetch hits after release = %d, want 2", got)
+	}
+}
+
+func TestJWKSCacheControlMaxAgeCap(t *testing.T) {
+	if got := parseCacheMaxAge("max-age=99999999999"); got != maxCacheControlMaxAge {
+		t.Fatalf("overflowing max-age = %v, want clamp to %v", got, maxCacheControlMaxAge)
+	}
+	if got := parseCacheMaxAge("max-age=315360000"); got != 315360000*time.Second {
+		t.Fatalf("large max-age = %v, want 315360000s", got)
+	}
+	if got := parseCacheMaxAge(`public, max-age="60"`); got != time.Minute {
+		t.Fatalf("quoted max-age = %v, want 1m", got)
+	}
+
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	newCache := func(ttl time.Duration) *IssuerJWKS {
+		opts := DefaultJWKSOptions()
+		opts.TTL = ttl
+		opts.Jitter = func() float64 { return 0.5 } // zero offset
+		return NewIssuerJWKS(IssuerSpec{Issuer: "issuer", JWKSURL: "http://issuer/jwks"}, nil, opts, metrics.New("test"))
+	}
+
+	const ttl = 5 * time.Minute
+	for _, tc := range []struct {
+		name         string
+		cacheControl string
+		ttl          time.Duration
+		want         time.Duration
+	}{
+		{"max-age longer than TTL capped at TTL", "max-age=315360000", ttl, ttl},
+		{"overflowing max-age capped at TTL", "max-age=99999999999", ttl, ttl},
+		{"normal max-age shortens TTL", "max-age=60", ttl, time.Minute},
+		{"tiny max-age floored", "max-age=1", ttl, minCacheControlMaxAge},
+		{"configured shorter TTL wins over floor", "max-age=1", 10 * time.Second, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newCache(tc.ttl).nextRefreshDeadline(now, parseCacheMaxAge(tc.cacheControl)).Sub(now)
+			if got != tc.want {
+				t.Fatalf("scheduled interval = %v, want %v", got, tc.want)
+			}
+			if got <= 0 {
+				t.Fatalf("scheduled interval = %v, must be positive and not in the past", got)
+			}
+		})
+	}
+
+	keys := allTestKeys(t)
+	for _, cacheControl := range []string{"max-age=315360000", "max-age=99999999999"} {
+		t.Run("manager/"+cacheControl, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", cacheControl)
+				_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}})
+			}))
+			defer server.Close()
+			opts := DefaultJWKSOptions()
+			opts.TTL = ttl
+			opts.Now = func() time.Time { return now }
+			opts.Jitter = func() float64 { return 0.5 }
+			mgr := NewJWKSManager([]IssuerSpec{{Issuer: server.URL, JWKSURL: server.URL}},
+				&HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, metrics.New("test"))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if errs := mgr.Start(ctx); len(errs) != 0 {
+				t.Fatalf("Start: %v", errs)
+			}
+			st := mgr.Status()[0]
+			want := now.Add(ttl).UTC().Format(time.RFC3339)
+			if st.NextRefresh != want {
+				t.Fatalf("next_refresh = %q, want %q", st.NextRefresh, want)
+			}
+			if !st.Ready {
+				t.Fatal("cache should be ready")
+			}
+		})
 	}
 }
 

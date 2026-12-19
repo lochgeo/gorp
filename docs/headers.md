@@ -248,7 +248,7 @@ headers:
       Referrer-Policy: no-referrer
 ```
 
-- Applied by the proxy handler whenever response headers are written, so it covers upstream responses **and** Gorp-generated proxy errors (`401`, `403`, `404`, `413`, `414`, `502`, `503`, `504`).
+- Applied by the proxy handler whenever final response headers are written, so it covers upstream responses **and** Gorp-generated proxy errors (`401`, `403`, `404`, `413`, `414`, `502`, `503`, `504`). 1xx informational responses (for example `103 Early Hints`) are forwarded to the client as-is without response header hygiene; strip/set/request-ID headers, metrics, and access logs apply only to the final response.
 - Order: `strip` names are deleted, then `set` names are set/overwritten, then the request ID response header is applied (so `request_id_header` wins if it collides with a configured `set` name).
 - Not applied to the separate health, metrics, or admin listeners.
 - Validation rejects hop-by-hop headers in `set` and control characters in values. `strip` accepts any valid header name.
