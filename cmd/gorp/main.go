@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -81,21 +82,24 @@ func run() error {
 	if *configPath == "" {
 		return fmt.Errorf("--config is required")
 	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
 	if *checkConfig {
-		if _, err := config.Load(*configPath); err != nil {
-			return err
-		}
 		fmt.Printf("configuration OK: %s\n", *configPath)
 		return nil
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	m := metrics.New(version)
-	runtimeApp, err := app.New(*configPath, version, commit, buildDate, logger, m)
+	logger, err := newLogger(os.Stdout, cfg.Logging.Level)
 	if err != nil {
 		return err
 	}
-	cfg := runtimeApp.State().Config
+	m := metrics.New(version)
+	runtimeApp, err := app.NewWithConfig(cfg, *configPath, version, commit, buildDate, logger, m)
+	if err != nil {
+		return err
+	}
 
 	liveHandler := healthHandler(func() (int, map[string]string) {
 		return http.StatusOK, map[string]string{"status": "ok"}
@@ -229,6 +233,16 @@ func run() error {
 	}
 	logger.Info("gorp stopped")
 	return shutdownErr
+}
+
+// newLogger builds the structured JSON slog logger at the configured level.
+// The level is fixed for the process lifetime; logging.level is not reloadable.
+func newLogger(w io.Writer, levelName string) (*slog.Logger, error) {
+	level, err := config.ParseLogLevel(levelName)
+	if err != nil {
+		return nil, fmt.Errorf("logging.level: %w", err)
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), nil
 }
 
 func healthHandler(status func() (int, map[string]string)) http.HandlerFunc {

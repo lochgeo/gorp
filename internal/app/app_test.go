@@ -485,6 +485,29 @@ func TestAppReloadDrainAdminAndProxy(t *testing.T) {
 	}
 }
 
+func TestReloadRejectsLogLevelChange(t *testing.T) {
+	env := newTestEnv(t)
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.State().Config.Logging.Level; got != "info" {
+		t.Fatalf("initial logging.level = %q, want info", got)
+	}
+	edited := strings.Replace(env.configYAML("v1", time.Second),
+		"logging:\n  access_log_sample_rate: 0",
+		"logging:\n  level: debug\n  access_log_sample_rate: 0", 1)
+	if err := os.WriteFile(env.configPath, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err == nil || !strings.Contains(err.Error(), "logging.level") {
+		t.Fatalf("expected logging.level reload error, got %v", err)
+	}
+	if st := a.State(); st.Generation != 1 || st.Config.Logging.Level != "info" {
+		t.Fatalf("rejected log level reload changed state: gen=%d level=%q", st.Generation, st.Config.Logging.Level)
+	}
+}
+
 func TestReloadAppliesMinRSABits(t *testing.T) {
 	env := newTestEnvWithRSA(t, 2048)
 	allowConfig := strings.Replace(

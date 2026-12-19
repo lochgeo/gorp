@@ -22,6 +22,7 @@ admin:
   pprof_enabled: false
 
 logging:
+  level: info                 # debug, info, warn, error; parsed at startup, not reloadable
   access_log_sample_rate: 0
 
 token:

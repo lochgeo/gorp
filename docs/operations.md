@@ -19,7 +19,7 @@ gorp --version                                 # print version, commit, build da
 
 ### Startup sequence
 
-1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file.
+1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file; construct the JSON logger at the configured level (`logging.level` / `GORP_LOG_LEVEL`).
 2. Build the initial `app.State`:
    - create `JWKSManager` and fetch every issuer's JWKS concurrently (overall 10s window, per-issuer own `refresh_timeout`)
    - build verifier policies, proxy handler, and route transports
@@ -68,11 +68,13 @@ What reloads cleanly:
 - global token limits/algorithms
 - header identity names, extra claims, response headers
 - server limits, request ID header, drain timing, logging sampling
+- `logging.access_log_sample_rate`
 
 What requires a restart:
 
 - proxy/metrics/admin listen addresses
 - enabling/disabling `admin.pprof_enabled` (changing it is rejected on reload)
+- `logging.level` (parsed once at startup; changing it is rejected on reload)
 
 Operational notes:
 
@@ -268,6 +270,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 {"time":"2026-12-19T08:00:04.000Z","level":"INFO","msg":"access","request_id":"9f3a1c2b-1a","route":"/payments","method":"POST","status":200,"duration_ms":12.482,"bytes":341}
 ```
 
+- Logger verbosity is controlled by `logging.level` or `GORP_LOG_LEVEL` (`debug`, `info`, `warn`, or `error`; default `info`). It is parsed once at startup and is **not reloadable**: changing it requires a restart, and a reload that changes it is rejected. For example, `GORP_LOG_LEVEL=warn` suppresses info-level startup and access lines.
 - No tokens, Authorization headers, request bodies, or response bodies are logged.
 - Upstream warnings are logged per final proxy error, not per retry attempt, and are rate-limited per route (at most one `upstream proxy error` warning every 10 seconds). The next emitted line includes a `suppressed` count for errors hidden since the previous line; `gorp_upstream_errors_total` remains the authoritative error count. Client responses and metrics are unchanged by this limiting.
 - Sampled access logs are controlled by `logging.access_log_sample_rate`; default `0` emits no per-request access logs. Sampling is deterministic (every Nth request), not statistically random per request.
