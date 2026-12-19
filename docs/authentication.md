@@ -193,7 +193,7 @@ Route policy checks happen **after** full token verification, so a valid token f
 - **Refresh schedule:** a positive `Cache-Control: max-age` sets the next refresh deadline; otherwise `issuers[].refresh_interval` (default 5m) is used. The background ticker wakes every 15s, so effective refresh granularity is up to ~15s after the deadline.
 - **Failures:** the old key set stays active on fetch/parse failure; failures are counted in `gorp_jwks_refreshes_total{issuer,result="error"}` and exposed via `/admin/jwks`. When a previous document exists, the background loop retries on subsequent ticks (minimum 5s retry gate).
 - **Unknown `kid`:** on a valid-looking token with an unknown `kid`, Gorp performs one synchronous refresh if at least 10s have passed since the last attempt (cooldown). Repeated bogus `kid`s cannot force a fetch per request.
-- **Fetch limits:** 1 MiB response body, per-fetch timeout `refresh_timeout` (default 5s), HTTP client timeout 15s.
+- **Fetch limits:** 1 MiB response body, per-fetch timeout `refresh_timeout` (default 5s), HTTP client timeout 15s. Redirects are permitted only within the same origin (scheme, host, and port as the configured `jwks_url`), at most 3 hops, and `https -> http` downgrades are always rejected; rejected redirects fail the refresh (surfaced via logs, `gorp_jwks_refreshes_total{result="error"}`, and `/admin/jwks`).
 - **Reload requirement:** during hot reload, all issuers' initial fetches must succeed or the reload is rejected and the previous state stays active.
 
 ### Planned key rotation

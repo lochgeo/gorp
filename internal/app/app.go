@@ -72,7 +72,7 @@ func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *
 		buildDate:     buildDate,
 		logger:        logger,
 		metrics:       m,
-		source:        &auth.HTTPJWKSSource{Client: &http.Client{Timeout: 15 * time.Second}},
+		source:        &auth.HTTPJWKSSource{Client: auth.NewJWKSHTTPClient(15 * time.Second)},
 		watchInterval: 2 * time.Second,
 	}
 	a.lastReloadErr.Store("")
