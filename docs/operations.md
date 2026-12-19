@@ -21,7 +21,7 @@ gorp --version                                 # print version, commit, build da
 
 1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file.
 2. Build the initial `app.State`:
-   - create `JWKSManager` and fetch every issuer's JWKS (sequential, overall 10s window, per-fetch `refresh_timeout`)
+   - create `JWKSManager` and fetch every issuer's JWKS concurrently (overall 10s window, per-issuer own `refresh_timeout`)
    - build verifier policies, proxy handler, and route transports
    - if `headers.allowlist_file` is not configured, log a warning that non-reserved client headers are forwarded in pass-through mode and recommend an allowlist for production (the same warning is emitted on each successful reload)
    - start the background JWKS refresh loop (15s ticker)
@@ -57,7 +57,7 @@ A reload:
 
 1. Re-reads and strictly validates the config, reapplies environment overrides, and reloads the allowlist file.
 2. Rejects the reload if any **immutable** field changed: `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`.
-3. Builds a new runtime state. This includes a fresh JWKS fetch for every issuer; **all** issuers must fetch successfully or the reload is rejected (old state remains active).
+3. Builds a new runtime state. This includes a fresh JWKS fetch for every issuer (all issuers fetched concurrently); **all** issuers must fetch successfully or the reload is rejected (old state remains active).
 4. Atomically swaps the active state, increments `generation`, cancels the old JWKS refresher, and logs `config reloaded` with source (`file-watch` or `sighup`) and generation. Route `http.Transport`s are cached across reloads keyed by their transport-relevant config (upstream URLs, pool sizes, upstream timeout): unchanged routes keep their transport and pooled idle connections, while transports for removed/changed routes are evicted and their idle connections closed.
 5. On any failure: logs `config reload failed`, increments `gorp_config_reloads_total{result="error"}`, keeps the previous state serving, and records `last_reload_error` for `/admin/status`.
 

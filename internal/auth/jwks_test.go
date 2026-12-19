@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,6 +288,152 @@ func TestJWKSRetryBackoffJitter(t *testing.T) {
 	wantRetry = now.Add(5*time.Second - 750*time.Millisecond)
 	if got := mgr.Status()[0].NextRefresh; got != wantRetry.UTC().Format(time.RFC3339) {
 		t.Fatalf("next_refresh after retry failure = %q, want %q", got, wantRetry.UTC().Format(time.RFC3339))
+	}
+}
+
+type delayedJWKSSource struct {
+	delay time.Duration
+	keys  *jose.JSONWebKeySet
+	hits  atomic.Int32
+}
+
+func (s *delayedJWKSSource) Fetch(ctx context.Context, req JWKSRequest) (*JWKSFetchResult, error) {
+	s.hits.Add(1)
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return &JWKSFetchResult{KeySet: s.keys}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestJWKSStartParallelAcrossIssuers(t *testing.T) {
+	keys := allTestKeys(t)
+	src := &delayedJWKSSource{
+		delay: 300 * time.Millisecond,
+		keys:  &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}},
+	}
+	specs := []IssuerSpec{
+		{Issuer: "issuer-1", JWKSURL: "http://issuer-1/jwks"},
+		{Issuer: "issuer-2", JWKSURL: "http://issuer-2/jwks"},
+		{Issuer: "issuer-3", JWKSURL: "http://issuer-3/jwks"},
+	}
+	mgr := NewJWKSManager(specs, src, DefaultJWKSOptions(), metrics.New("test"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	errs := mgr.Start(ctx)
+	elapsed := time.Since(start)
+	if len(errs) != 0 {
+		t.Fatalf("Start errors: %v", errs)
+	}
+	if got := src.hits.Load(); got != 3 {
+		t.Fatalf("Start fetch hits = %d, want 3", got)
+	}
+	if elapsed >= 650*time.Millisecond {
+		t.Fatalf("Start took %v for 3 x 300ms fetches; expected concurrent execution (~300ms)", elapsed)
+	}
+	if !mgr.Ready() {
+		t.Fatal("manager should be ready after parallel Start")
+	}
+}
+
+type barrierJWKSSource struct {
+	keys         *jose.JSONWebKeySet
+	hits         atomic.Int32
+	mu           sync.Mutex
+	refreshCalls int
+	allEntered   chan struct{}
+}
+
+func (s *barrierJWKSSource) Fetch(ctx context.Context, req JWKSRequest) (*JWKSFetchResult, error) {
+	n := s.hits.Add(1)
+	if n <= 3 {
+		return &JWKSFetchResult{KeySet: s.keys}, nil
+	}
+	s.mu.Lock()
+	s.refreshCalls++
+	if s.refreshCalls == 3 {
+		close(s.allEntered)
+	}
+	s.mu.Unlock()
+	select {
+	case <-s.allEntered:
+		return &JWKSFetchResult{KeySet: s.keys}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestJWKSBackgroundRefreshParallelAcrossIssuers(t *testing.T) {
+	keys := allTestKeys(t)
+	src := &barrierJWKSSource{
+		keys:       &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}},
+		allEntered: make(chan struct{}),
+	}
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	var nowNanos atomic.Int64
+	nowNanos.Store(now.UnixNano())
+	opts := DefaultJWKSOptions()
+	opts.TTL = time.Hour
+	opts.Now = func() time.Time { return time.Unix(0, nowNanos.Load()).UTC() }
+	opts.Jitter = func() float64 { return 0.5 }
+	specs := []IssuerSpec{
+		{Issuer: "issuer-1", JWKSURL: "http://issuer-1/jwks"},
+		{Issuer: "issuer-2", JWKSURL: "http://issuer-2/jwks"},
+		{Issuer: "issuer-3", JWKSURL: "http://issuer-3/jwks"},
+	}
+	mgr := NewJWKSManager(specs, src, opts, metrics.New("test"))
+	backgroundCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if errs := mgr.Start(backgroundCtx); len(errs) != 0 {
+		t.Fatalf("Start errors: %v", errs)
+	}
+
+	advanced := now.Add(2 * time.Hour)
+	nowNanos.Store(advanced.UnixNano())
+	runDone := make(chan struct{})
+	go func() {
+		mgr.Run(backgroundCtx, 10*time.Millisecond)
+		close(runDone)
+	}()
+
+	select {
+	case <-src.allEntered:
+	case <-time.After(500 * time.Millisecond):
+		cancel()
+		t.Fatal("background refresh did not enter all 3 issuer fetches concurrently")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		allRefreshed := true
+		for _, st := range mgr.Status() {
+			if st.LastSuccess != advanced.UTC().Format(time.RFC3339) {
+				allRefreshed = false
+				break
+			}
+		}
+		if allRefreshed {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("parallel background refresh did not complete")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not stop after context cancellation")
+	}
+	if got := src.hits.Load(); got != 6 {
+		t.Fatalf("total fetch hits = %d, want 6 (3 initial + 3 refreshed)", got)
 	}
 }
 

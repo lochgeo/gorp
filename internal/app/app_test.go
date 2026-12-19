@@ -540,6 +540,37 @@ func TestReloadAppliesMinRSABits(t *testing.T) {
 	}
 }
 
+func TestReloadFailsWhenIssuerJWKSFetchFails(t *testing.T) {
+	env := newTestEnv(t)
+	m := metrics.New("testver")
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), m)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	failingJWKS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "idp unavailable", http.StatusServiceUnavailable)
+	}))
+	defer failingJWKS.Close()
+
+	content := strings.ReplaceAll(env.configYAML("v2", time.Second), env.issuerURL, failingJWKS.URL)
+	if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = a.Reload()
+	if err == nil || !strings.Contains(err.Error(), "initial JWKS fetch failed") {
+		t.Fatalf("Reload with failing issuer fetch error = %v, want initial JWKS fetch failed", err)
+	}
+	if got := a.State().Generation; got != 1 {
+		t.Fatalf("failed reload changed generation to %d, want 1", got)
+	}
+	if code, reason := a.Ready(); code != http.StatusOK || reason != "ready" {
+		t.Fatalf("old state should stay ready after failed reload: %d %s", code, reason)
+	}
+	if a.lastReloadErr.Load() == "" {
+		t.Fatal("failed reload error was not recorded")
+	}
+}
+
 func TestAppWatchConfigAndAllowlist(t *testing.T) {
 	env := newTestEnv(t)
 	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
