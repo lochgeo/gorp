@@ -73,7 +73,7 @@ issuers:
       - ML-DSA-65
       - ML-DSA-87
       - EdDSA
-    refresh_interval: 5m
+    refresh_interval: 5m       # background refresh TTL; Cache-Control max-age overrides; ±15% jitter
     refresh_timeout: 5s
     max_key_age: 0             # 0 = unbounded; e.g. 24h-168h to bound revoked-key staleness
 

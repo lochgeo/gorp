@@ -100,7 +100,7 @@ Notes:
 **Keys not removed after rotation**
 
 - Gorp only removes keys on a successful `200` JWKS refresh. If the issuer sends `Cache-Control: max-age` larger than expected, or `refresh_interval` is long, the old key can remain cached until the next fetch.
-- Check `/admin/jwks` `next_refresh`/`seconds_until_refresh` and the issuer's `Cache-Control`. For faster propagation, reduce `refresh_interval`/max-age or reload with a tightened `algorithms` list as an emergency measure.
+- Check `/admin/jwks` `next_refresh`/`seconds_until_refresh` (the actual jittered deadline, or retry deadline after a failure) and the issuer's `Cache-Control`. For faster propagation, reduce `refresh_interval`/max-age or reload with a tightened `algorithms` list as an emergency measure.
 
 **`localhost` issues on Windows or containers**
 

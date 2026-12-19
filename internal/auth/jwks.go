@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -21,8 +22,9 @@ import (
 )
 
 const (
-	maxJWKSBytes     = 1 << 20
-	maxJWKSRedirects = 3
+	maxJWKSBytes             = 1 << 20
+	maxJWKSRedirects         = 3
+	jwksRefreshJitterPercent = 15
 )
 
 // ErrUnknownKey indicates that no key with the requested kid is cached.
@@ -214,6 +216,9 @@ type JWKSOptions struct {
 	FetchTimeout  time.Duration
 	MinRSABits    int
 	Now           func() time.Time
+	// Jitter returns a uniform random value in [0, 1]. When nil, math/rand/v2
+	// is used. Tests can inject a deterministic function.
+	Jitter func() float64
 }
 
 // DefaultJWKSOptions returns production defaults.
@@ -225,6 +230,7 @@ func DefaultJWKSOptions() JWKSOptions {
 		FetchTimeout:  5 * time.Second,
 		MinRSABits:    config.DefaultMinRSABits,
 		Now:           time.Now,
+		Jitter:        rand.Float64,
 	}
 }
 
@@ -246,6 +252,9 @@ func (o JWKSOptions) withDefaults() JWKSOptions {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.Jitter == nil {
+		o.Jitter = rand.Float64
 	}
 	return o
 }
@@ -407,8 +416,7 @@ func (c *IssuerJWKS) refreshLocked(ctx context.Context) error {
 	now := c.opts.Now()
 	if err != nil {
 		c.mu.Lock()
-		c.lastErr = err
-		c.lastResult = "error"
+		c.recordRefreshErrorLocked(now, err)
 		c.mu.Unlock()
 		c.metrics.ObserveJWKS(c.issuer, false, 0)
 		return err
@@ -417,11 +425,11 @@ func (c *IssuerJWKS) refreshLocked(ctx context.Context) error {
 	if result.NotModified {
 		c.mu.Lock()
 		if !c.loaded {
-			c.lastErr = errors.New("jwks returned 304 without a cached document")
-			c.lastResult = "error"
+			err := errors.New("jwks returned 304 without a cached document")
+			c.recordRefreshErrorLocked(now, err)
 			c.mu.Unlock()
 			c.metrics.ObserveJWKS(c.issuer, false, 0)
-			return errors.New("jwks returned 304 without a cached document")
+			return err
 		}
 		c.etag = result.ETag
 		c.lastMod = result.LastModified
@@ -429,7 +437,7 @@ func (c *IssuerJWKS) refreshLocked(ctx context.Context) error {
 		c.lastSuccess = now
 		c.lastErr = nil
 		c.lastResult = "not_modified"
-		c.nextRefresh = nextRefreshTime(now, result.CacheMaxAge, c.opts.TTL)
+		c.nextRefresh = c.nextRefreshDeadline(now, result.CacheMaxAge)
 		keyCount := len(c.keys)
 		c.mu.Unlock()
 		c.metrics.ObserveJWKSNotModified(c.issuer, keyCount)
@@ -440,8 +448,7 @@ func (c *IssuerJWKS) refreshLocked(ctx context.Context) error {
 	if err != nil {
 		err = fmt.Errorf("jwks for %s: %w", c.issuer, err)
 		c.mu.Lock()
-		c.lastErr = err
-		c.lastResult = "error"
+		c.recordRefreshErrorLocked(now, err)
 		c.mu.Unlock()
 		c.metrics.ObserveJWKS(c.issuer, false, 0)
 		return err
@@ -457,17 +464,64 @@ func (c *IssuerJWKS) refreshLocked(ctx context.Context) error {
 	c.lastResult = "success"
 	c.etag = result.ETag
 	c.lastMod = result.LastModified
-	c.nextRefresh = nextRefreshTime(now, result.CacheMaxAge, c.opts.TTL)
+	c.nextRefresh = c.nextRefreshDeadline(now, result.CacheMaxAge)
 	c.mu.Unlock()
 	c.metrics.ObserveJWKS(c.issuer, true, len(keys))
 	return nil
 }
 
-func nextRefreshTime(now time.Time, cacheMaxAge, ttl time.Duration) time.Time {
+// recordRefreshErrorLocked records a failed refresh and schedules the next
+// retry with the same symmetrical jitter band as regular refreshes.
+func (c *IssuerJWKS) recordRefreshErrorLocked(now time.Time, err error) {
+	c.lastErr = err
+	c.lastResult = "error"
+	c.nextRefresh = now.Add(jitteredDuration(c.opts.RetryInterval, c.opts.Jitter))
+}
+
+// nextRefreshDeadline returns the jittered next refresh time after a
+// successful fetch. Jitter is symmetric (+/-15%), never schedules in the past,
+// and is capped so a configured max_key_age is never exceeded.
+func (c *IssuerJWKS) nextRefreshDeadline(now time.Time, cacheMaxAge time.Duration) time.Time {
+	base := c.opts.TTL
 	if cacheMaxAge > 0 {
-		return now.Add(cacheMaxAge)
+		base = cacheMaxAge
 	}
-	return now.Add(ttl)
+	delay := jitteredDuration(base, c.opts.Jitter)
+	if c.maxKeyAge > 0 && delay > c.maxKeyAge {
+		delay = c.maxKeyAge
+	}
+	return now.Add(delay)
+}
+
+// jitteredDuration returns base adjusted by a symmetric +/-15% jitter using
+// jitter() in [0, 1). The jitter span is bounded so the result is always
+// positive and never schedules a refresh in the past.
+func jitteredDuration(base time.Duration, jitter func() float64) time.Duration {
+	if base <= 0 || jitter == nil {
+		return base
+	}
+	// span = floor(base * 15%) without overflowing time.Duration.
+	span := time.Duration((int64(base)/100)*jwksRefreshJitterPercent + (int64(base)%100)*jwksRefreshJitterPercent/100)
+	r := jitter()
+	if r < 0 {
+		r = 0
+	} else if r > 1 {
+		r = 1
+	}
+	offset := time.Duration((2*r - 1) * float64(span))
+	minDelay := base - span
+	maxDelay := base + span
+	delay := base + offset
+	if delay < minDelay {
+		delay = minDelay
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	if delay < time.Nanosecond {
+		delay = time.Nanosecond
+	}
+	return delay
 }
 
 func prepareKeys(set *jose.JSONWebKeySet, minRSABits int) (map[string]PreparedKey, error) {
@@ -494,19 +548,15 @@ func prepareKeys(set *jose.JSONWebKeySet, minRSABits int) (map[string]PreparedKe
 }
 
 // MaybeRefresh refreshes the JWKS when it is missing, stale, or due for retry.
+// nextRefresh stores the next scheduled refresh on success and the jittered
+// retry deadline after a failure.
 func (c *IssuerJWKS) MaybeRefresh(ctx context.Context) error {
 	c.mu.RLock()
-	loaded := c.loaded
-	lastAttempt := c.lastAttempt
-	lastErr := c.lastErr
 	nextRefresh := c.nextRefresh
 	c.mu.RUnlock()
 
 	now := c.opts.Now()
-	need := !loaded ||
-		(loaded && lastErr != nil && now.Sub(lastAttempt) >= c.opts.RetryInterval) ||
-		(loaded && lastErr == nil && !now.Before(nextRefresh))
-	if !need {
+	if !nextRefresh.IsZero() && now.Before(nextRefresh) {
 		return nil
 	}
 
@@ -514,16 +564,10 @@ func (c *IssuerJWKS) MaybeRefresh(ctx context.Context) error {
 	defer c.refreshMu.Unlock()
 
 	c.mu.RLock()
-	loaded = c.loaded
-	lastAttempt = c.lastAttempt
-	lastErr = c.lastErr
 	nextRefresh = c.nextRefresh
 	c.mu.RUnlock()
 	now = c.opts.Now()
-	need = !loaded ||
-		(loaded && lastErr != nil && now.Sub(lastAttempt) >= c.opts.RetryInterval) ||
-		(loaded && lastErr == nil && !now.Before(nextRefresh))
-	if !need {
+	if !nextRefresh.IsZero() && now.Before(nextRefresh) {
 		return nil
 	}
 	return c.refreshLocked(ctx)
@@ -602,11 +646,9 @@ func (c *IssuerJWKS) Status() IssuerStatus {
 	}
 	if !c.nextRefresh.IsZero() {
 		st.NextRefresh = c.nextRefresh.UTC().Format(time.RFC3339)
-		if c.loaded && c.lastErr == nil {
-			st.SecondsUntilRefresh = c.nextRefresh.Sub(now).Seconds()
-			if st.SecondsUntilRefresh < 0 {
-				st.SecondsUntilRefresh = 0
-			}
+		st.SecondsUntilRefresh = c.nextRefresh.Sub(now).Seconds()
+		if st.SecondsUntilRefresh < 0 {
+			st.SecondsUntilRefresh = 0
 		}
 	}
 	return st

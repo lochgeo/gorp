@@ -107,7 +107,7 @@ issuers:
     jwks_url: "https://issuer.example.com/.well-known/jwks.json"
     audiences: [resource-api]
     algorithms: [PS256, ES256, ML-DSA-65]
-    refresh_interval: 5m    # background refresh TTL; Cache-Control max-age overrides
+    refresh_interval: 5m    # background refresh TTL; Cache-Control max-age overrides; ±15% jitter
     refresh_timeout: 5s
 ```
 
