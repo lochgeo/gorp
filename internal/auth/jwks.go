@@ -25,6 +25,12 @@ const (
 	maxJWKSBytes             = 1 << 20
 	maxJWKSRedirects         = 3
 	jwksRefreshJitterPercent = 15
+	// minCacheControlMaxAge keeps a tiny positive Cache-Control max-age from
+	// scheduling a JWKS fetch on every 15s background tick.
+	minCacheControlMaxAge = 30 * time.Second
+	// maxCacheControlMaxAge is the largest duration representable by
+	// time.Duration; larger max-age values are clamped to it to avoid overflow.
+	maxCacheControlMaxAge = time.Duration(1<<63 - 1)
 )
 
 // ErrUnknownKey indicates that no key with the requested kid is cached.
@@ -195,6 +201,7 @@ func parseCacheMaxAge(cacheControl string) time.Duration {
 	if cacheControl == "" {
 		return 0
 	}
+	const maxSeconds = int64(maxCacheControlMaxAge) / int64(time.Second)
 	for _, part := range strings.Split(cacheControl, ",") {
 		part = strings.TrimSpace(strings.ToLower(part))
 		if !strings.HasPrefix(part, "max-age=") {
@@ -202,6 +209,9 @@ func parseCacheMaxAge(cacheControl string) time.Duration {
 		}
 		secs, err := strconv.ParseInt(strings.Trim(strings.TrimPrefix(part, "max-age="), `"`), 10, 64)
 		if err == nil && secs > 0 {
+			if secs > maxSeconds {
+				return maxCacheControlMaxAge
+			}
 			return time.Duration(secs) * time.Second
 		}
 	}
@@ -479,12 +489,21 @@ func (c *IssuerJWKS) recordRefreshErrorLocked(now time.Time, err error) {
 }
 
 // nextRefreshDeadline returns the jittered next refresh time after a
-// successful fetch. Jitter is symmetric (+/-15%), never schedules in the past,
-// and is capped so a configured max_key_age is never exceeded.
+// successful fetch. Cache-Control max-age may shorten the configured TTL but
+// never lengthen it, tiny positive values are floored unless the TTL is
+// already shorter, jitter is symmetric (+/-15%) and never schedules in the
+// past, and the deadline is capped so a configured max_key_age is never
+// exceeded.
 func (c *IssuerJWKS) nextRefreshDeadline(now time.Time, cacheMaxAge time.Duration) time.Time {
 	base := c.opts.TTL
 	if cacheMaxAge > 0 {
-		base = cacheMaxAge
+		effective := cacheMaxAge
+		if effective < minCacheControlMaxAge {
+			effective = minCacheControlMaxAge
+		}
+		if effective < base {
+			base = effective
+		}
 	}
 	delay := jitteredDuration(base, c.opts.Jitter)
 	if c.maxKeyAge > 0 && delay > c.maxKeyAge {
