@@ -1,0 +1,186 @@
+# Example: Gorp as a sidecar in the app's pod.
+#
+# Topology: clients -> Service (:80) -> gorp container (:8080) -> app
+# container (127.0.0.1:9000). Both containers share the pod network
+# namespace, so gorp reaches the app over loopback. The app port is not
+# exposed by any Service — that is what makes gorp the only way in;
+# exposing it directly would bypass token verification entirely.
+#
+# Replace the placeholder issuer/JWKS URL, scopes, and app image, then
+# copy to sidecar.yaml (or apply this file directly) with:
+#   kubectl apply -f sidecar.yaml.example
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gorp-sidecar-config
+data:
+  gorp.yaml: |
+    server:
+      listen: ":8080"
+      max_header_bytes: 1048576
+      max_request_body_bytes: 10485760
+      max_url_length: 8192
+      drain_delay: 5s
+      shutdown_timeout: 10s
+      read_header_timeout: 10s
+      idle_timeout: 120s
+    metrics:
+      listen: ":9090"
+    admin:
+      listen: "127.0.0.1:9091"
+      pprof_enabled: false
+    logging:
+      access_log_sample_rate: 0
+    token:
+      clock_skew: 30s
+      max_size_bytes: 12288
+      algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
+    headers:
+      identity:
+        authenticated: "X-Gorp-Authenticated"
+        subject: "X-Gorp-Subject"
+        issuer: "X-Gorp-Issuer"
+        scope: "X-Gorp-Scope"
+        token_expiry: "X-Gorp-Token-Expiry"
+      response_headers:
+        strip: [Server, X-Powered-By]
+        set:
+          X-Content-Type-Options: nosniff
+    issuers:
+      - issuer: "https://issuer.example.com"
+        jwks_url: "https://issuer.example.com/.well-known/jwks.json"
+        audiences: [my-app]
+        algorithms: [PS256, ES256]
+        refresh_interval: 5m
+        refresh_timeout: 5s
+    routes:
+      - path: "/"
+        upstream: "http://127.0.0.1:9000"
+        auth: true
+        required_scopes: [read]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-app
+  labels:
+    app.kubernetes.io/name: my-app
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: my-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: my-app
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: ghcr.io/example/my-app:1.0.0 # replace with your app image
+          ports:
+            - name: app
+              containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: app
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: app
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              memory: "1Gi"
+        - name: gorp
+          image: ghcr.io/lochgeo/gorp:0.1.0 # replace with your built Gorp image (see Dockerfile)
+          imagePullPolicy: IfNotPresent
+          args: ["--config=/etc/gorp/gorp.yaml"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "400m"
+              memory: "1Gi"
+          startupProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gorp
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: gorp-sidecar-config
+---
+# The Service targets gorp's port only. Never add the app port (9000)
+# here or via an Ingress: direct access to 9000 bypasses verification.
+apiVersion: v1
+kind: Service
+metadata:
+  name: my-app-gateway
+  labels:
+    app.kubernetes.io/name: my-app
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: my-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+    - name: metrics
+      port: 9090
+      targetPort: metrics

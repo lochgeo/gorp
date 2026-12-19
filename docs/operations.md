@@ -333,7 +333,7 @@ Verify downloaded assets from the directory containing them with `sha256sum -c S
 ### Supported versions and container images
 
 - Security fixes target the latest tagged `0.x` release and `main`; older tags are not maintained. See [SECURITY.md](https://github.com/lochgeo/gorp/blob/main/SECURITY.md).
-- Gorp does not ship a Dockerfile, and the release workflow does **not** publish container images. The `ghcr.io/lochgeo/gorp:0.1.0` image referenced in `deployments/kubernetes/gorp.yaml` is a placeholder: build and publish your own image from the released binary (see [Kubernetes → Before you apply](kubernetes.md#before-you-apply)).
+- The repository ships a `Dockerfile` (multi-stage, distroless `nonroot` runtime), but the release workflow does **not** publish container images. Build and publish your own image from source with `docker build` (see [Kubernetes → Building the image](kubernetes.md#building-the-image)); the `ghcr.io/lochgeo/gorp:0.1.0` references in `deployments/kubernetes/` are placeholders for your image.
 - The Go toolchain floor for building from source is Go 1.27.5 (`go.mod`).
 
 ## Incident checklist

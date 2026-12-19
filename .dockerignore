@@ -1,0 +1,12 @@
+.git
+.github
+bin
+*.exe
+*.test
+docs
+deployments
+tests
+*.md
+Makefile
+mkdocs.yml
+requirements-docs.txt

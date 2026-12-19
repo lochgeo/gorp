@@ -4,13 +4,17 @@
 
 ## Before applying
 
-1. Replace the placeholder image `ghcr.io/lochgeo/gorp:0.1.0` with your built/published Gorp image. The pod runs as non-root UID/GID `65532` with a read-only root filesystem; keep `/tmp` empty or add an `emptyDir` if needed. The `preStop` hook uses `/bin/sh` for a 5s delay; if your final image is `scratch`/distroless without a shell, either add a shell-capable base for the hook, use a tiny helper binary, or remove the hook and rely on `server.drain_delay` plus readiness.
+1. Replace the placeholder image `ghcr.io/lochgeo/gorp:0.1.0` with your built/published Gorp image (build from the repo-root `Dockerfile`: `docker build -t ghcr.io/<owner>/gorp:0.1.0 .`). The pod runs as non-root UID/GID `65532` with a read-only root filesystem; keep `/tmp` empty or add an `emptyDir` if needed. The `preStop` hook uses `/bin/sh` for a 5s delay; the shipped distroless image has no shell, so either remove the hook and rely on `server.drain_delay` plus readiness, add a shell-capable base for the hook, or use a tiny helper binary.
 2. Replace the example issuer, JWKS URL, upstreams, and header allowlist in the ConfigMap with real values.
 3. Apply:
 
 ```sh
 kubectl apply -f gorp.yaml
 ```
+
+## Sidecar example
+
+[`sidecar.yaml.example`](sidecar.yaml.example) runs Gorp as a sidecar container in the app's pod: clients reach the Service, which targets Gorp's port (`8080`); Gorp verifies the token and forwards to the app container on `http://127.0.0.1:9000` (shared pod network namespace). The app port is deliberately not exposed by any Service — exposing it would bypass verification. See [Kubernetes → Sidecar pattern](../../docs/kubernetes.md#sidecar-pattern) for probes, lifecycle, resource, and NetworkPolicy caveats. Apply with `kubectl apply -f sidecar.yaml.example` after replacing the placeholder issuer/app image.
 
 ## Hardening checklist
 

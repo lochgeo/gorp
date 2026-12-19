@@ -17,10 +17,54 @@ The reference manifest defines:
 - **Service** `gorp` (ports 80→8080 and 9090→9090) and **PodDisruptionBudget** `minAvailable: 1`
 - **Prometheus annotations** for scraping `:9090/metrics`
 
+## Building the image
+
+The repository ships a [`Dockerfile`](https://github.com/lochgeo/gorp/blob/main/Dockerfile): a multi-stage build that compiles a static binary (`CGO_ENABLED=0`, `-trimpath`, stripped) and runs it on `gcr.io/distroless/static-debian12:nonroot` — CA certificates for HTTPS JWKS/upstream verification, UID/GID `65532`, no shell. The release workflow does not publish images; build and push your own:
+
+```sh
+docker build -t ghcr.io/<owner>/gorp:0.1.0 \
+  --build-arg VERSION=0.1.0 \
+  --build-arg COMMIT=$(git rev-parse --short HEAD) \
+  --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) .
+docker push ghcr.io/<owner>/gorp:0.1.0
+docker run --rm ghcr.io/<owner>/gorp:0.1.0 --version
+```
+
+For a multi-arch image (the build stage honours `TARGETOS`/`TARGETARCH`):
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/<owner>/gorp:0.1.0 --push .
+```
+
+The image entrypoint is `/gorp` with a default `--config=/etc/gorp/gorp.yaml`, so mount your config directory at `/etc/gorp` (as the manifests below do), or override with `args: ["--config=/path/to/config.yaml"]`. Replace `ghcr.io/lochgeo/gorp:0.1.0` in the manifests with your image reference.
+
+Alternatively, build the binary yourself (`make build` outputs `bin/gorp`) and copy it into a base image of your choice — keep the CA bundle if you talk HTTPS to JWKS/upstreams, and run as UID/GID `65532` to match the manifests' pod security context.
+
+## Sidecar pattern
+
+Run Gorp as a sidecar container in your app's pod instead of as a standalone gateway Deployment. Both containers share the pod network namespace, so Gorp reaches the app over loopback and is the only way traffic can reach it:
+
+```text
+clients -> Service (:80) -> gorp container (:8080) -> http://127.0.0.1:9000 -> app container
+                                      \-> JWKS fetch (HTTPS egress, as usual)
+```
+
+A worked example lives in [`deployments/kubernetes/sidecar.yaml.example`](https://github.com/lochgeo/gorp/blob/main/deployments/kubernetes/sidecar.yaml.example). To adapt it:
+
+1. **Add the `gorp` container** to your app's Deployment (through Helm/Kustomize/your templating) with the config ConfigMap mounted read-only at `/etc/gorp` and probes/resources/securityContext as in the example.
+2. **Point the route at loopback:** set the upstream to `http://127.0.0.1:<app-port>`. Gorp and the app share a network namespace, so no Service DNS is involved.
+3. **Expose only Gorp's port:** your Service (and Ingress, if any) must target Gorp's `8080`, never the app port. Direct access to the app port bypasses token verification entirely — this is the security boundary of the pattern. The app should trust `X-Gorp-*` identity headers only because they can arrive solely via Gorp on loopback (Gorp strips client-supplied `X-Gorp-*` headers).
+4. **Probes:** the pod is Ready only when *every* container is Ready, so the Service naturally waits for both Gorp's JWKS-backed readiness and the app's own probes. Keep Gorp's startup/readiness probes on `/health/ready` (port `http`) and the app's probes on its own port.
+5. **Lifecycle:** the shipped distroless image has no shell, so the standalone example's `preStop` sleep does not work in the sidecar — remove the hook and cover endpoint propagation with `server.drain_delay` (the sidecar example uses 5s). `terminationGracePeriodSeconds` is pod-wide and must cover both containers' shutdown budgets.
+6. **Resources:** Gorp's CPU counts against the pod, not a separate Deployment. Reserve Gorp's budget inside the pod (example: `100m` request / `400m` limit) sized from [Performance and sizing](performance.md); a tight Gorp CPU limit throttles the gateway path for the whole pod.
+7. **Metrics/admin:** Prometheus scrapes the pod's `:9090/metrics` (Gorp sidecar port) as usual; the admin listener stays on pod loopback `127.0.0.1:9091` and is reachable with `kubectl port-forward`.
+
+Limits of the pattern: NetworkPolicies are pod-scoped, so you cannot allow other pods to reach Gorp's port while denying them the app port at the policy level — the protection is that no Service/Ingress routes to the app port (deny pod ingress to the app port from other pods with NetworkPolicy if you need defence in depth). Any container in the pod can reach the app directly on loopback; treat the pod as the trust boundary. For a shared gateway protecting many services, or independent scaling of Gorp vs. the app, prefer the standalone Deployment above.
+
 ## Before you apply
 
-1. **Image:** Gorp does not ship a Dockerfile in this repository yet. Build a container image containing the statically built `gorp` binary (for example `CGO_ENABLED=0 go build -trimpath -ldflags ... -o gorp ./cmd/gorp`), run it as UID/GID `65532`, and replace `ghcr.io/lochgeo/gorp:0.1.0` with your image. The binary needs only the config files at `/etc/gorp`; the root filesystem can stay read-only.
-2. **preStop and shell:** the example uses `["/bin/sh", "-c", "sleep 5"]`. If your final image is `scratch` or distroless without a shell, either use a small sleep helper binary, keep a shell-capable base for the hook, or remove the hook and increase `server.drain_delay` to cover endpoint propagation (for example 5–10s).
+1. **Image:** build and publish the image as in [Building the image](#building-the-image) and replace `ghcr.io/lochgeo/gorp:0.1.0` with your image. The binary needs only the config files at `/etc/gorp`; the root filesystem can stay read-only.
+2. **preStop and shell:** the standalone example uses `["/bin/sh", "-c", "sleep 5"]`, which requires a shell-capable image. The shipped distroless image has no shell: either remove the hook and increase `server.drain_delay` to cover endpoint propagation (for example 5–10s), keep a shell-capable base for the hook, or use a small sleep helper binary.
 3. **Configuration:** replace the example issuer/JWKS URL, upstreams, and allowlist. Validate in CI:
 
 ```sh

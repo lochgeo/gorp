@@ -47,6 +47,7 @@ go vet ./...
 go test -run '^$' -bench . -benchmem ./internal/auth ./internal/proxy   # or: make bench
 go test -run '^$' -fuzz FuzzVerifierVerify -fuzztime=10s ./internal/auth  # or: make fuzz
 go build ./cmd/gorp
+docker build -t gorp .   # distroless runtime image; see docs/kubernetes.md
 ```
 
 CI (`.github/workflows/ci.yml`) runs formatting, vet, `govulncheck`, `-race` tests, fuzz smoke, benchmarks smoke, and a static build on Linux. Actions are pinned to full commit SHAs with version comments; `.github/dependabot.yml` keeps Go modules and GitHub Actions pins up to date.
