@@ -411,16 +411,18 @@ func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type routeSummary struct {
-	Path             string   `json:"path"`
-	Auth             bool     `json:"auth"`
-	Upstreams        []string `json:"upstreams"`
-	RequiredScopes   []string `json:"required_scopes,omitempty"`
-	AllowedIssuers   []string `json:"allowed_issuers,omitempty"`
-	AllowedAudiences []string `json:"allowed_audiences,omitempty"`
-	HeaderAllowlist  bool     `json:"header_allowlist_override"`
-	MaxInFlight      int      `json:"max_in_flight,omitempty"`
-	RequestTimeout   string   `json:"request_timeout,omitempty"`
-	Retries          int      `json:"retries,omitempty"`
+	Path             string               `json:"path"`
+	Auth             bool                 `json:"auth"`
+	Upstreams        []string             `json:"upstreams"`
+	RequiredScopes   []string             `json:"required_scopes,omitempty"`
+	AllowedIssuers   []string             `json:"allowed_issuers,omitempty"`
+	AllowedAudiences []string             `json:"allowed_audiences,omitempty"`
+	HeaderAllowlist  bool                 `json:"header_allowlist_override"`
+	MaxInFlight      int                  `json:"max_in_flight,omitempty"`
+	RequestTimeout   string               `json:"request_timeout,omitempty"`
+	Retries          int                  `json:"retries,omitempty"`
+	UpstreamHealth   []proxy.TargetHealth `json:"upstream_health"`
+	ProbeInFlight    bool                 `json:"probe_in_flight"`
 }
 
 type adminStatus struct {
@@ -476,6 +478,10 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.lastReloadErr.Load().(string); ok {
 		status.LastReloadError = s
 	}
+	var routeHealth map[string]proxy.RouteHealth
+	if st.Proxy != nil {
+		routeHealth = st.Proxy.RouteHealth()
+	}
 	for _, route := range cfg.Routes {
 		summary := routeSummary{
 			Path:             route.Path,
@@ -488,6 +494,13 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			MaxInFlight:      route.MaxInFlight,
 			RequestTimeout:   route.RequestTimeout.Duration.String(),
 			Retries:          route.Retries,
+			UpstreamHealth:   []proxy.TargetHealth{},
+		}
+		if health, ok := routeHealth[route.Path]; ok {
+			if health.Targets != nil {
+				summary.UpstreamHealth = health.Targets
+			}
+			summary.ProbeInFlight = health.ProbeInFlight
 		}
 		if route.RequestTimeout.Duration <= 0 {
 			summary.RequestTimeout = ""
