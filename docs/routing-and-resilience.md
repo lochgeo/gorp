@@ -134,6 +134,17 @@ Enforced in the proxy handler in this order (after route match):
 
 Request limits apply to all routes, including `auth: false` routes.
 
+## Per-IP rate limiting (pre-auth)
+
+`server.rate_limit_per_second` and `server.burst` optionally protect authentication/verification CPU and connections from floods:
+
+- Token bucket per **direct TCP peer IP** (`RemoteAddr`), refilled at `rate_limit_per_second` tokens/second with a bucket capacity of `burst`; each proxy request consumes one token. `rate_limit_per_second: 0` disables it (default).
+- Enforced in the proxy handler **before request limits, concurrency admission, auth verification, JWKS lookup, and upstream work**; health/metrics/admin endpoints are separate and unaffected.
+- Over-limit requests get `429 {"error":"too_many_requests","reason":"rate_limited"}` with `Retry-After: 1`, counted in `gorp_requests_rejected_total{route,reason="rate_limited"}` and `gorp_http_requests_total{status="429"}`. The verifier is not called.
+- The bucket map is bounded (65,536 entries, idle buckets swept every minute and removed after 10 minutes, oldest entry evicted when full), so distinct source IPs cannot grow memory without bound.
+- **Trusted-proxy caveat:** keying deliberately uses the TCP peer IP, never `X-Forwarded-For` or other client-controlled headers (no trusted-proxy configuration in v0.1). Behind an ingress/load balancer, many clients share the proxy peer IP; either size the Gorp limiter as a coarse ingress-level cap or put per-client rate limits at the ingress/L4 layer (for example request-rate/NAT-aware limits there). For direct client connections, the peer IP is the client IP.
+- Sizing example: `rate_limit_per_second: 50`, `burst: 100` allows short bursts of 100 requests per IP and sustains ~50 req/s per IP (about 3,000 req/min). Combine with `max_in_flight` for costlier floods that stay under the per-IP rate.
+
 ## Concurrency limits and overload protection
 
 Two independent limits protect Gorp and upstreams from saturation:
