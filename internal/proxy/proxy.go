@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +32,39 @@ const (
 	defaultMaxIdleConns     = 256
 	defaultMaxIdlePerHost   = 128
 	maxRetries              = 3
+	proxyCopyBufferSize     = 32 * 1024
 )
+
+// copyBufferPool reuses 32KB buffers for ReverseProxy response copying.
+type copyBufferPool struct {
+	pool sync.Pool
+}
+
+func newCopyBufferPool() *copyBufferPool {
+	return &copyBufferPool{pool: sync.Pool{
+		New: func() any {
+			return new([proxyCopyBufferSize]byte)
+		},
+	}}
+}
+
+func (p *copyBufferPool) Get() []byte {
+	if p == nil {
+		return make([]byte, proxyCopyBufferSize)
+	}
+	buf, ok := p.pool.Get().(*[proxyCopyBufferSize]byte)
+	if !ok || buf == nil {
+		buf = new([proxyCopyBufferSize]byte)
+	}
+	return buf[:]
+}
+
+func (p *copyBufferPool) Put(buf []byte) {
+	if p == nil || len(buf) != proxyCopyBufferSize {
+		return
+	}
+	p.pool.Put((*[proxyCopyBufferSize]byte)(buf))
+}
 
 // TokenVerifier validates a bearer token and returns its identity.
 type TokenVerifier interface {
@@ -96,6 +129,7 @@ type compiledRoute struct {
 	config               config.RouteConfig
 	requiresAuth         bool
 	forwardAuthorization bool
+	errorLogLimiter      *errorLogLimiter
 	allowedIssuers       map[string]struct{}
 	allowedAudiences     map[string]struct{}
 	requiredScopes       []string
@@ -126,6 +160,7 @@ type Handler struct {
 	extraHeaderNames     map[string]struct{}
 	responseStrip        []string
 	responseSet          []headerKV
+	bufferPool           *copyBufferPool
 	reqIDPrefix          string
 	reqIDCounter         atomic.Uint64
 	accessLogSampleEvery uint64
@@ -174,6 +209,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 	}
 	sort.Slice(responseSet, func(i, j int) bool { return responseSet[i].name < responseSet[j].name })
 
+	bufferPool := newCopyBufferPool()
 	routes := make([]compiledRoute, 0, len(cfg.Routes))
 	for _, rc := range cfg.Routes {
 		routePath := rc.Path
@@ -183,7 +219,8 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			return nil, err
 		}
 		rp := &httputil.ReverseProxy{
-			Transport: transport,
+			Transport:  transport,
+			BufferPool: bufferPool,
 		}
 		if fast := transport.fastTarget; fast != nil {
 			target := fast.url
@@ -199,6 +236,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 				req.URL.Host = "gorp-upstream.invalid"
 			}
 		}
+		errLimiter := newErrorLogLimiter(defaultErrorLogWindow)
 		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			status, code := proxyErrorResponse(err)
 			if status == http.StatusRequestEntityTooLarge {
@@ -206,7 +244,13 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			} else {
 				routeMetrics.IncUpstreamError()
 			}
-			logger.Warn("upstream proxy error", "route", routePath, "error", err)
+			if emit, suppressed := errLimiter.allow(); emit {
+				attrs := []any{"route", routePath, "error", err}
+				if suppressed > 0 {
+					attrs = append(attrs, "suppressed", suppressed)
+				}
+				logger.Warn("upstream proxy error", attrs...)
+			}
 			writeJSON(w, status, map[string]string{"error": code})
 		}
 		var allowed map[string]struct{}
@@ -220,6 +264,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			config:               rc,
 			requiresAuth:         rc.RequiresAuth(),
 			forwardAuthorization: rc.ForwardAuthorization,
+			errorLogLimiter:      errLimiter,
 			allowedIssuers:       stringSet(rc.AllowedIssuers),
 			allowedAudiences:     stringSet(rc.AllowedAudiences),
 			requiredScopes:       append([]string(nil), rc.RequiredScopes...),
@@ -270,6 +315,7 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 		extraHeaderNames:     extraNames,
 		responseStrip:        responseStrip,
 		responseSet:          responseSet,
+		bufferPool:           bufferPool,
 		reqIDPrefix:          hex.EncodeToString(prefix[:]),
 		accessLogSampleEvery: sampleEvery,
 	}, nil
@@ -511,22 +557,49 @@ func extractBearer(header string) (string, *auth.AuthError) {
 
 func (h *Handler) stripTrustedHeaders(hdr http.Header) {
 	for k := range hdr {
-		lk := strings.ToLower(k)
-		if strings.HasPrefix(lk, "x-gorp-") || lk == "authorization" || lk == "proxy-authorization" {
-			hdr.Del(k)
+		if isTrustedHeaderName(k) {
+			delete(hdr, k)
 			continue
 		}
-		if _, reserved := h.reservedHeaders[textproto.CanonicalMIMEHeaderKey(k)]; reserved {
-			hdr.Del(k)
+		if _, reserved := h.reservedHeaders[k]; reserved {
+			delete(hdr, k)
+			continue
 		}
+		// Header keys from net/http are canonical, but defensively handle
+		// programmatically-built non-canonical keys.
+		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
+			if _, reserved := h.reservedHeaders[c]; reserved {
+				delete(hdr, k)
+			}
+		}
+	}
+}
+
+func isTrustedHeaderName(k string) bool {
+	if len(k) >= 7 && strings.EqualFold(k[:7], "x-gorp-") {
+		return true
+	}
+	switch len(k) {
+	case len("Authorization"):
+		return strings.EqualFold(k, "Authorization")
+	case len("Proxy-Authorization"):
+		return strings.EqualFold(k, "Proxy-Authorization")
+	default:
+		return false
 	}
 }
 
 func pruneHeaders(h http.Header, allowed map[string]struct{}) {
 	for k := range h {
-		if _, ok := allowed[textproto.CanonicalMIMEHeaderKey(k)]; !ok {
-			h.Del(k)
+		if _, ok := allowed[k]; ok {
+			continue
 		}
+		if c := textproto.CanonicalMIMEHeaderKey(k); c != k {
+			if _, ok := allowed[c]; ok {
+				continue
+			}
+		}
+		delete(h, k)
 	}
 }
 

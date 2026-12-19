@@ -49,12 +49,22 @@ Numeric dates (`exp`, `nbf`, `iat`) must be JSON numbers, not strings. Fractiona
 | `aud` | Yes | string or non-empty array of non-empty strings | At least one value must be in the issuer's `audiences`, else `401 wrong_audience`. Missing/empty/wrong type → `invalid_claims`. |
 | `exp` | Yes | number (Unix seconds) | Expired when `now > exp + clock_skew` → `401 expired`. Missing/invalid type → `invalid_claims`. |
 | `nbf` | No | number | Valid only when `now + clock_skew >= nbf`, else `401 not_yet_valid`. Invalid type → `invalid_claims`. |
-| `iat` | No | number | Must not be in the future beyond `clock_skew`, else `401 not_yet_valid`. Invalid type → `invalid_claims`. |
+| `iat` | No | number | Must not be in the future beyond `clock_skew`, else `401 not_yet_valid`. Invalid type → `invalid_claims`. Required when `token.max_lifetime` is set. |
 | `scope` | No | space/comma/tab-separated string, or array of strings | Split into unique tokens; control characters or wrong types → `invalid_claims`. Missing means no scopes. |
 | `client_id` | No | string | Mapped to `X-Gorp-Client-Id` by default. Falls back to `azp` if absent. Control characters → `invalid_claims`. |
 | arbitrary claims | No | string, number, bool, array of scalars | Only read when referenced by `headers.identity.extra_claims`. Missing, `null`, or empty string → header omitted. Objects/control characters → `invalid_claims`. |
 
 Unknown claims are ignored. Duplicate JSON keys are not explicitly rejected; standard JSON decoding behavior applies, so keep issuer payloads canonical.
+
+### Token lifetime cap
+
+By default Gorp does not bound total token lifetime (`token.max_lifetime: 0s`). Set `token.max_lifetime` to a finite duration as defense in depth against long-lived compromised tokens:
+
+- `iat` becomes **required**; missing or invalid `iat` fails with `401 invalid_claims`.
+- Tokens with `exp - iat > max_lifetime + token.clock_skew` fail with `401 token_too_long_lived` (also counted in `gorp_auth_failures_total{reason="token_too_long_lived"}`).
+- Tokens whose lifetime equals the cap, or exceeds it only by up to `clock_skew`, are accepted (single grace window to absorb minor issuer clock/rounding differences).
+
+Choose a value aligned with your issuer's access-token TTLs — for example, if access tokens are issued with a 15-minute lifetime, a cap of 20–30 minutes (at most ~2x the expected lifetime) blocks accidentally or maliciously long-lived tokens while allowing normal issuance. Do not set the cap below the TTL your issuer actually issues. See [Configuration reference](configuration.md#token) for field details.
 
 ### Extra claims example
 
@@ -155,7 +165,8 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
 | Token expired beyond clock skew | 401 | `unauthorized` | `expired` |
 | `nbf` (or `iat`) is in the future beyond clock skew | 401 | `unauthorized` | `not_yet_valid` |
 | None of the token audiences is in issuer `audiences` | 401 | `unauthorized` | `wrong_audience` |
-| Missing/invalid `sub`, `exp`, `aud`, invalid claim types, control characters, object extra claim | 401 | `unauthorized` | `invalid_claims` |
+| Missing/invalid `sub`, `exp`, `aud`, invalid claim types, control characters, object extra claim, missing `iat` when `max_lifetime` is set | 401 | `unauthorized` | `invalid_claims` |
+| `exp - iat` exceeds `token.max_lifetime + token.clock_skew` | 401 | `unauthorized` | `token_too_long_lived` |
 | Valid token missing any route `required_scopes` | 403 | `forbidden` | `insufficient_scope` |
 | Valid token issuer not in route `allowed_issuers` | 403 | `forbidden` | `issuer_not_allowed` |
 | Valid token has no audience in route `allowed_audiences` | 403 | `forbidden` | `audience_not_allowed` |

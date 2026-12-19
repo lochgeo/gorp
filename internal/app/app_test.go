@@ -333,9 +333,34 @@ func TestAppPprofEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	admin := a.AdminMux()
+
+	for _, remote := range []string{"127.0.0.1:12345", "[::1]:12345"} {
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		req.RemoteAddr = remote
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pprof loopback %s status=%d body=%s", remote, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, remote := range []string{"192.0.2.10:4567", "[2001:db8::1]:4567", "not-an-ip"} {
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		req.RemoteAddr = remote
+		rec := httptest.NewRecorder()
+		admin.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "loopback_only") {
+			t.Fatalf("pprof non-loopback %s status=%d body=%s", remote, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Other admin endpoints remain unaffected for non-loopback peers.
+	req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	req.RemoteAddr = "192.0.2.10:4567"
 	rec := httptest.NewRecorder()
-	a.AdminMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
+	admin.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("pprof enabled status=%d", rec.Code)
+		t.Fatalf("admin status with non-loopback peer status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
