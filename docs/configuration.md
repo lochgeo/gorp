@@ -121,9 +121,12 @@ Unmatched-route requests are logged with `"route":"unmatched"` when sampled. Hea
 | `clock_skew` | duration | `30s` | Leeway applied to `exp`, `nbf`, and `iat`. Must be ≥ 0. `exp` is valid while `now <= exp + skew`; `nbf` is valid when `now + skew >= nbf`; `iat` must not be more than `skew` in the future. |
 | `max_lifetime` | duration | `0s` (disabled) | Maximum allowed token lifetime (`exp - iat`). When > 0, `iat` is required (`invalid_claims` if missing/invalid) and tokens with `exp - iat > max_lifetime + clock_skew` are rejected with `401 token_too_long_lived`. Must be ≥ 0. Recommend a finite value aligned with issuer token TTLs (e.g. up to 2x expected access-token lifetime). |
 | `max_size_bytes` | int | `12288` | Maximum accepted compact token length in bytes (the token string, not including the `Bearer ` prefix). Must be > 0. |
+| `min_rsa_bits` | int | `3072` | Minimum accepted RSA modulus size for `PS256`, `PS384`, and `RS256`. `2048` or greater, or `0` to use the default `3072`; values `1`–`2047` and negatives are rejected. Keys below the floor fail verification with `401 weak_key`. Set `2048` explicitly only for issuer interoperability. |
 | `algorithms` | list of strings | (required) | Global supported-algorithm allowlist. Must be non-empty, contain only supported names, without duplicates. Supported: `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`. |
 
 `algorithms` is an outer bound. Each issuer must also declare its own `algorithms`; the effective set for that issuer is the **intersection** of the two lists. Listing an algorithm for an issuer that is not in `token.algorithms` fails validation.
+
+> **Upgrade note:** `token.min_rsa_bits` defaults to **3072** (previously 2048). If your issuer publishes 2048-bit RSA keys, set `token.min_rsa_bits: 2048` explicitly or tokens signed with those keys will fail with `weak_key`. Changes to `min_rsa_bits` take effect on hot reload with the new state.
 
 Token size guidance: typical RSA/ECDSA/EdDSA compact tokens are well under 2 KB; ML-DSA-87 signatures are ~4.6 KB raw (~6.2 KB base64url), so leave headroom above 12288 if you use larger claim sets. Requests exceeding `max_size_bytes` fail with `reason: token_too_large`.
 
@@ -133,9 +136,11 @@ Token size guidance: typical RSA/ECDSA/EdDSA compact tokens are well under 2 KB;
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `allowlist_file` | string | `""` (allowlist disabled) | Path to YAML/JSON inbound header allowlist. Relative to the config file directory. If set, only listed client headers pass upstream. |
+| `allowlist_file` | string | `""` (allowlist disabled / pass-through) | Path to YAML/JSON inbound header allowlist. Relative to the config file directory. If set, only listed client headers pass upstream. When empty, global pass-through mode is active and Gorp logs a startup/reload warning recommending an allowlist for production. |
 | `identity` | object | defaults below | Names of injected identity headers and optional extra claim mappings. |
 | `response_headers` | object | empty | Response header strip/set hygiene applied by the proxy handler. |
+
+When `headers.allowlist_file` is not configured (and `GORP_HEADERS_ALLOWLIST_FILE` is unset), non-reserved client headers pass through upstream and Gorp emits one `WARN` log per successful state build (`"headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"`). Forwarding does not change; configure an allowlist for production. A future major release is planned to require either `headers.allowlist_file` or an explicit permissive opt-in (e.g. `headers.mode: passthrough`); see [Headers](headers.md#default-behavior-no-allowlist-configured).
 
 ### `headers.identity`
 
@@ -197,12 +202,12 @@ Rules: entries must be valid HTTP header names; names are canonicalized and dedu
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
 | `issuer` | string | (required) | Exact expected `iss` claim. Non-empty, unique across issuers. Matching is exact string comparison (scheme/host/port/path/trailing slash matter). |
-| `jwks_url` | string | (required) | Absolute `http://` or `https://` JWKS URL fetched by Gorp. |
+| `jwks_url` | string | (required) | Absolute `http://` or `https://` JWKS URL fetched by Gorp. JWKS fetches follow at most 3 same-origin redirects (scheme+host+port match); cross-origin redirects and `https -> http` downgrades are rejected. |
 | `audiences` | list of strings | (required) | Non-empty unique non-empty audience values accepted in `aud`. The token must contain at least one of these. |
 | `algorithms` | list of strings | (required) | Non-empty unique supported algorithms allowed for this issuer; must be a subset of `token.algorithms`. |
-| `refresh_interval` | duration | `0s` → effective `5m` | Background refresh period (TTL) when the JWKS response has no positive `Cache-Control: max-age`. Must be ≥ 0. |
+| `refresh_interval` | duration | `0s` → effective `5m` | Background refresh period (TTL) when the JWKS response has no positive `Cache-Control: max-age`. Must be ≥ 0. The actual next refresh is jittered by ±15% (capped at `max_key_age` when set) so replicas do not synchronize. |
 | `refresh_timeout` | duration | `0s` → effective `5s` | Per-fetch timeout for JWKS HTTP requests. Must be ≥ 0. |
-| `max_key_age` | duration | `0s` (unbounded) | Optional cap on how long cached keys may be trusted after the last successful refresh (`now - lastSuccess`). When exceeded, keys fail closed: token lookup returns `401 unknown_kid` and readiness/admin status report not ready (`503 jwks_unavailable`) until a successful refresh. Must be ≥ 0. Recommended finite value: e.g. 24h–7d depending on refresh interval and token lifetime; bounds revoked-key staleness during JWKS outages. |
+| `max_key_age` | duration | `0s` (unbounded) | Optional cap on how long cached keys may be trusted after the last successful refresh (`now - lastSuccess`). When exceeded, keys fail closed: token lookup returns `401 unknown_kid` and readiness/admin status report not ready (`503 jwks_unavailable`) until a successful refresh. Must be ≥ 0. Recommended finite value: e.g. 24h-7d depending on refresh interval and token lifetime; bounds revoked-key staleness during JWKS outages. When set, the jittered refresh deadline is capped so it never exceeds `lastSuccess + max_key_age` (jitter never extends trust). |
 
 Example with two issuers:
 
@@ -302,7 +307,7 @@ Any violation fails `--check-config` and startup:
 - **Server:** non-empty listener; non-negative limits/durations; `shutdown_timeout > 0`, `read_header_timeout > 0`; request ID header rules.
 - **Admin:** listener must parse as `host:port`; `pprof_enabled` requires a non-empty listener.
 - **Logging:** sample rate in `[0,1]`.
-- **Token:** `max_size_bytes > 0`, `clock_skew >= 0`, algorithm list non-empty/unique/supported.
+- **Token:** `max_size_bytes > 0`, `min_rsa_bits` is `0` or ≥ 2048, `clock_skew >= 0`, algorithm list non-empty/unique/supported.
 - **Issuers:** at least one; unique non-empty `issuer`; absolute http(s) `jwks_url`; non-empty unique audiences; algorithms non-empty, unique, supported, subset of `token.algorithms`; non-negative refresh fields.
 - **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; response strip names valid; response set names valid non-hop-by-hop with control-free values.
 - **Allowlist files and route `header_allowlist`:** valid header names; no `Authorization`, `Proxy-Authorization`, hop-by-hop, or `X-Gorp-*`; duplicates collapse.
@@ -320,6 +325,7 @@ Applied after YAML decode and before validation. They are re-read on every reloa
 | `GORP_HEADERS_ALLOWLIST_FILE` | `headers.allowlist_file` |
 | `GORP_TOKEN_CLOCK_SKEW` | `token.clock_skew` (Go duration string) |
 | `GORP_TOKEN_MAX_SIZE_BYTES` | `token.max_size_bytes` (positive integer) |
+| `GORP_TOKEN_MIN_RSA_BITS` | `token.min_rsa_bits` (integer, `0` or ≥ 2048) |
 
 Because validation runs after overrides, `GORP_ADMIN_LISTEN=` (empty) disables the admin listener even if the YAML sets one, and `GORP_ADMIN_LISTEN=127.0.0.1:9091` allows enabling it from the environment.
 

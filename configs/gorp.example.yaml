@@ -4,6 +4,8 @@ server:
   max_request_body_bytes: 10485760
   max_url_length: 8192
   max_in_flight: 0
+  rate_limit_per_second: 0          # 0 disables; e.g. 50 with burst 100 per direct peer IP
+  burst: 0
   request_id_header: "X-Request-Id"
   drain_delay: 2s
   shutdown_timeout: 10s
@@ -24,6 +26,7 @@ token:
   clock_skew: 30s
   max_lifetime: 0             # 0 = disabled; set e.g. 30m to cap exp-iat (requires iat)
   max_size_bytes: 12288
+  min_rsa_bits: 3072            # default 3072; set 2048 only for legacy issuer keys
   algorithms:
     - PS256
     - PS384
@@ -70,7 +73,7 @@ issuers:
       - ML-DSA-65
       - ML-DSA-87
       - EdDSA
-    refresh_interval: 5m
+    refresh_interval: 5m       # background refresh TTL; Cache-Control max-age overrides; ±15% jitter
     refresh_timeout: 5s
     max_key_age: 0             # 0 = unbounded; e.g. 24h-168h to bound revoked-key staleness
 

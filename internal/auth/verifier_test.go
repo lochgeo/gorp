@@ -21,6 +21,11 @@ import (
 
 func newHarnessWithJWKS(t *testing.T, jwks []jose.JSONWebKey, allowed []string) (*Verifier, *jwksServer) {
 	t.Helper()
+	return newHarnessWithJWKSAndOptions(t, jwks, allowed, DefaultJWKSOptions())
+}
+
+func newHarnessWithJWKSAndOptions(t *testing.T, jwks []jose.JSONWebKey, allowed []string, opts JWKSOptions) (*Verifier, *jwksServer) {
+	t.Helper()
 	server := newJWKSServer(jwks)
 	t.Cleanup(server.Close)
 	cfg := &config.Config{
@@ -29,6 +34,7 @@ func newHarnessWithJWKS(t *testing.T, jwks []jose.JSONWebKey, allowed []string) 
 		Token: config.TokenConfig{
 			ClockSkew:    config.Duration{Duration: 30 * time.Second},
 			MaxSizeBytes: 12288,
+			MinRSABits:   opts.MinRSABits,
 			Algorithms:   append([]string(nil), allowed...),
 		},
 		Issuers: []config.IssuerConfig{{
@@ -43,7 +49,7 @@ func newHarnessWithJWKS(t *testing.T, jwks []jose.JSONWebKey, allowed []string) 
 	mgr := NewJWKSManager([]IssuerSpec{{
 		Issuer:  server.URL(),
 		JWKSURL: server.URL() + "/.well-known/jwks.json",
-	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, DefaultJWKSOptions(), m)
+	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, m)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	errs := mgr.Start(ctx)
 	cancel()
@@ -369,6 +375,43 @@ func TestKeyValidation(t *testing.T) {
 		token := signToken(t, key, baseClaims(verifierIssuer(verifier)))
 		_, err = verifier.Verify(context.Background(), token)
 		requireAuthError(t, err, ReasonWeakKey)
+	})
+
+	t.Run("2048-bit RSA key floor", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, alg := range []string{"PS256", "PS384", "RS256"} {
+			joseAlg, ok := algset.ToJOSE(alg)
+			if !ok {
+				t.Fatalf("unsupported test algorithm %s", alg)
+			}
+			kid := "rsa2048-" + strings.ToLower(alg)
+			jwk := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: kid, Algorithm: alg, Use: "sig"}
+			key := &testKey{alg: alg, kid: kid, joseAlg: joseAlg, signerKey: priv, publicKey: &priv.PublicKey}
+
+			t.Run(alg+"/rejected at default 3072 floor", func(t *testing.T) {
+				verifier, server := newHarnessWithJWKS(t, []jose.JSONWebKey{jwk}, []string{alg})
+				token := signToken(t, key, baseClaims(server.URL()))
+				_, err := verifier.Verify(context.Background(), token)
+				requireAuthError(t, err, ReasonWeakKey)
+			})
+
+			t.Run(alg+"/accepted when min_rsa_bits is 2048", func(t *testing.T) {
+				opts := DefaultJWKSOptions()
+				opts.MinRSABits = 2048
+				verifier, server := newHarnessWithJWKSAndOptions(t, []jose.JSONWebKey{jwk}, []string{alg}, opts)
+				token := signToken(t, key, baseClaims(server.URL()))
+				id, err := verifier.Verify(context.Background(), token)
+				if err != nil {
+					t.Fatalf("Verify(%s) with min_rsa_bits=2048: %v", alg, err)
+				}
+				if id.Algorithm != alg || id.Subject != "lochan" {
+					t.Fatalf("unexpected identity: %+v", id)
+				}
+			})
+		}
 	})
 
 	t.Run("key algorithm mismatch rejected", func(t *testing.T) {

@@ -166,6 +166,130 @@ func TestJWKSRedirectPolicy(t *testing.T) {
 	})
 }
 
+func TestJWKSRefreshJitterAndMaxKeyAge(t *testing.T) {
+	base := 5 * time.Minute
+	span := time.Duration(int64(base) * jwksRefreshJitterPercent / 100)
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+
+	t.Run("distribution stays within +/-15% band", func(t *testing.T) {
+		var r float64
+		opts := DefaultJWKSOptions()
+		opts.TTL = base
+		opts.Jitter = func() float64 { return r }
+		cache := NewIssuerJWKS(IssuerSpec{Issuer: "issuer", JWKSURL: "http://issuer/jwks"}, nil, opts, metrics.New("test"))
+		minDelay, maxDelay := base+span, base-span
+		for i := 0; i <= 20; i++ {
+			r = float64(i) / 20
+			delay := cache.nextRefreshDeadline(now, 0).Sub(now)
+			if delay < base-span || delay > base+span {
+				t.Fatalf("r=%.2f delay=%v outside [%v, %v]", r, delay, base-span, base+span)
+			}
+			if delay < minDelay {
+				minDelay = delay
+			}
+			if delay > maxDelay {
+				maxDelay = delay
+			}
+		}
+		if minDelay != base-span || maxDelay != base+span {
+			t.Fatalf("jitter range = [%v, %v], want [%v, %v]", minDelay, maxDelay, base-span, base+span)
+		}
+	})
+
+	t.Run("cache-control max-age also jittered", func(t *testing.T) {
+		var r float64 = 0
+		opts := DefaultJWKSOptions()
+		opts.TTL = time.Hour
+		opts.Jitter = func() float64 { return r }
+		cache := NewIssuerJWKS(IssuerSpec{Issuer: "issuer", JWKSURL: "http://issuer/jwks"}, nil, opts, metrics.New("test"))
+		delay := cache.nextRefreshDeadline(now, time.Minute).Sub(now)
+		if want := time.Minute - time.Minute*time.Duration(jwksRefreshJitterPercent)/100; delay != want {
+			t.Fatalf("max-age jittered delay = %v, want %v", delay, want)
+		}
+	})
+
+	t.Run("jitter never exceeds max_key_age", func(t *testing.T) {
+		for _, maxAge := range []time.Duration{
+			base + 10*time.Second, // inside the upper half of the jitter band
+			2 * time.Minute,       // shorter than the minimum jittered interval
+		} {
+			for _, r := range []float64{0, 0.5, 1} {
+				opts := DefaultJWKSOptions()
+				opts.TTL = base
+				opts.Jitter = func() float64 { return r }
+				cache := NewIssuerJWKS(IssuerSpec{
+					Issuer: "issuer", JWKSURL: "http://issuer/jwks", MaxKeyAge: maxAge,
+				}, nil, opts, metrics.New("test"))
+				deadline := cache.nextRefreshDeadline(now, 0)
+				if deadline.Before(now) {
+					t.Fatalf("max_key_age=%v r=%.1f scheduled in the past: %v", maxAge, r, deadline)
+				}
+				if deadline.After(now.Add(maxAge)) {
+					t.Fatalf("max_key_age=%v r=%.1f deadline=%v exceeds staleness bound %v", maxAge, r, deadline, now.Add(maxAge))
+				}
+			}
+		}
+	})
+}
+
+func TestJWKSRetryBackoffJitter(t *testing.T) {
+	var r = 1.0
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits++
+		http.Error(w, "idp unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	now := time.Now().UTC()
+	opts := DefaultJWKSOptions()
+	opts.RetryInterval = 5 * time.Second
+	opts.Now = func() time.Time { return now }
+	opts.Jitter = func() float64 { return r }
+	m := metrics.New("test")
+	mgr := NewJWKSManager([]IssuerSpec{{Issuer: server.URL, JWKSURL: server.URL}},
+		&HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if errs := mgr.Start(ctx); len(errs) != 1 {
+		t.Fatalf("Start errors = %v, want 1", errs)
+	}
+	if hits != 1 {
+		t.Fatalf("hits after failed Start = %d, want 1", hits)
+	}
+	wantRetry := now.Add(5*time.Second + 750*time.Millisecond)
+	st := mgr.Status()[0]
+	if st.NextRefresh != wantRetry.UTC().Format(time.RFC3339) {
+		t.Fatalf("next_refresh after failure = %q, want %q", st.NextRefresh, wantRetry.UTC().Format(time.RFC3339))
+	}
+	if st.SecondsUntilRefresh <= 0 {
+		t.Fatalf("seconds_until_refresh after failure = %v, want positive retry countdown", st.SecondsUntilRefresh)
+	}
+
+	// Before the jittered retry deadline, MaybeRefresh must not fetch again.
+	now = now.Add(5 * time.Second)
+	if err := mgr.IssuerCache(server.URL).MaybeRefresh(ctx); err != nil {
+		t.Fatalf("MaybeRefresh before retry deadline: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("hits before retry deadline = %d, want 1", hits)
+	}
+
+	// At the deadline, retry with a new jittered backoff (minimum side).
+	r = 0
+	now = now.Add(750 * time.Millisecond)
+	if err := mgr.IssuerCache(server.URL).MaybeRefresh(ctx); err == nil {
+		t.Fatal("expected retry fetch to fail")
+	}
+	if hits != 2 {
+		t.Fatalf("hits at retry deadline = %d, want 2", hits)
+	}
+	wantRetry = now.Add(5*time.Second - 750*time.Millisecond)
+	if got := mgr.Status()[0].NextRefresh; got != wantRetry.UTC().Format(time.RFC3339) {
+		t.Fatalf("next_refresh after retry failure = %q, want %q", got, wantRetry.UTC().Format(time.RFC3339))
+	}
+}
+
 func TestJWKSMaxKeyAgeStaleness(t *testing.T) {
 	keys := allTestKeys(t)
 	var mu sync.Mutex
@@ -304,6 +428,7 @@ func TestJWKSConditionalRefreshCacheControlAndStatus(t *testing.T) {
 	opts.TTL = time.Hour // Cache-Control max-age=60s must override this.
 	opts.Cooldown = 10 * time.Second
 	opts.Now = func() time.Time { return now }
+	opts.Jitter = func() float64 { return 0.5 } // deterministic, zero offset
 	cfg := &config.Config{
 		Token: config.TokenConfig{
 			ClockSkew:    config.Duration{Duration: 30 * time.Second},
@@ -404,6 +529,7 @@ func TestJWKSCacheHitRefreshAndCooldown(t *testing.T) {
 	opts.Cooldown = 10 * time.Second
 	opts.TTL = time.Hour
 	opts.Now = func() time.Time { return now }
+	opts.Jitter = func() float64 { return 0.5 } // deterministic, zero offset
 
 	cfg := &config.Config{
 		Token: config.TokenConfig{

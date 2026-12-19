@@ -4,6 +4,8 @@ Headers are where authentication results turn into upstream identity and where e
 
 ## Default behavior (no allowlist configured)
 
+> **Production recommendation:** configure `headers.allowlist_file` (and/or per-route `header_allowlist`) so only expected client headers reach upstreams. When no allowlist file is configured, Gorp logs a `WARN` on startup and on each successful reload reminding you that non-reserved client headers are passed through upstream. Forwarding behavior itself is unchanged in this release. A future major release is intended to require either an allowlist file or an explicit pass-through opt-in (for example `headers.mode: passthrough`) instead of silently enabling pass-through; no such mode field exists today.
+
 For every request handled by a proxy route, Gorp:
 
 1. If `forward_authorization: true` on the route, remembers the incoming `Authorization` header value(s) for later restoration. It always removes `Proxy-Authorization`; it removes `Authorization` unless that route opted in.
