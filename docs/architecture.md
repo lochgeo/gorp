@@ -40,7 +40,7 @@ On reload:
 4. On success the pointer is swapped, the generation increments, the old JWKS refresher is cancelled, and the old proxy handler's idle upstream connections are closed. In-flight requests finish against the old state they started on.
 5. On failure the old state stays active, the error is logged, and `gorp_config_reloads_total{result="error"}` increments.
 
-The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest changes. On Unix, `SIGHUP` calls the same reload path. Reload rules and operational details are in [Operations](operations.md#hot-reload).
+The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest differs from the last signature recorded in shared app state. On Unix, `SIGHUP` calls the same reload path; every reload attempt (successful or failed, from any source) updates that shared signature, so a SIGHUP reload is not repeated by the next watcher tick and a failed external reload is not retried by the watcher until the watched files change again. Reload rules and operational details are in [Operations](operations.md#hot-reload).
 
 ## Request lifecycle in the proxy handler
 
