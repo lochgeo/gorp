@@ -22,6 +22,7 @@ logging:
 
 token:
   clock_skew: 30s
+  max_lifetime: 0             # 0 = disabled; set e.g. 30m to cap exp-iat (requires iat)
   max_size_bytes: 12288
   algorithms:
     - PS256

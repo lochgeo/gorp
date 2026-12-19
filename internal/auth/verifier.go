@@ -34,6 +34,7 @@ type Verifier struct {
 	metrics     *metrics.Metrics
 	policies    map[string]*issuerPolicy
 	skew        time.Duration
+	maxLifetime time.Duration
 	maxSize     int
 	now         func() time.Time
 	extraClaims map[string]string
@@ -88,6 +89,7 @@ func NewVerifier(cfg *config.Config, jwks *JWKSManager, now func() time.Time, m 
 		metrics:     m,
 		policies:    policies,
 		skew:        cfg.Token.ClockSkew.Duration,
+		maxLifetime: cfg.Token.MaxLifetime.Duration,
 		maxSize:     cfg.Token.MaxSizeBytes,
 		now:         now,
 		extraClaims: extraClaims,
@@ -189,7 +191,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, alg, ReasonBadSignature, "token signature verification failed")
 	}
 
-	identity, claimErr := parseAndValidateClaims(payloadBytes, policy.issuer, policy.audiences, v.skew, v.now(), v.extraClaims)
+	identity, claimErr := parseAndValidateClaims(payloadBytes, policy.issuer, policy.audiences, v.skew, v.maxLifetime, v.now(), v.extraClaims)
 	if claimErr != nil {
 		claimErr.Algorithm = alg
 		v.metrics.IncAuthFailure(policy.issuer, alg, claimErr.Reason)

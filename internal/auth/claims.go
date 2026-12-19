@@ -24,6 +24,7 @@ const (
 	ReasonExpired              = "expired"
 	ReasonNotYetValid          = "not_yet_valid"
 	ReasonWrongAudience        = "wrong_audience"
+	ReasonTokenTooLongLived    = "token_too_long_lived"
 	ReasonInvalidClaims        = "invalid_claims"
 	ReasonInsufficientScope    = "insufficient_scope"
 	ReasonIssuerNotAllowed     = "issuer_not_allowed"
@@ -96,7 +97,7 @@ type rawClaims struct {
 	Authorized string          `json:"azp"`
 }
 
-func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudiences map[string]struct{}, skew time.Duration, now time.Time, extraClaims map[string]string) (*Identity, *AuthError) {
+func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudiences map[string]struct{}, skew, maxLifetime time.Duration, now time.Time, extraClaims map[string]string) (*Identity, *AuthError) {
 	var raw rawClaims
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return nil, authError(ReasonInvalidClaims, "token payload is not valid JSON claims")
@@ -126,13 +127,24 @@ func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudien
 			return nil, authError(ReasonNotYetValid, "token is not yet valid")
 		}
 	}
-	if raw.IssuedAt != nil {
+	var issuedAt time.Time
+	hasIssuedAt := raw.IssuedAt != nil
+	if hasIssuedAt {
 		iat, ok := numericDate(*raw.IssuedAt)
 		if !ok {
 			return nil, authError(ReasonInvalidClaims, "token issued-at is invalid")
 		}
 		if now.Add(skew).Before(iat) {
 			return nil, authError(ReasonNotYetValid, "token issued-at is in the future")
+		}
+		issuedAt = iat
+	}
+	if maxLifetime > 0 {
+		if !hasIssuedAt {
+			return nil, authError(ReasonInvalidClaims, "token issued-at is required when max_lifetime is configured")
+		}
+		if exp.Sub(issuedAt) > maxLifetime+skew {
+			return nil, authError(ReasonTokenTooLongLived, "token lifetime exceeds the configured maximum")
 		}
 	}
 
