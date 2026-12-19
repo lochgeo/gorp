@@ -573,9 +573,14 @@ func (c *IssuerJWKS) MaybeRefresh(ctx context.Context) error {
 	return c.refreshLocked(ctx)
 }
 
-// refreshOnUnknownKid refreshes the cache if the cooldown has elapsed.
+// refreshOnUnknownKid refreshes the cache if the cooldown has elapsed. It
+// never waits behind an in-flight refresh: concurrent unknown-kid lookups fail
+// fast with ErrUnknownKey and the next request can retry once the refresh
+// completes.
 func (c *IssuerJWKS) refreshOnUnknownKid(ctx context.Context) error {
-	c.refreshMu.Lock()
+	if !c.refreshMu.TryLock() {
+		return ErrUnknownKey
+	}
 	defer c.refreshMu.Unlock()
 
 	c.mu.RLock()
