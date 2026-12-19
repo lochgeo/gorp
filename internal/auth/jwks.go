@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -639,6 +640,19 @@ func (c *IssuerJWKS) Lookup(ctx context.Context, kid string) (PreparedKey, error
 		return PreparedKey{}, ErrUnknownKey
 	}
 	return key, nil
+}
+
+// PreparedKeys returns a snapshot of the prepared keys cached for this issuer,
+// sorted by key ID.
+func (c *IssuerJWKS) PreparedKeys() []PreparedKey {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	keys := make([]PreparedKey, 0, len(c.keys))
+	for _, key := range c.keys {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].JWK.KeyID < keys[j].JWK.KeyID })
+	return keys
 }
 
 // Status returns a diagnostic snapshot of the cache.

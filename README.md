@@ -58,8 +58,11 @@ Releases are tagged `vX.Y.Z` on `main`; `.github/workflows/release.yml` builds s
 ```sh
 gorp --config /path/to/config.yaml
 gorp --config /path/to/config.yaml --check-config
+gorp --config /path/to/config.yaml --check-config-deep
 gorp --version
 ```
+
+`--check-config` validates YAML, semantic rules, and the allowlist offline. `--check-config-deep` additionally fetches every issuer's JWKS (bounded by per-issuer `refresh_timeout` and a 10s wall clock), requires at least one usable key per issuer for its configured algorithms and the RSA floor, and constructs the verifier and proxy handler without binding listeners; use it for deploy gating.
 
 See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/headers.allowlist.example.yaml`](configs/headers.allowlist.example.yaml) for a complete example.
 

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -119,6 +120,7 @@ func main() {
 func run() error {
 	configPath := flag.String("config", "", "path to YAML configuration file")
 	checkConfig := flag.Bool("check-config", false, "validate configuration and exit")
+	checkConfigDeep := flag.Bool("check-config-deep", false, "deep-validate configuration: fetch JWKS, validate keys, build runtime state, and exit without binding listeners")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -129,6 +131,9 @@ func run() error {
 	if *configPath == "" {
 		return fmt.Errorf("--config is required")
 	}
+	if *checkConfig && *checkConfigDeep {
+		return fmt.Errorf("use either --check-config or --check-config-deep, not both")
+	}
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
@@ -136,6 +141,9 @@ func run() error {
 	if *checkConfig {
 		fmt.Printf("configuration OK: %s\n", *configPath)
 		return nil
+	}
+	if *checkConfigDeep {
+		return deepCheckConfig(os.Stdout, *configPath, cfg)
 	}
 
 	logger, err := newLogger(os.Stdout, cfg.Logging.Level)
@@ -276,6 +284,32 @@ func run() error {
 	}
 	logger.Info("gorp stopped")
 	return shutdownErr
+}
+
+// deepCheckConfig runs the deep configuration check, prints per-issuer results
+// to w, and returns an error if any issuer or runtime-state check fails.
+func deepCheckConfig(w io.Writer, configPath string, cfg *config.Config) error {
+	m := metrics.New(version)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	result, err := app.DeepCheck(cfg, version, commit, buildDate, logger, m)
+	if result != nil {
+		for _, ic := range result.Issuers {
+			if ic.OK {
+				fmt.Fprintf(w, "issuer %s: OK (%d usable key(s) of %d", ic.Issuer, ic.UsableKeyCount, ic.KeyCount)
+				if len(ic.UsableKids) > 0 {
+					fmt.Fprintf(w, ": %s", strings.Join(ic.UsableKids, ", "))
+				}
+				fmt.Fprintln(w, ")")
+			} else {
+				fmt.Fprintf(w, "issuer %s: FAILED: %s\n", ic.Issuer, ic.Error)
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "deep configuration OK: %s\n", configPath)
+	return nil
 }
 
 // newLogger builds the structured JSON slog logger at the configured level.

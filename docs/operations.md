@@ -7,12 +7,14 @@ This page covers running Gorp day to day: startup and shutdown, health and readi
 Gorp is a single stateless process. It holds configuration, JWKS caches, route transports, and counters in memory. Multiple replicas share nothing and can sit behind a normal load balancer.
 
 ```text
-gorp --config /etc/gorp/gorp.yaml              # run
-gorp --config /etc/gorp/gorp.yaml --check-config  # validate and exit 0/1
-gorp --version                                 # print version, commit, build date
+gorp --config /etc/gorp/gorp.yaml                   # run
+gorp --config /etc/gorp/gorp.yaml --check-config       # offline validate and exit 0/1
+gorp --config /etc/gorp/gorp.yaml --check-config-deep  # validate + JWKS fetch + runtime build, exit 0/1
+gorp --version                                      # print version, commit, build date
 ```
 
-- `--config` is required for running and `--check-config`.
+- `--config` is required for running, `--check-config`, and `--check-config-deep`.
+- `--check-config` is offline: YAML parsing, defaults, environment overrides, semantic validation, and allowlist loading only. `--check-config-deep` runs the same validation and then performs the startup build without binding listeners or starting background loops: it fetches every issuer's JWKS (per-issuer `refresh_timeout`, overall 10s cap), requires at least one usable key per issuer for its configured algorithms/RSA floor, constructs the verifier and proxy handler, prints per-issuer `OK`/`FAILED` lines, and exits non-zero on any failure. Use it as a deploy/CI gate where the IdP is reachable; the two flags cannot be combined.
 - Exit code is `0` on normal shutdown/validation and `1` on startup/config/serve failure or validation failure.
 - Startup logs are structured JSON on stdout; fatal startup errors are printed to stderr before exit.
 - Listener bind errors are synchronous: if any configured listener (`server.listen`, `metrics.listen`, `admin.listen`) cannot bind, startup fails before serving.
@@ -294,7 +296,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 - **Admin and metrics exposure:** neither has authentication. Bind admin to `127.0.0.1` (or a management port protected by NetworkPolicy); restrict metrics scraping to Prometheus/management networks.
 - **Header trust boundaries:** upstreams must accept identity headers only from Gorp. Avoid exposing upstreams via other paths that bypass Gorp.
 - **Key rotation runbook:** publish new key with old keys → switch issuer signing → observe `/admin/jwks` for new `kid` and `last_success` → wait token lifetime + skew → remove old key. See [Authentication](authentication.md#jwks-behavior-and-rotation).
-- **Reload runbook:** validate the edited config with `gorp --check-config` in CI/init → apply file atomically (write temp + rename or ConfigMap rollout) → check `/admin/status` generation increment and `gorp_config_reloads_total{result="error"}` → if failed, inspect `last_reload_error` and logs; old config is still serving.
+- **Reload runbook:** validate the edited config with `gorp --check-config` in CI/init (or `gorp --check-config-deep` in deploy gates that can reach the IdP) → apply file atomically (write temp + rename or ConfigMap rollout) → check `/admin/status` generation increment and `gorp_config_reloads_total{result="error"}` → if failed, inspect `last_reload_error` and logs; old config is still serving.
 - **pprof:** keep disabled by default. If enabled for an incident, use loopback port-forward, capture short profiles, then disable via restart (it is immutable on reload).
 - **Version and build identity:** inject version via `-ldflags "-X main.version=... -X main.commit=... -X main.buildDate=..."`; verify `/admin/status` and `gorp_build_info`.
 - **Config management:** keep `gorp.yaml` and allowlists in version control, review changes like code, and run `--check-config` in CI for every proposed config.
