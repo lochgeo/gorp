@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -57,6 +58,7 @@ type upstreamEcho struct {
 	Path     string      `json:"path"`
 	RawQuery string      `json:"query"`
 	Name     string      `json:"name"`
+	Host     string      `json:"host"`
 	Headers  http.Header `json:"headers"`
 }
 
@@ -76,6 +78,7 @@ func newEchoUpstream(name string) *echoUpstream {
 			Path:     r.URL.Path,
 			RawQuery: r.URL.RawQuery,
 			Name:     name,
+			Host:     r.Host,
 			Headers:  r.Header.Clone(),
 		})
 	}))
@@ -885,6 +888,58 @@ func TestIPRateLimiterBoundedMapAndSweep(t *testing.T) {
 	l.allow("203.0.113.1")
 	if len(l.entries) != 1 {
 		t.Fatalf("entries after sweep = %d, want 1", len(l.entries))
+	}
+}
+
+func TestPreserveHostOption(t *testing.T) {
+	a := newEchoUpstream("a")
+	defer a.Close()
+	b := newEchoUpstream("b")
+	defer b.Close()
+	ua, err := url.Parse(a.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ub, err := url.Parse(b.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{
+			{Path: "/single-default", Upstream: a.server.URL, Auth: boolPtr(false)},
+			{Path: "/single-rewrite", Upstream: a.server.URL, Auth: boolPtr(false), PreserveHost: boolPtr(false)},
+			{Path: "/multi-default", Upstreams: []string{a.server.URL, b.server.URL}, Auth: boolPtr(false)},
+			{Path: "/multi-rewrite", Upstreams: []string{a.server.URL, b.server.URL}, Auth: boolPtr(false), PreserveHost: boolPtr(false)},
+		},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	send := func(path string) upstreamEcho {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "client.example.test"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var echo upstreamEcho
+		if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+			t.Fatal(err)
+		}
+		return echo
+	}
+
+	if echo := send("/single-default/echo"); echo.Host != "client.example.test" {
+		t.Fatalf("single default Host=%q, want client.example.test", echo.Host)
+	}
+	if echo := send("/single-rewrite/echo"); echo.Host != ua.Host {
+		t.Fatalf("single rewrite Host=%q, want %q", echo.Host, ua.Host)
+	}
+	if echo := send("/multi-default/echo"); echo.Host != "client.example.test" {
+		t.Fatalf("multi default Host=%q, want client.example.test", echo.Host)
+	}
+	if echo := send("/multi-rewrite/echo"); echo.Host != ua.Host && echo.Host != ub.Host {
+		t.Fatalf("multi rewrite Host=%q, want %q or %q", echo.Host, ua.Host, ub.Host)
 	}
 }
 

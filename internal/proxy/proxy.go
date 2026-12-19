@@ -223,11 +223,15 @@ func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger 
 			Transport:  transport,
 			BufferPool: bufferPool,
 		}
+		preserveHost := rc.PreservesHost()
 		if fast := transport.fastTarget; fast != nil {
 			target := fast.url
 			rp.Director = func(req *http.Request) {
 				req.URL.Scheme = target.Scheme
 				req.URL.Host = target.Host
+				if !preserveHost {
+					req.Host = target.Host
+				}
 			}
 		} else {
 			rp.Director = func(req *http.Request) {
@@ -829,14 +833,15 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 // routeTransport load-balances across route upstreams with passive health
 // tracking and bounded retries for bodyless idempotent requests.
 type routeTransport struct {
-	routePath  string
-	targets    []*upstreamTarget
-	rr         atomic.Uint64
-	base       *http.Transport
-	retries    int
-	cooldown   time.Duration
-	metrics    *metrics.RouteMetrics
-	fastTarget *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
+	routePath    string
+	targets      []*upstreamTarget
+	rr           atomic.Uint64
+	base         *http.Transport
+	retries      int
+	cooldown     time.Duration
+	metrics      *metrics.RouteMetrics
+	preserveHost bool
+	fastTarget   *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
 }
 
 type upstreamTarget struct {
@@ -897,12 +902,13 @@ func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.Route
 		retries = maxRetries
 	}
 	rt := &routeTransport{
-		routePath: routePath,
-		targets:   targets,
-		base:      base,
-		retries:   retries,
-		cooldown:  cooldown,
-		metrics:   m,
+		routePath:    routePath,
+		targets:      targets,
+		base:         base,
+		retries:      retries,
+		cooldown:     cooldown,
+		metrics:      m,
+		preserveHost: rc.PreservesHost(),
 	}
 	if len(targets) == 1 && retries == 0 && (targets[0].url.Path == "" || targets[0].url.Path == "/") && targets[0].url.RawQuery == "" {
 		rt.fastTarget = targets[0]
@@ -947,7 +953,7 @@ func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		target := t.pickTarget(time.Now())
-		outreq := rewriteTarget(req, target.url)
+		outreq := rewriteTarget(req, target.url, t.preserveHost)
 		start := time.Now()
 		resp, err := t.base.RoundTrip(outreq)
 		t.metrics.ObserveUpstream(time.Since(start))
@@ -977,9 +983,12 @@ func canRetryRequest(req *http.Request) bool {
 	return req.Body == nil || req.Body == http.NoBody
 }
 
-func rewriteTarget(req *http.Request, target *url.URL) *http.Request {
+func rewriteTarget(req *http.Request, target *url.URL, preserveHost bool) *http.Request {
 	out := new(http.Request)
 	*out = *req
+	if !preserveHost {
+		out.Host = target.Host
+	}
 	u := *req.URL
 	u.Scheme = target.Scheme
 	u.Host = target.Host

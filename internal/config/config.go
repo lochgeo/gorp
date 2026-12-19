@@ -113,6 +113,7 @@ type RouteConfig struct {
 	Upstreams            []string `yaml:"upstreams"`
 	Auth                 *bool    `yaml:"auth"`
 	ForwardAuthorization bool     `yaml:"forward_authorization"`
+	PreserveHost         *bool    `yaml:"preserve_host"`
 	RequiredScopes       []string `yaml:"required_scopes"`
 	AllowedIssuers       []string `yaml:"allowed_issuers"`
 	AllowedAudiences     []string `yaml:"allowed_audiences"`
@@ -155,6 +156,12 @@ type ResponseHeadersConfig struct {
 // RequiresAuth reports whether the route requires a verified token. Defaults to true.
 func (r RouteConfig) RequiresAuth() bool {
 	return r.Auth == nil || *r.Auth
+}
+
+// PreservesHost reports whether the incoming Host header is forwarded to the
+// upstream. Defaults to true for compatibility with host-based routing.
+func (r RouteConfig) PreservesHost() bool {
+	return r.PreserveHost == nil || *r.PreserveHost
 }
 
 // EffectiveUpstreams returns the configured upstream URLs for a route.

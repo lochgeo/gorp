@@ -462,6 +462,28 @@ func TestForwardAuthorizationConfig(t *testing.T) {
 	}
 }
 
+func TestPreserveHostConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, r := range cfg.Routes {
+		if !r.PreservesHost() {
+			t.Fatalf("route %q should default preserve_host=true", r.Path)
+		}
+	}
+	content := strings.Replace(validYAML,
+		"  - path: \"/\"\n    upstream: \"http://localhost:9002\"",
+		"  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    preserve_host: false", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load with preserve_host false: %v", err)
+	}
+	if cfg.Routes[1].PreservesHost() {
+		t.Fatal("preserve_host: false was not parsed")
+	}
+}
+
 func TestRateLimitConfig(t *testing.T) {
 	cfg, err := Load(writeTempConfig(t, validYAML))
 	if err != nil {
