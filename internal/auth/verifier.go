@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -202,15 +203,18 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	return identity, nil
 }
 
-func validateKeyForAlg(alg string, key any) *AuthError {
+func validateKeyForAlg(alg string, key any, minRSABits int) *AuthError {
+	if minRSABits <= 0 {
+		minRSABits = config.DefaultMinRSABits
+	}
 	switch alg {
 	case "PS256", "PS384", "RS256":
 		pub, ok := key.(*rsa.PublicKey)
 		if !ok || pub == nil {
 			return authError(ReasonInvalidToken, "key type does not match algorithm")
 		}
-		if pub.N == nil || pub.N.BitLen() < 2048 {
-			return authError(ReasonWeakKey, "RSA key is weaker than 2048 bits")
+		if pub.N == nil || pub.N.BitLen() < minRSABits {
+			return authError(ReasonWeakKey, fmt.Sprintf("RSA key is weaker than %d bits", minRSABits))
 		}
 	case "ES256":
 		pub, ok := key.(*ecdsa.PublicKey)

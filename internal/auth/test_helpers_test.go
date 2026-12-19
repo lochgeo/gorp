@@ -75,7 +75,7 @@ func generateTestKeys() (map[string]*testKey, error) {
 		return nil
 	}
 	for _, alg := range []string{"PS256", "PS384", "RS256"} {
-		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		priv, err := rsa.GenerateKey(rand.Reader, config.DefaultMinRSABits)
 		if err != nil {
 			return nil, err
 		}

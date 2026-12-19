@@ -24,6 +24,7 @@ token:
   clock_skew: 30s
   max_lifetime: 0             # 0 = disabled; set e.g. 30m to cap exp-iat (requires iat)
   max_size_bytes: 12288
+  min_rsa_bits: 3072            # default 3072; set 2048 only for legacy issuer keys
   algorithms:
     - PS256
     - PS384

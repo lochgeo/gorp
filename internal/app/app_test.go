@@ -36,8 +36,13 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvWithRSA(t, 3072)
+}
+
+func newTestEnvWithRSA(t *testing.T, rsaBits int) *testEnv {
+	t.Helper()
 	dir := t.TempDir()
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	priv, err := rsa.GenerateKey(rand.Reader, rsaBits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +272,61 @@ func TestAppReloadDrainAdminAndProxy(t *testing.T) {
 	a.BeginDrain()
 	if code, reason := a.Ready(); code != http.StatusServiceUnavailable || reason != "draining" {
 		t.Fatalf("draining ready: %d %s", code, reason)
+	}
+}
+
+func TestReloadAppliesMinRSABits(t *testing.T) {
+	env := newTestEnvWithRSA(t, 2048)
+	allowConfig := strings.Replace(
+		env.configYAML("v1", time.Second),
+		"  algorithms: [PS256]\nheaders:",
+		"  min_rsa_bits: 2048\n  algorithms: [PS256]\nheaders:", 1)
+	if err := os.WriteFile(env.configPath, []byte(allowConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	token := env.token(t)
+	request := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://gorp.test/hello", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		a.State().Proxy.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := request(); rec.Code != http.StatusOK {
+		t.Fatalf("initial min_rsa_bits=2048 request status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Reload without min_rsa_bits restores the default 3072-bit floor.
+	env.writeConfig(t, "v2", time.Second)
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if got := a.State().Config.Token.EffectiveMinRSABits(); got != 3072 {
+		t.Fatalf("reloaded effective min_rsa_bits = %d, want 3072", got)
+	}
+	rec := request()
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"weak_key"`) {
+		t.Fatalf("reloaded default floor request status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Reload with an explicit 2048 floor accepts the key again.
+	allowConfig = strings.Replace(
+		env.configYAML("v3", time.Second),
+		"  algorithms: [PS256]\nheaders:",
+		"  min_rsa_bits: 2048\n  algorithms: [PS256]\nheaders:", 1)
+	if err := os.WriteFile(env.configPath, []byte(allowConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload explicit 2048: %v", err)
+	}
+	if rec := request(); rec.Code != http.StatusOK {
+		t.Fatalf("reloaded min_rsa_bits=2048 request status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
