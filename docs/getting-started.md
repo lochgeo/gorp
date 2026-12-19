@@ -209,16 +209,20 @@ The full failure matrix, including key-type and policy failures, is in [Authenti
 
 ## 6. Try it locally with the lab
 
-If you are in the Gorp development workspace, the companion `gorp-lab/` directory (outside this repository) provides a local issuer, echo server, token generator, and load generator.
+The companion repository [`gorp-lab`](https://github.com/lochgeo/gorp-lab) (separate from this repository) provides a local issuer, echo server, token generator, load generator, and one-command e2e/benchmark workflow. Clone it next to Gorp and use its Makefile:
 
 ```sh
-# from the workspace root
-make keys
-make lab-up
-make e2e
+git clone https://github.com/lochgeo/gorp.git
+git clone https://github.com/lochgeo/gorp-lab.git
+cd gorp-lab
+
+make lab-up      # builds sibling ../gorp automatically (or set GORP_BIN=/path/to/gorp)
+make e2e         # 52-check end-to-end matrix
+make benchmark   # results/benchmark.csv
+make lab-down
 ```
 
-Manual request through the lab:
+Manual request through the lab (from the parent directory containing both clones):
 
 ```sh
 TOKEN=$(cd gorp-lab && go run ./token-gen --alg ML-DSA-65 --tenant-id acme)

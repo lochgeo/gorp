@@ -199,7 +199,7 @@ Route policy checks happen **after** full token verification, so a valid token f
 
 ## Testing tokens and negative cases
 
-The companion lab (`gorp-lab/token-gen`) generates valid and deliberately invalid tokens for local verification. Common commands:
+The companion lab repository ([`lochgeo/gorp-lab`](https://github.com/lochgeo/gorp-lab), `token-gen`) generates valid and deliberately invalid tokens for local verification. Clone it next to Gorp (`make lab-up` in `gorp-lab` builds `../gorp` automatically). Common commands:
 
 ```sh
 # Valid ML-DSA-65 token with default issuer/audience/scope

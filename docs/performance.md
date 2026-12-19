@@ -18,7 +18,7 @@ Algorithm choice is the largest controllable CPU factor: ML-DSA signatures are l
 The measurements on this page were taken on:
 
 - Windows development laptop, AMD Ryzen 5 4600H (6 cores / 12 logical processors), Go 1.27.5
-- `gorp` proxy + `gorp-lab` resource server + `gorp-lab` load generator on the same machine over loopback
+- `gorp` proxy + [`gorp-lab`](https://github.com/lochgeo/gorp-lab) resource server + `gorp-lab` load generator on the same machine over loopback
 - Plain HTTP (no TLS), synthetic small claims, pre-generated token pools (tokens are **not** signed per request)
 - Latest code includes all 13 operational enhancements (metrics, request IDs, allowlists, admin, etc.)
 
@@ -26,7 +26,7 @@ Because all three processes share CPU, these numbers are conservative relative t
 
 ## End-to-end benchmark: 1,000 RPS, 5s per scenario
 
-From `make benchmark` (`gorp-lab/results/benchmark.csv`), with 100 concurrent requests unless noted. Every scenario completed with **0 errors**.
+From `make benchmark` (`results/benchmark.csv` in the `gorp-lab` repository), with 100 concurrent requests unless noted. Every scenario completed with **0 errors**.
 
 | Scenario | Algorithm | RPS | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---:|---:|---:|---:|
@@ -154,9 +154,12 @@ Use `server.max_in_flight` and `routes[].max_in_flight` to keep queues bounded w
 
 ## Benchmark methodology
 
-The lab is intentionally separate from this repository (`gorp-lab/` in the development workspace):
+The lab is intentionally a separate repository: [`https://github.com/lochgeo/gorp-lab`](https://github.com/lochgeo/gorp-lab). Clone the two repositories side by side; `make lab-up` in `gorp-lab` builds Gorp from the sibling `../gorp` checkout (or set `GORP_BIN=/path/to/gorp`):
 
 ```sh
+git clone https://github.com/lochgeo/gorp.git
+git clone https://github.com/lochgeo/gorp-lab.git
+cd gorp-lab
 make lab-up
 make benchmark                     # default: 1000 RPS, 5s, concurrency 100/500/1000
 make load-rsa RATE=2000 DURATION=10s CONCURRENCY=200

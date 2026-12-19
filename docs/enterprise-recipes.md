@@ -37,7 +37,7 @@ These assumptions appear in every recipe and are worth agreeing on with your pla
 3. Run `gorp --config <file> --check-config`.
 4. Start one non-production replica, check `/health/ready` and `/admin/jwks`.
 5. Exercise at least: valid token, missing token, expired token, wrong audience, missing scope, spoofed identity header, disallowed client header, allowed client header, and an upstream outage.
-6. Load test with `gorp-lab` loadgen or an in-cluster generator, then tune limits/timeouts using [Performance and sizing](performance.md).
+6. Load test with the [`gorp-lab`](https://github.com/lochgeo/gorp-lab) loadgen or an in-cluster generator, then tune limits/timeouts using [Performance and sizing](performance.md).
 
 ## Shared verification matrix
 

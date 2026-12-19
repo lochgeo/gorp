@@ -73,4 +73,14 @@ Gorp deliberately stays small and keeps the request path predictable:
 - Relative `headers.allowlist_file` paths are resolved relative to the **main configuration file's directory**, not the process working directory.
 - Durations use Go duration syntax: `250ms`, `30s`, `5m`, `1h30m`.
 - Example tokens and curl commands assume bash-style shell variables such as `$TOKEN`.
-- The companion development workspace (`gorp-lab/`, not part of this repository) provides a local JWKS server, resource echo server, token generator, and load generator for trying the examples hands-on.
+- The companion repository [`lochgeo/gorp-lab`](https://github.com/lochgeo/gorp-lab) (not part of this repository) provides a local JWKS server, resource echo server, token generator, load generator, and one-command e2e/benchmark workflow for trying the examples hands-on:
+
+  ```sh
+  git clone https://github.com/lochgeo/gorp.git
+  git clone https://github.com/lochgeo/gorp-lab.git
+  cd gorp-lab
+  make lab-up
+  make e2e
+  make benchmark
+  make lab-down
+  ```

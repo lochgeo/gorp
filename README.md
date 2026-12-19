@@ -200,4 +200,14 @@ Route matching is longest prefix. Multiple upstreams are selected round-robin, s
 
 See [`deployments/kubernetes/README.md`](deployments/kubernetes/README.md) and [`deployments/kubernetes/gorp.yaml`](deployments/kubernetes/gorp.yaml) for a reference Deployment with startup/readiness probes, drain handling, resource requests/limits, PDB, and spread/anti-affinity.
 
-Local development services (JWKS server, resource server, token generator, load generator) live in the sibling `gorp-lab/` directory in the workspace and are not part of this repository.
+Local development services (JWKS server, resource server, token generator, load generator, e2e and benchmark scripts) live in the separate companion repository [`lochgeo/gorp-lab`](https://github.com/lochgeo/gorp-lab) and are not part of this repository:
+
+```sh
+git clone https://github.com/lochgeo/gorp.git
+git clone https://github.com/lochgeo/gorp-lab.git
+cd gorp-lab
+make lab-up      # builds sibling ../gorp automatically
+make e2e
+make benchmark
+make lab-down
+```
