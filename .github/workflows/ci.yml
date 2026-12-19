@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: true
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector
+        run: go test -race ./...
+      - name: Fuzz smoke
+        run: go test -run '^$' -fuzz FuzzVerifierVerify -fuzztime=5s ./internal/auth
+      - name: Benchmarks smoke
+        run: go test -run '^$' -bench . -benchtime=100ms -benchmem ./internal/auth ./internal/proxy
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -trimpath -o gorp ./cmd/gorp

@@ -26,6 +26,12 @@ profile.cov
 go.work
 go.work.sum
 
+# Local build output
+/bin/
+
+# MkDocs build output
+/site/
+
 # env file
 .env
 

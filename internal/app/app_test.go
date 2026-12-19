@@ -1,0 +1,341 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/lochgeo/gorp/internal/metrics"
+)
+
+type testEnv struct {
+	dir          string
+	configPath   string
+	allowlist    string
+	jwksServer   *httptest.Server
+	upstream     *httptest.Server
+	issuerURL    string
+	upstreamHits atomic.Int32
+	priv         *rsa.PrivateKey
+	kid          string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "kid-1"
+	jwk := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: kid, Algorithm: "PS256", Use: "sig"}
+	env := &testEnv{dir: dir, priv: priv, kid: kid}
+	env.jwksServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
+	}))
+	t.Cleanup(env.jwksServer.Close)
+	env.issuerURL = env.jwksServer.URL
+	env.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		env.upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(env.upstream.Close)
+	env.allowlist = filepath.Join(dir, "allowlist.yaml")
+	env.configPath = filepath.Join(dir, "gorp.yaml")
+	env.writeAllowlist(t, "- X-Request-Id\n")
+	env.writeConfig(t, "v1", 1*time.Second)
+	return env
+}
+
+func (e *testEnv) writeAllowlist(t *testing.T, content string) {
+	t.Helper()
+	if err := os.WriteFile(e.allowlist, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *testEnv) configYAML(version string, refreshInterval time.Duration) string {
+	return fmt.Sprintf(`server:
+  listen: "127.0.0.1:18080"
+  drain_delay: 0s
+  shutdown_timeout: 2s
+metrics:
+  listen: "127.0.0.1:19090"
+admin:
+  listen: "127.0.0.1:19091"
+  pprof_enabled: false
+logging:
+  access_log_sample_rate: 0
+token:
+  clock_skew: 30s
+  max_size_bytes: 12288
+  algorithms: [PS256]
+headers:
+  allowlist_file: "allowlist.yaml"
+  response_headers:
+    set:
+      X-Config-Version: %q
+issuers:
+  - issuer: %q
+    jwks_url: %q
+    audiences: [resource-api]
+    algorithms: [PS256]
+    refresh_interval: %s
+    refresh_timeout: 2s
+routes:
+  - path: "/"
+    upstream: %q
+    auth: true
+    retries: 1
+`, version, e.issuerURL, e.jwksServer.URL, refreshInterval, e.upstream.URL)
+}
+
+func (e *testEnv) writeConfig(t *testing.T, version string, refreshInterval time.Duration) {
+	t.Helper()
+	if err := os.WriteFile(e.configPath, []byte(e.configYAML(version, refreshInterval)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *testEnv) token(t *testing.T) string {
+	t.Helper()
+	now := time.Now().UTC()
+	claims, err := json.Marshal(map[string]any{
+		"iss": e.issuerURL, "sub": "lochan", "aud": "resource-api",
+		"exp": now.Add(10 * time.Minute).Unix(), "nbf": now.Add(-time.Minute).Unix(),
+		"iat": now.Unix(), "scope": []string{"read"}, "client_id": "test-client",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := (&jose.SignerOptions{}).WithType("JWT").WithHeader(jose.HeaderKey("kid"), e.kid)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.PS256, Key: e.priv}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := signer.Sign(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, err := jws.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return compact
+}
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestAppReloadDrainAdminAndProxy(t *testing.T) {
+	env := newTestEnv(t)
+	m := metrics.New("testver")
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), m)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if st := a.State(); st.Generation != 1 || len(st.Config.Routes) != 1 {
+		t.Fatalf("unexpected initial state: %+v", st)
+	}
+	if code, reason := a.Ready(); code != http.StatusOK || reason != "ready" {
+		t.Fatalf("initial ready: %d %s", code, reason)
+	}
+
+	// Proxy request via state; response hygiene version should be v1.
+	token := env.token(t)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://gorp.test/hello", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	a.State().Proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Config-Version") != "v1" {
+		t.Fatalf("initial proxy response: code=%d version=%q body=%s", rec.Code, rec.Header().Get("X-Config-Version"), rec.Body.String())
+	}
+
+	// Admin endpoints.
+	admin := a.AdminMux()
+	rec = httptest.NewRecorder()
+	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin status code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var status map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status["generation"].(float64) != 1 || status["version"] != "testver" || status["jwks_ready"] != true {
+		t.Fatalf("unexpected admin status: %v", status)
+	}
+	rec = httptest.NewRecorder()
+	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/jwks", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), env.issuerURL) || !strings.Contains(rec.Body.String(), env.kid) {
+		t.Fatalf("admin jwks code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/status", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("admin POST status=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("pprof should be disabled, status=%d", rec.Code)
+	}
+
+	// Reload with a changed response header.
+	env.writeConfig(t, "v2", 2*time.Second)
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if st := a.State(); st.Generation != 2 || st.Config.Headers.ResponseHeaders.Set["X-Config-Version"] != "v2" {
+		t.Fatalf("reload did not apply new config: gen=%d set=%v", st.Generation, st.Config.Headers.ResponseHeaders.Set)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://gorp.test/hello", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	a.State().Proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Config-Version") != "v2" {
+		t.Fatalf("reloaded proxy response: code=%d version=%q", rec.Code, rec.Header().Get("X-Config-Version"))
+	}
+
+	// Invalid reload keeps old state.
+	if err := os.WriteFile(env.configPath, []byte("not: [valid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err == nil {
+		t.Fatal("expected invalid reload error")
+	}
+	if st := a.State(); st.Generation != 2 {
+		t.Fatalf("failed reload changed generation to %d", st.Generation)
+	}
+	// Listener change is rejected.
+	bad := strings.Replace(env.configYAML("v3", 2*time.Second), `listen: "127.0.0.1:18080"`, `listen: "127.0.0.1:18081"`, 1)
+	if err := os.WriteFile(env.configPath, []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err == nil || !strings.Contains(err.Error(), "listeners") {
+		t.Fatalf("expected listener reload error, got %v", err)
+	}
+	if a.State().Generation != 2 {
+		t.Fatalf("listener reload changed generation")
+	}
+
+	// Metrics include reload counts, generation, JWKS gauges, age.
+	metricsRec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := metricsRec.Body.String()
+	for _, want := range []string{
+		`gorp_config_generation 2`,
+		`gorp_config_reloads_total{result="success"} 1`,
+		`gorp_config_reloads_total{result="error"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q\n%s", want, body)
+		}
+	}
+	a.ObserveJWKSMetrics()
+	metricsRec = httptest.NewRecorder()
+	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body = metricsRec.Body.String()
+	for _, want := range []string{
+		`gorp_jwks_cached_keys{issuer="` + env.issuerURL + `"} 1`,
+		`gorp_jwks_age_seconds{issuer="` + env.issuerURL + `"}`,
+		`gorp_jwks_last_success_timestamp_seconds{issuer="` + env.issuerURL + `"}`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("JWKS metrics missing %q\n%s", want, body)
+		}
+	}
+
+	// Drain flips readiness.
+	a.BeginDrain()
+	if code, reason := a.Ready(); code != http.StatusServiceUnavailable || reason != "draining" {
+		t.Fatalf("draining ready: %d %s", code, reason)
+	}
+}
+
+func TestAppWatchConfigAndAllowlist(t *testing.T) {
+	env := newTestEnv(t)
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.watchInterval = 30 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		a.WatchConfig(ctx)
+		close(done)
+	}()
+
+	env.writeConfig(t, "v2", 2*time.Second)
+	waitForGeneration(t, a, 2)
+	if a.State().Config.Headers.ResponseHeaders.Set["X-Config-Version"] != "v2" {
+		t.Fatalf("watcher did not reload config")
+	}
+
+	// Changing only the allowlist file must trigger reload too.
+	env.writeAllowlist(t, "- X-Request-Id\n- X-Added-Later\n")
+	waitForGeneration(t, a, 3)
+	found := false
+	for _, name := range a.State().Config.HeaderAllowlist {
+		if name == "X-Added-Later" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("allowlist change not picked up: %v", a.State().Config.HeaderAllowlist)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not stop")
+	}
+}
+
+func waitForGeneration(t *testing.T, a *App, want uint64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if a.State().Generation == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for generation %d (have %d)", want, a.State().Generation)
+}
+
+func TestAppPprofEnabled(t *testing.T) {
+	env := newTestEnv(t)
+	cfg := strings.Replace(env.configYAML("v1", time.Minute), "pprof_enabled: false", "pprof_enabled: true", 1)
+	if err := os.WriteFile(env.configPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(env.configPath, "testver", "c", "d", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	a.AdminMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pprof enabled status=%d", rec.Code)
+	}
+}

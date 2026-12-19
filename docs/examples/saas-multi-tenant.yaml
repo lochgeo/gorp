@@ -1,0 +1,98 @@
+server:
+  listen: ":8080"
+  max_header_bytes: 1048576
+  max_request_body_bytes: 2097152
+  max_url_length: 8192
+  max_in_flight: 2500
+  request_id_header: "X-Request-Id"
+  drain_delay: 2s
+  shutdown_timeout: 70s
+  read_header_timeout: 5s
+  idle_timeout: 90s
+
+metrics:
+  listen: ":9090"
+
+admin:
+  listen: "127.0.0.1:9091"
+
+logging:
+  access_log_sample_rate: 0.01
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 16384
+  algorithms: [PS256, ES256, ML-DSA-65]
+
+headers:
+  identity:
+    extra_claims:
+      X-Gorp-Tenant: tenant_id
+      X-Gorp-Roles: roles
+      X-Gorp-Region: region
+  response_headers:
+    strip: [Server, X-Powered-By, X-AspNet-Version]
+    set:
+      X-Content-Type-Options: nosniff
+      Referrer-Policy: no-referrer
+
+issuers:
+  - issuer: "https://auth.saas.example.com"
+    jwks_url: "https://auth.saas.example.com/.well-known/jwks.json"
+    audiences: [saas-api, reports-api]
+    algorithms: [PS256, ES256, ML-DSA-65]
+    refresh_interval: 5m
+    refresh_timeout: 5s
+
+routes:
+  - path: "/health"
+    upstream: "http://health.saas.internal:9000"
+    auth: false
+    header_allowlist: []
+
+  - path: "/v1/reports"
+    upstreams:
+      - "http://reports-1.saas.internal:9000"
+      - "http://reports-2.saas.internal:9000"
+    auth: true
+    allowed_issuers: ["https://auth.saas.example.com"]
+    allowed_audiences: [reports-api]
+    required_scopes: [reports:read]
+    header_allowlist: [Accept, Accept-Encoding, X-Request-Id]
+    upstream_timeout: 5s
+    request_timeout: 15s
+    upstream_cooldown: 5s
+    retries: 1
+    max_in_flight: 300
+    max_idle_conns: 256
+    max_idle_conns_per_host: 128
+
+  - path: "/v1/export"
+    upstream: "http://export.saas.internal:9000"
+    auth: true
+    allowed_issuers: ["https://auth.saas.example.com"]
+    allowed_audiences: [reports-api]
+    required_scopes: [reports:export]
+    header_allowlist: [Accept, Content-Type, X-Request-Id]
+    upstream_timeout: 30s
+    request_timeout: 60s
+    retries: 0
+    max_in_flight: 20
+    max_conns_per_host: 40
+
+  - path: "/v1/tenant"
+    upstreams:
+      - "http://app-1.saas.internal:9000"
+      - "http://app-2.saas.internal:9000"
+    auth: true
+    allowed_issuers: ["https://auth.saas.example.com"]
+    allowed_audiences: [saas-api]
+    required_scopes: [tenant:access]
+    header_allowlist: [Accept, Content-Type, X-Request-Id]
+    upstream_timeout: 3s
+    request_timeout: 10s
+    upstream_cooldown: 5s
+    retries: 0
+    max_in_flight: 500
+    max_idle_conns: 512
+    max_idle_conns_per_host: 256

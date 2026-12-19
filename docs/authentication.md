@@ -1,0 +1,246 @@
+# Authentication
+
+Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is never forwarded upstream. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
+
+## Trust model
+
+- Gorp trusts the **issuer string** configured in `issuers[]` and the keys published at that issuer's `jwks_url`.
+- A request to a route with `auth: true` (the default) must carry `Authorization: Bearer <compact JWS>`.
+- Gorp verifies the signature and validates claims. On success it derives an identity and injects trusted headers upstream (see [Headers](headers.md)).
+- The client's `Authorization` header is stripped before proxying. Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients.
+- Gorp never holds signing private keys.
+
+## Token format requirements
+
+- **Compact JWS only:** three base64url parts `header.payload.signature`; JWS JSON serialization and JWE are rejected (`invalid_token`).
+- **Exactly one signature.**
+- **Protected header:** `alg` must be present and allowed for the token's issuer; `kid` must be present and non-empty (Gorp requires an explicit key ID). `typ` is not required or checked. Unsupported critical headers cause parse failure (`invalid_token`).
+- **Maximum size:** `token.max_size_bytes` (default 12288 bytes) applies to the token string, excluding `"Bearer "`. Larger tokens fail with `token_too_large`.
+- The token's `alg` must match the JWK's `alg` when the JWK declares one; if the JWK omits `alg`, the key is pre-validated against compatible algorithms.
+
+## Supported algorithms
+
+| JWS `alg` | Key type and requirements | Notes |
+|---|---|---|
+| `PS256` | RSA ≥ 2048 bits (3072 recommended) | RSASSA-PSS with SHA-256. Common default for workforce/OIDC IdPs. |
+| `PS384` | RSA ≥ 2048 bits (3072/4096 recommended) | RSASSA-PSS with SHA-384. |
+| `RS256` | RSA ≥ 2048 bits (3072 recommended) | RSASSA-PKCS1-v1_5 with SHA-256; compatibility option. |
+| `ES256` | ECDSA P-256 | Compact tokens, fast verification, common default. |
+| `ES384` | ECDSA P-384 | Larger signature; slightly more CPU than ES256. |
+| `ML-DSA-44` | `crypto/mldsa` ML-DSA-44 (`kty: "AKP"`, RFC 9964) | FIPS 204 post-quantum; requires Go 1.27+ (Gorp is built/tested with Go 1.27.5). |
+| `ML-DSA-65` | ML-DSA-65 | Primary PQC test algorithm; larger signatures/tokens. |
+| `ML-DSA-87` | ML-DSA-87 | Strongest ML-DSA parameter set; highest verification cost and largest tokens. |
+| `EdDSA` | Ed25519 (`kty: "OKP"`, `crv: "Ed25519"`) | Optional addition; fast with small keys/tokens. |
+
+Rejected regardless of configuration: `none`, `HS256`/`HS384`/`HS512` and any HMAC algorithm, `RS1`, weak RSA keys (< 2048 bits), unknown algorithms, and algorithms absent from the effective issuer policy.
+
+> Gorp supports EdDSA in code and tests, but the local `gorp-lab` key generator currently ships the original eight algorithms (RSA/ECDSA/ML-DSA). Use your own issuer keys or extend the lab if you want to exercise EdDSA locally.
+
+**Algorithm policy is layered:** a token algorithm is accepted only when it appears in **both** `token.algorithms` and the matching issuer's `algorithms`. Configuration validation already rejects issuer algorithms outside the global list, and the verifier computes the intersection at runtime anyway.
+
+## Claims reference
+
+Numeric dates (`exp`, `nbf`, `iat`) must be JSON numbers, not strings. Fractional seconds are accepted. Allowed leeway is `token.clock_skew` (default `30s`).
+
+| Claim | Required | Accepted shape | Validation and failure |
+|---|---|---|---|
+| `iss` | Yes | string | Selects issuer config (exact match); unknown value → `401 unknown_issuer`. Post-verification mismatch is defensively checked as `wrong_issuer`. |
+| `sub` | Yes | string | Must be non-empty after trimming and contain no control characters, else `401 invalid_claims`. |
+| `aud` | Yes | string or non-empty array of non-empty strings | At least one value must be in the issuer's `audiences`, else `401 wrong_audience`. Missing/empty/wrong type → `invalid_claims`. |
+| `exp` | Yes | number (Unix seconds) | Expired when `now > exp + clock_skew` → `401 expired`. Missing/invalid type → `invalid_claims`. |
+| `nbf` | No | number | Valid only when `now + clock_skew >= nbf`, else `401 not_yet_valid`. Invalid type → `invalid_claims`. |
+| `iat` | No | number | Must not be in the future beyond `clock_skew`, else `401 not_yet_valid`. Invalid type → `invalid_claims`. |
+| `scope` | No | space/comma/tab-separated string, or array of strings | Split into unique tokens; control characters or wrong types → `invalid_claims`. Missing means no scopes. |
+| `client_id` | No | string | Mapped to `X-Gorp-Client-Id` by default. Falls back to `azp` if absent. Control characters → `invalid_claims`. |
+| arbitrary claims | No | string, number, bool, array of scalars | Only read when referenced by `headers.identity.extra_claims`. Missing, `null`, or empty string → header omitted. Objects/control characters → `invalid_claims`. |
+
+Unknown claims are ignored. Duplicate JSON keys are not explicitly rejected; standard JSON decoding behavior applies, so keep issuer payloads canonical.
+
+### Extra claims example
+
+```yaml
+headers:
+  identity:
+    extra_claims:
+      X-Gorp-Tenant: tenant_id
+      X-Gorp-Roles: roles
+```
+
+Token payload:
+
+```json
+{
+  "iss": "https://idp.example.com",
+  "sub": "u-1042",
+  "aud": "api",
+  "exp": 1790000900,
+  "tenant_id": "acme",
+  "roles": ["admin", "billing"]
+}
+```
+
+Upstream receives:
+
+```text
+X-Gorp-Tenant: acme
+X-Gorp-Roles: admin billing
+```
+
+Numbers and booleans become decimal/`true`/`false` strings; arrays are joined with single spaces. These headers are injected after inbound header filtering, so clients cannot spoof them.
+
+## JWK requirements
+
+Gorp fetches a standard `{"keys":[...]}` JWKS document. During refresh:
+
+- The entire document must consist of **public** keys (`IsPublic()`), valid JWKs, and at least one key with a non-empty `kid`. JWKS containing private key material is rejected.
+- Keys without a `kid` are ignored (if no usable keys remain, the refresh fails).
+- Duplicate `kid`s fail the refresh.
+- For each key, Gorp precomputes whether it is valid for its declared `alg` (or all compatible algorithms if `alg` is omitted):
+  - RSA keys need at least 2048 bits (`weak_key` otherwise)
+  - `ES256` requires a P-256 key; `ES384` requires P-384
+  - `ML-DSA-*` requires matching parameter set
+  - `EdDSA` requires an Ed25519 public key
+- At request time, JWK `use` must be empty or `sig`; other values are rejected as `invalid_token`. If JWK `alg` is set, it must equal the token header `alg` (`key_algorithm_mismatch`).
+
+Example JWKS entries:
+
+```json
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "rsa-ps256-001",
+      "use": "sig",
+      "alg": "PS256",
+      "n": "...",
+      "e": "AQAB"
+    },
+    {
+      "kty": "EC",
+      "kid": "ec-es256-001",
+      "use": "sig",
+      "alg": "ES256",
+      "crv": "P-256",
+      "x": "...",
+      "y": "..."
+    },
+    {
+      "kty": "AKP",
+      "kid": "mldsa-65-001",
+      "use": "sig",
+      "alg": "ML-DSA-65",
+      "pub": "..."
+    }
+  ]
+}
+```
+
+## Failure matrix
+
+All authentication/authorization errors are JSON with `error` and `reason`. Every `401` from the proxy handler includes `WWW-Authenticate: Bearer error="invalid_token"`. Failures are counted in `gorp_auth_failures_total{issuer,alg,reason}` (issuer/alg may be empty when unknown yet). Overload and limit errors are listed for completeness; their behavior is in [Routing and resilience](routing-and-resilience.md).
+
+| Condition | Status | `error` | `reason` |
+|---|---:|---|---|
+| No `Authorization` header | 401 | `unauthorized` | `missing_token` |
+| Malformed `Authorization` scheme / empty bearer / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
+| Token longer than `token.max_size_bytes` | 401 | `unauthorized` | `token_too_large` |
+| `iss` does not match any configured issuer | 401 | `unauthorized` | `unknown_issuer` |
+| Post-claim issuer mismatch (defensive) | 401 | `unauthorized` | `wrong_issuer` |
+| `alg` not allowed for this issuer (including `none`, HMAC, unknown) | 401 | `unauthorized` | `unsupported_alg` |
+| `kid` not found in issuer's cached JWKS (after one allowed refresh) | 401 | `unauthorized` | `unknown_kid` |
+| JWK `alg` does not equal token `alg` | 401 | `unauthorized` | `key_algorithm_mismatch` |
+| RSA key below 2048 bits | 401 | `unauthorized` | `weak_key` |
+| Key type/curve/parameters do not match `alg` | 401 | `unauthorized` | `invalid_token` |
+| Signature verification fails | 401 | `unauthorized` | `bad_signature` |
+| Token expired beyond clock skew | 401 | `unauthorized` | `expired` |
+| `nbf` (or `iat`) is in the future beyond clock skew | 401 | `unauthorized` | `not_yet_valid` |
+| None of the token audiences is in issuer `audiences` | 401 | `unauthorized` | `wrong_audience` |
+| Missing/invalid `sub`, `exp`, `aud`, invalid claim types, control characters, object extra claim | 401 | `unauthorized` | `invalid_claims` |
+| Valid token missing any route `required_scopes` | 403 | `forbidden` | `insufficient_scope` |
+| Valid token issuer not in route `allowed_issuers` | 403 | `forbidden` | `issuer_not_allowed` |
+| Valid token has no audience in route `allowed_audiences` | 403 | `forbidden` | `audience_not_allowed` |
+| Concurrency limit reached | 503 | `service_unavailable` | `overloaded` (`Retry-After: 1`) |
+| Path unmatched | 404 | `not_found` | — (no `reason` field) |
+| URL longer than `server.max_url_length` | 414 | `uri_too_long` | — |
+| Request body exceeds `server.max_request_body_bytes` | 413 | `payload_too_large` | — |
+| Upstream timeout or request timeout | 504 | `gateway_timeout` | — |
+| Upstream transport failure after retries | 502 | `bad_gateway` | — |
+
+Example error body:
+
+```json
+{"error":"unauthorized","reason":"expired"}
+```
+
+Route policy checks happen **after** full token verification, so a valid token from a trusted issuer but forbidden on a route receives `403` without extra cryptographic work.
+
+## JWKS behavior and rotation
+
+- **Startup:** every issuer's JWKS is fetched before readiness can become `ready`. Failures are logged; the API stays unready (`503 jwks_unavailable`) while the background loop retries (every 15s).
+- **Caching:** keys are indexed by `kid` and pre-validated. Requests never fetch JWKS unless an unknown `kid` arrives.
+- **Conditional refresh:** Gorp sends `If-None-Match` / `If-Modified-Since` when it has `ETag` / `Last-Modified` values. `304 Not Modified` is a successful refresh (`result="not_modified"`) and keeps the current keys.
+- **Refresh schedule:** a positive `Cache-Control: max-age` sets the next refresh deadline; otherwise `issuers[].refresh_interval` (default 5m) is used. The background ticker wakes every 15s, so effective refresh granularity is up to ~15s after the deadline.
+- **Failures:** the old key set stays active on fetch/parse failure; failures are counted in `gorp_jwks_refreshes_total{issuer,result="error"}` and exposed via `/admin/jwks`. When a previous document exists, the background loop retries on subsequent ticks (minimum 5s retry gate).
+- **Unknown `kid`:** on a valid-looking token with an unknown `kid`, Gorp performs one synchronous refresh if at least 10s have passed since the last attempt (cooldown). Repeated bogus `kid`s cannot force a fetch per request.
+- **Fetch limits:** 1 MiB response body, per-fetch timeout `refresh_timeout` (default 5s), HTTP client timeout 15s.
+- **Reload requirement:** during hot reload, all issuers' initial fetches must succeed or the reload is rejected and the previous state stays active.
+
+### Planned key rotation
+
+1. Add the new key to the issuer JWKS **alongside** the current key(s). Both keys are now published with distinct `kid`s.
+2. Switch token signing at the issuer to the new `kid`.
+3. Gorp discovers the new key on its next scheduled refresh, or immediately on the first token with the new `kid` (subject to the 10s unknown-`kid` cooldown). No restart is needed.
+4. Keep the old key published until all tokens signed with it have expired (max token lifetime + clock skew).
+5. Remove the old key from JWKS. Gorp stops accepting it after the next successful JWKS refresh (bounded by `max-age`/`refresh_interval`; lower these if you need faster removal propagation).
+
+**Revocation semantics:** Gorp is a local verifier. Removing a key from JWKS stops future tokens signed by it once caches refresh, but already-issued tokens stay valid until `exp` (or until keys are removed from the cache). Use short token lifetimes for sensitive scopes; there is no per-token revocation list or introspection check in v0.1.
+
+**Emergency issues:** set a shorter `refresh_interval` (or have the issuer send a shorter `Cache-Control: max-age`) for faster propagation. There is no admin "purge keys" endpoint; you can hot reload a config that temporarily narrows the issuer's `algorithms` or rotates the issuer/audience policy, or restart pods.
+
+## Testing tokens and negative cases
+
+The companion lab (`gorp-lab/token-gen`) generates valid and deliberately invalid tokens for local verification. Common commands:
+
+```sh
+# Valid ML-DSA-65 token with default issuer/audience/scope
+TOKEN=$(cd gorp-lab && go run ./token-gen --alg ML-DSA-65)
+
+# Include tenant_id=acme for extra_claims mapping
+TOKEN=$(cd gorp-lab && go run ./token-gen --alg ES256 --tenant-id acme \
+  --sub alice --aud orders-api --scope "orders:read orders:write")
+
+# Negative variants (signature is still valid unless --invalid-signature)
+go run ./token-gen --alg ML-DSA-65 --invalid-signature
+go run ./token-gen --alg PS256 --expired
+go run ./token-gen --alg ES256 --not-yet-valid
+go run ./token-gen --alg ES256 --wrong-audience
+go run ./token-gen --alg ML-DSA-65 --wrong-issuer
+```
+
+Manual checks against a running lab (`make lab-up`):
+
+```sh
+curl -i -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/whoami
+curl -i http://127.0.0.1:8080/whoami                                   # 401 missing_token
+curl -i -H "Authorization: Basic abc" http://127.0.0.1:8080/whoami      # 401 invalid_token
+curl -s -H "Authorization: Bearer $(cd gorp-lab && go run ./token-gen --alg PS256 --invalid-signature)" \
+  -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/whoami         # 401 bad_signature
+```
+
+Useful debugging endpoints while testing:
+
+```sh
+curl -s http://127.0.0.1:9091/admin/jwks | jq
+curl -s http://127.0.0.1:9090/metrics | grep '^gorp_auth_failures_total'
+```
+
+The lab `token-gen` rejects unsupported algorithms (`none`, `HS256`, `RS1`, unknown) with a non-zero exit and empty stdout; use a small Go/script test if you need to craft malformed tokens that the generator intentionally refuses.
+
+## Enterprise issuer patterns
+
+- **One issuer per environment/tenant boundary:** simpler policy and independent key rotation; use route `allowed_issuers` to bind paths to the right issuer and route `allowed_audiences` to narrow APIs.
+- **Shared issuer, multiple audiences:** typical for an internal IdP issuing tokens for many APIs. Configure all accepted API audiences on the issuer and enforce narrower audiences per route.
+- **Multiple issuers:** workforce IdP plus partner/customer IdP(s). Each issuer has its own `jwks_url`, algorithms, audiences, and refresh cadence. See [Multi-issuer workforce and partners](recipes/multi-issuer-workforce-and-partners.md).
+- **Audience and scope naming:** treat `aud` as the resource API identifier and `scope` as fine-grained permissions. Gorp has no scope hierarchy; require every needed scope explicitly on the route.
+- **Clock skew:** 30s is a reasonable default. Reduce to 5–10s only if your IdP and nodes have reliable time sync; raising it beyond 60s extends the effective validity of expired tokens.
+- **PQC migration:** overlap classical and ML-DSA keys/algorithm allowlists, then narrow per route. See [Post-quantum migration](recipes/pqc-migration.md).

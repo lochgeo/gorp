@@ -1,0 +1,164 @@
+# Architecture
+
+This page explains how Gorp is put together so you can reason about behavior under load, during reloads, and while debugging. It describes the code in `cmd/gorp` and `internal/`.
+
+## Package map
+
+| Package | Responsibility |
+|---|---|
+| `cmd/gorp` | CLI flags (`--config`, `--check-config`, `--version`), process wiring, listeners, signal handling, drain, graceful shutdown |
+| `internal/config` | Strict YAML loading, defaults, environment overrides, validation, allowlist file loading/normalization |
+| `internal/algset` | The supported algorithm names and their `go-jose` counterparts |
+| `internal/auth` | JWKS HTTP source, conditional refresh, prepared key cache, token verification, claims validation, auth error reasons |
+| `internal/proxy` | Route compilation, request limits, concurrency admission, auth policy enforcement, header handling, reverse proxy transport with balancing/retries, response header application, access logging |
+| `internal/metrics` | Prometheus registry, counters/gauges/histograms, exposition handler |
+| `internal/app` | Immutable runtime `State` (config + JWKS manager + verifier + proxy handler), atomic swap, file-watch reload, admin endpoints, readiness/drain state |
+| `tests` | Black-box integration test: compiles the binary, starts it with a temporary config, exercises auth, headers, limits, admin, and hot reload |
+
+## Immutable runtime state and hot reload
+
+Gorp never mutates the live configuration in place. Everything derived from a config file is built into one immutable `app.State`:
+
+```text
+app.State
+├── Config       (*config.Config including loaded header allowlist)
+├── JWKS         (*auth.JWKSManager, one cache per issuer)
+├── Verifier     (*auth.Verifier, compiled issuer policies)
+├── Proxy        (*proxy.Handler, compiled routes and transports)
+├── Generation   (monotonic counter)
+├── LoadedAt
+└── cancel       (stops the old JWKS background refresher)
+```
+
+`app.App` stores the active state in an `atomic.Pointer[State]`. Each request loads the current pointer once at the proxy boundary (`runtimeApp.State().Proxy.ServeHTTP`) and works with that snapshot for its whole lifetime.
+
+On reload:
+
+1. The config file is read and validated again (including reloading the allowlist file).
+2. Listener settings and `admin.pprof_enabled` must be unchanged; reload cannot rebind sockets or swap admin mux registration.
+3. A new `JWKSManager`, `Verifier`, and `proxy.Handler` are built. During reload, **every issuer's initial JWKS fetch must succeed** (10s startup window) or the reload is rejected.
+4. On success the pointer is swapped, the generation increments, the old JWKS refresher is cancelled, and the old proxy handler's idle upstream connections are closed. In-flight requests finish against the old state they started on.
+5. On failure the old state stays active, the error is logged, and `gorp_config_reloads_total{result="error"}` increments.
+
+The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest changes. On Unix, `SIGHUP` calls the same reload path. Reload rules and operational details are in [Operations](operations.md#hot-reload).
+
+## Request lifecycle in the proxy handler
+
+The compiled `proxy.Handler` holds routes sorted by path length (longest prefix first). For a request:
+
+1. **Route match.** A route matches when the request path equals the route path (or starts with `route.path + "/"`), with `/` matching everything. No match returns `404 {"error":"not_found"}`. Route label in metrics is the configured route path or `unmatched`.
+2. **Request ID.** If `server.request_id_header` is set, a valid incoming value is reused (trimmed, non-empty, at most 128 characters, no control characters); otherwise Gorp generates `<random4bytehex>-<counterhex>` per process. The value is attached to the upstream request after header filtering, echoed on the response, and used in sampled access logs. If `request_id_header` is empty, none of this happens.
+3. **Request limits.** URL length (`server.max_url_length`) is checked against the request target and returns `414`. If `max_request_body_bytes` is set, a larger `Content-Length` is rejected immediately with `413`; unknown-length or chunked bodies are wrapped in `http.MaxBytesReader` and a read overflow becomes `413` through the proxy error handler.
+4. **Admission control.** Global `server.max_in_flight` then per-route `max_in_flight` are acquired with compare-and-swap loops; rejection returns `503` with `Retry-After: 1` and reason `overloaded`. Gauge metrics and in-flight counters are updated around the request.
+5. **Request timeout.** If `routes[].request_timeout` is set, the request context gets a deadline for the rest of the request (auth, upstream round trip, response copy).
+6. **Authentication (if `auth` is true, the default).**
+   - `Authorization` must be `Bearer <token>` (scheme case-insensitive, exactly two fields).
+   - `auth.Verifier.Verify` performs the steps described in [Token verification pipeline](#token-verification-pipeline).
+   - Route policies are checked next: `allowed_issuers` exact membership, `allowed_audiences` intersection with the token's `aud` list, `required_scopes` containment. Violations return `403` with `issuer_not_allowed`, `audience_not_allowed`, or `insufficient_scope`.
+7. **Header processing.** Reserved headers are stripped (`X-Gorp-*`, `Authorization`, `Proxy-Authorization`, all configured identity and extra-claim header names), then the effective allowlist removes every inbound header not listed. Request ID is set next, followed by identity headers (including configured extra claims). See [Headers](headers.md).
+8. **Proxy.** `httputil.ReverseProxy` handles hop-by-hop removal, `X-Forwarded-For`, and response copying. Its `Transport` is a per-route `routeTransport` (see below). The response writer is a `statusRecorder` that applies response strip/set headers and the request ID just before the first `WriteHeader`, counts body bytes, and preserves `Flush` and `Unwrap` for `http.ResponseController`.
+9. **Observation.** Request count, duration histogram, response byte counter, and optional sampled access log are recorded.
+
+Health endpoints (`/health/live`, `/health/ready`) are served by the main mux before the proxy handler; they are not subject to route limits, header hygiene, or access logs. Metrics and admin listeners are separate HTTP servers with their own muxes.
+
+## Token verification pipeline
+
+`auth.Verifier` is compiled once per configuration snapshot.
+
+### Policy compilation
+
+- The global `token.algorithms` list is the outer allowlist; unsupported names fail config validation.
+- Each issuer has explicit `algorithms`; effective algorithms are the **intersection** of the global and issuer lists, ordered by `algset.Supported`. A token algorithm present globally but absent from the issuer's list is rejected.
+- Each issuer's `audiences` become a set for claim validation.
+- `headers.identity.extra_claims` is copied into the verifier so extra claims are extracted only when configured.
+
+### Per-request steps
+
+1. **Size check:** `len(token) > token.max_size_bytes` → `token_too_large`.
+2. **Shape check:** exactly three dot-separated parts. Base64url-decode the protected header and payload; JSON-decode `alg`/`kid` and `iss`. Bad shape/JSON → `invalid_token`.
+3. **Issuer lookup (unverified `iss`):** select the policy by exact issuer string. Missing/unknown → `unknown_issuer`.
+4. **Algorithm policy:** `alg` must be in that issuer's effective list, else `unsupported_alg`.
+5. **JWS parse:** `jose.ParseSigned` with the issuer's allowed algorithm list; must contain exactly one signature. `kid` must be non-empty. Unsupported `crit`/malformed JWS → `invalid_token`.
+6. **Key lookup:** `JWKSManager.Lookup(ctx, issuer, kid)`. A miss triggers one conditional refresh if the cooldown (10s default) has elapsed; still missing → `unknown_kid`.
+7. **Key policy:** if the JWK has `alg`, it must equal the token `alg` (`key_algorithm_mismatch`). If the JWK has `use`, it must be empty or `sig`, else `invalid_token`.
+8. **Prepared key validation:** each JWK was validated during JWKS refresh; the verifier reads the precomputed result for `(kid, alg)` and maps failures to `weak_key` or `invalid_token` (type/curve/params mismatch).
+9. **Signature verification:** `jws.Verify` on the prepared public key; failure → `bad_signature`.
+10. **Claims validation:** decode the verified payload, check issuer, subject, expiry, not-before, issued-at, audience, scope, client ID, and configured extra claims. Failures map to `expired`, `not_yet_valid`, `wrong_audience`, `wrong_issuer`, or `invalid_claims`.
+11. Return `auth.Identity` containing the validated fields, algorithm, key ID, and any configured extra header values.
+
+Every failure increments `gorp_auth_failures_total{issuer,alg,reason}` with the issuer/alg known at that point (empty labels if not yet known).
+
+### Key preparation
+
+At JWKS refresh, Gorp parses a `jose.JSONWebKeySet`, rejects the whole document if it contains non-public keys, invalid keys, duplicate `kid`s, or no usable keys with a `kid`. For each usable key it precomputes validation for its declared `alg`, or for all compatible supported algorithms when the JWK omits `alg`:
+
+- RSA: minimum 2048-bit modulus (`weak_key` otherwise)
+- ECDSA: P-256 only for ES256, P-384 only for ES384
+- ML-DSA: public key parameters must match ML-DSA-44 / 65 / 87
+- EdDSA: Ed25519 public key
+
+## JWKS cache and refresh lifecycle
+
+Each issuer gets an `IssuerJWKS` cache with:
+
+- `keys` (prepared keys by `kid`), `loaded`, `fetchedAt`, `nextRefresh`, `lastAttempt`, `lastSuccess`, `lastErr`, `lastResult`, `etag`, `lastModified`
+- one mutex serializing refreshes and an RW mutex for reads
+- per-fetch timeout (`refresh_timeout`, default 5s) and overall HTTP client timeout (15s)
+- 1 MiB response body limit; non-200 (other than 304) is an error
+
+Refresh behavior:
+
+- **Conditional GET:** if a cached `ETag`/`Last-Modified` exists, the request sends `If-None-Match` / `If-Modified-Since`; `304 Not Modified` keeps the existing keys and counts as a successful refresh (`result="not_modified"`).
+- **Scheduling:** `Cache-Control: max-age=N` (positive N) sets the next refresh time; otherwise `refresh_interval` is used (default 5m). Failed refreshes retry after 5s once a previous document was loaded; a cache that has never loaded retries on every background pass.
+- **Background loop:** `JWKSManager.Run` ticks every 15s and calls `MaybeRefresh` on each issuer. It never blocks request goroutines except when serializing with an in-progress refresh.
+- **Unknown `kid`:** triggers a synchronous refresh attempt if `now - lastAttempt >= 10s` (cooldown). This avoids fetching per bogus token while allowing fast key rotation pickup.
+- **Initial fetch:** startup fetches each issuer sequentially within a 10s context; failures leave readiness false (`jwks_unavailable`) and log a warning, while the process keeps running and retries in the background.
+- **Reload fetch:** stricter — a reload only swaps state if initial fetches for all issuers succeed.
+
+Removed keys disappear at the next successful `200` refresh; there is no grace period for keys removed from the JWKS. During rotation, publish the old and new keys together until tokens signed with the old key have expired.
+
+## Proxy transport, balancing, and resilience
+
+Each route has its own `routeTransport` wrapping an `http.Transport` cloned from Go's default transport:
+
+- `ResponseHeaderTimeout = upstream_timeout` (default 30s)
+- `MaxIdleConns` (default 256), `MaxIdleConnsPerHost` (default 128), `MaxConnsPerHost` (default 0 = unlimited)
+- Go defaults for dial/TLS/idle timeouts remain in effect
+
+Single-upstream routes with `retries: 0` and simple upstream URLs take a fast path: the `ReverseProxy` director sets scheme/host directly and the transport calls `base.RoundTrip(req)` without cloning the request or URL.
+
+Routes with multiple upstreams or retries use the balancing path:
+
+1. Pick the next target by atomic round-robin index, skipping targets whose `downUntil` is in the future.
+2. If every target is marked down, try the round-robin start target anyway (half-open probe).
+3. Rewrite a shallow request copy to the target scheme/host, join any target base path with the incoming path, and merge target query parameters.
+4. On a transport error, mark that target down for `upstream_cooldown` (default 5s) and retry if allowed. On any HTTP response (including 4xx/5xx), clear the target's cooldown.
+5. Retries are bounded: total attempts = `1 + min(retries, 3)`, only for `GET`, `HEAD`, `OPTIONS`, `TRACE` with no request body (`Body` nil or `http.NoBody`). HTTP error statuses are not retried.
+
+Error mapping in `ErrorHandler`:
+
+- request body limit overflow → `413 {"error":"payload_too_large"}`
+- context deadline or timeout errors → `504 {"error":"gateway_timeout"}`
+- everything else → `502 {"error":"bad_gateway"}`
+
+Upstream latency is observed per round-trip attempt (`gorp_upstream_request_duration_seconds`), and non-413 proxy errors increment `gorp_upstream_errors_total`.
+
+## Concurrency and performance characteristics
+
+- Route matching is a linear scan over routes sorted longest-first. It is intentionally simple; route counts are expected to be modest (tens, not thousands).
+- Header allowlists are compiled into maps once; filtering is O(number of incoming headers).
+- Identity header extraction and extra-claim decoding cost depends on whether `extra_claims` is configured; with none configured the payload is decoded once into the claims struct.
+- JWKS refresh happens outside the request path except for first-time unknown `kid` lookups after cooldown.
+- The per-request path is allocation-light but not zero-allocation: token verification, claims JSON decoding, and request ID/header handling allocate. Microbenchmarks live in `internal/auth/bench_test.go`.
+- Prometheus `CounterVec`/`HistogramVec`/`GaugeVec` observations use label lookup per request; this is included in the measured CPU numbers in [Performance and sizing](performance.md).
+- No goroutine is spawned per request beyond what `net/http` uses per connection; the proxy does not buffer request or response bodies in memory.
+
+## Extension notes for contributors
+
+If you add a configuration field:
+
+1. Add it to the struct in `internal/config/config.go` with a `yaml` tag.
+2. Set a safe value in `Default()` if the zero value is not meaningful.
+3. Validate ranges/references in `Validate()` (remember reload immutability if it affects listeners or admin mux wiring).
+4. Decide hot-path behavior in `internal/proxy` or `internal/auth` so per-request work stays constant-time.
+5. Update `configs/gorp.example.yaml`, `docs/configuration.md`, and tests (`config_test.go`, package tests, and the binary integration test where wiring matters).

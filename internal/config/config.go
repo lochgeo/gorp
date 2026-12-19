@@ -1,0 +1,722 @@
+// Package config loads and validates Gorp's YAML configuration.
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"net/textproto"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/lochgeo/gorp/internal/algset"
+)
+
+// Duration is a time.Duration that unmarshals from YAML strings such as "30s".
+type Duration struct {
+	time.Duration
+}
+
+// UnmarshalYAML parses a duration string from a YAML scalar.
+func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
+	var raw string
+	if err := value.Decode(&raw); err != nil {
+		return fmt.Errorf("duration must be a string: %w", err)
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	d.Duration = parsed
+	return nil
+}
+
+// Config is Gorp's complete runtime configuration.
+type Config struct {
+	Server  ServerConfig   `yaml:"server"`
+	Metrics MetricsConfig  `yaml:"metrics"`
+	Admin   AdminConfig    `yaml:"admin"`
+	Logging LoggingConfig  `yaml:"logging"`
+	Token   TokenConfig    `yaml:"token"`
+	Headers HeadersConfig  `yaml:"headers"`
+	Issuers []IssuerConfig `yaml:"issuers"`
+	Routes  []RouteConfig  `yaml:"routes"`
+
+	// HeaderAllowlist is loaded from Headers.AllowlistFile. When
+	// HeaderAllowlistConfigured is true, only these inbound client headers
+	// (plus Gorp-injected identity headers) are forwarded upstream.
+	HeaderAllowlist           []string `yaml:"-"`
+	HeaderAllowlistConfigured bool     `yaml:"-"`
+}
+
+// ServerConfig configures the public proxy listener and request limits.
+type ServerConfig struct {
+	Listen              string   `yaml:"listen"`
+	MaxHeaderBytes      int      `yaml:"max_header_bytes"`
+	MaxRequestBodyBytes int64    `yaml:"max_request_body_bytes"`
+	MaxURLLength        int      `yaml:"max_url_length"`
+	MaxInFlight         int      `yaml:"max_in_flight"`
+	RequestIDHeader     string   `yaml:"request_id_header"`
+	DrainDelay          Duration `yaml:"drain_delay"`
+	ShutdownTimeout     Duration `yaml:"shutdown_timeout"`
+	ReadHeaderTimeout   Duration `yaml:"read_header_timeout"`
+	IdleTimeout         Duration `yaml:"idle_timeout"`
+}
+
+// MetricsConfig configures the metrics and operational health listener.
+type MetricsConfig struct {
+	Listen string `yaml:"listen"`
+}
+
+// AdminConfig configures the optional admin/control listener.
+type AdminConfig struct {
+	Listen       string `yaml:"listen"`
+	PprofEnabled bool   `yaml:"pprof_enabled"`
+}
+
+// LoggingConfig configures optional request logging.
+type LoggingConfig struct {
+	AccessLogSampleRate float64 `yaml:"access_log_sample_rate"`
+}
+
+// TokenConfig configures token verification limits and the global algorithm allowlist.
+type TokenConfig struct {
+	ClockSkew    Duration `yaml:"clock_skew"`
+	MaxSizeBytes int      `yaml:"max_size_bytes"`
+	Algorithms   []string `yaml:"algorithms"`
+}
+
+// IssuerConfig configures one trusted token issuer.
+type IssuerConfig struct {
+	Issuer          string   `yaml:"issuer"`
+	JWKSURL         string   `yaml:"jwks_url"`
+	Audiences       []string `yaml:"audiences"`
+	Algorithms      []string `yaml:"algorithms"`
+	RefreshInterval Duration `yaml:"refresh_interval"`
+	RefreshTimeout  Duration `yaml:"refresh_timeout"`
+}
+
+// RouteConfig configures one proxied route prefix.
+type RouteConfig struct {
+	Path             string   `yaml:"path"`
+	Upstream         string   `yaml:"upstream"`
+	Upstreams        []string `yaml:"upstreams"`
+	Auth             *bool    `yaml:"auth"`
+	RequiredScopes   []string `yaml:"required_scopes"`
+	AllowedIssuers   []string `yaml:"allowed_issuers"`
+	AllowedAudiences []string `yaml:"allowed_audiences"`
+	HeaderAllowlist  []string `yaml:"header_allowlist"`
+	UpstreamTimeout  Duration `yaml:"upstream_timeout"`
+	RequestTimeout   Duration `yaml:"request_timeout"`
+	UpstreamCooldown Duration `yaml:"upstream_cooldown"`
+	Retries          int      `yaml:"retries"`
+	MaxInFlight      int      `yaml:"max_in_flight"`
+	MaxIdleConns     int      `yaml:"max_idle_conns"`
+	MaxIdleConnsHost int      `yaml:"max_idle_conns_per_host"`
+	MaxConnsPerHost  int      `yaml:"max_conns_per_host"`
+}
+
+// HeadersConfig configures inbound header handling, identity headers, and response headers.
+type HeadersConfig struct {
+	AllowlistFile   string                `yaml:"allowlist_file"`
+	Identity        IdentityHeadersConfig `yaml:"identity"`
+	ResponseHeaders ResponseHeadersConfig `yaml:"response_headers"`
+}
+
+// IdentityHeadersConfig configures the identity headers Gorp injects upstream.
+type IdentityHeadersConfig struct {
+	Authenticated string            `yaml:"authenticated"`
+	Subject       string            `yaml:"subject"`
+	Issuer        string            `yaml:"issuer"`
+	ClientID      string            `yaml:"client_id"`
+	Audience      string            `yaml:"audience"`
+	Scope         string            `yaml:"scope"`
+	TokenExpiry   string            `yaml:"token_expiry"`
+	ExtraClaims   map[string]string `yaml:"extra_claims"` // header name -> JWT claim name
+}
+
+// ResponseHeadersConfig configures response header hygiene.
+type ResponseHeadersConfig struct {
+	Strip []string          `yaml:"strip"`
+	Set   map[string]string `yaml:"set"`
+}
+
+// RequiresAuth reports whether the route requires a verified token. Defaults to true.
+func (r RouteConfig) RequiresAuth() bool {
+	return r.Auth == nil || *r.Auth
+}
+
+// EffectiveUpstreams returns the configured upstream URLs for a route.
+func (r RouteConfig) EffectiveUpstreams() []string {
+	if r.Upstream != "" {
+		return []string{r.Upstream}
+	}
+	return r.Upstreams
+}
+
+// Default returns configuration defaults before YAML decoding.
+func Default() Config {
+	return Config{
+		Server: ServerConfig{
+			Listen:              ":8080",
+			MaxHeaderBytes:      1 << 20,
+			MaxRequestBodyBytes: 10 << 20,
+			MaxURLLength:        8192,
+			RequestIDHeader:     "X-Request-Id",
+			ShutdownTimeout:     Duration{Duration: 10 * time.Second},
+			ReadHeaderTimeout:   Duration{Duration: 10 * time.Second},
+			IdleTimeout:         Duration{Duration: 120 * time.Second},
+		},
+		Metrics: MetricsConfig{Listen: ":9090"},
+		Token: TokenConfig{
+			ClockSkew:    Duration{Duration: 30 * time.Second},
+			MaxSizeBytes: 12288,
+		},
+		Headers: HeadersConfig{
+			Identity: IdentityHeadersConfig{
+				Authenticated: "X-Gorp-Authenticated",
+				Subject:       "X-Gorp-Subject",
+				Issuer:        "X-Gorp-Issuer",
+				ClientID:      "X-Gorp-Client-Id",
+				Audience:      "X-Gorp-Audience",
+				Scope:         "X-Gorp-Scope",
+				TokenExpiry:   "X-Gorp-Token-Expiry",
+			},
+		},
+	}
+}
+
+// ResolveAllowlistPath resolves an allowlist path relative to the main config file.
+func ResolveAllowlistPath(configPath, allowlistPath string) string {
+	if allowlistPath == "" {
+		return ""
+	}
+	if filepath.IsAbs(allowlistPath) {
+		return allowlistPath
+	}
+	return filepath.Join(filepath.Dir(configPath), allowlistPath)
+}
+
+// Load reads, parses, applies environment overrides, and validates a config file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	cfg := Default()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if err := cfg.ApplyEnv(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	if cfg.Headers.AllowlistFile != "" {
+		allowlist, err := loadHeaderAllowlist(path, cfg.Headers.AllowlistFile)
+		if err != nil {
+			return nil, fmt.Errorf("invalid config %q: headers.allowlist_file: %w", path, err)
+		}
+		cfg.HeaderAllowlist = allowlist
+		cfg.HeaderAllowlistConfigured = true
+	}
+	return &cfg, nil
+}
+
+func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, error) {
+	resolved := ResolveAllowlistPath(configPath, allowlistPath)
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+	}
+	if len(root.Content) == 0 {
+		return nil, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
+	}
+	node := root.Content[0]
+	var names []string
+	switch node.Kind {
+	case yaml.SequenceNode:
+		if err := node.Decode(&names); err != nil {
+			return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+		}
+	case yaml.MappingNode:
+		var doc struct {
+			AllowedHeaders []string `yaml:"allowed_headers"`
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(&doc); err != nil {
+			return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+		}
+		if doc.AllowedHeaders == nil {
+			return nil, fmt.Errorf("allowlist %q must define allowed_headers", resolved)
+		}
+		names = doc.AllowedHeaders
+	default:
+		return nil, fmt.Errorf("allowlist %q must be a YAML/JSON list or an object with allowed_headers", resolved)
+	}
+	normalized, err := normalizeAllowlist(names)
+	if err != nil {
+		return nil, fmt.Errorf("allowlist %q: %w", resolved, err)
+	}
+	return normalized, nil
+}
+
+var nonAllowlistableHeaders = map[string]struct{}{
+	"authorization":       {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"proxy-connection":    {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
+var hopByHopHeaders = map[string]struct{}{
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"proxy-connection":    {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
+func normalizeAllowlist(names []string) ([]string, error) {
+	out := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for i, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("entry %d is empty", i)
+		}
+		if !validHeaderFieldName(name) {
+			return nil, fmt.Errorf("entry %d %q is not a valid HTTP header name", i, raw)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		lower := strings.ToLower(canonical)
+		if strings.HasPrefix(lower, "x-gorp-") {
+			return nil, fmt.Errorf("entry %q is reserved for Gorp identity headers", raw)
+		}
+		if _, reserved := nonAllowlistableHeaders[lower]; reserved {
+			return nil, fmt.Errorf("entry %q is an authorization or hop-by-hop header and cannot be allowlisted", raw)
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	return out, nil
+}
+
+func validHeaderFieldName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return len(name) > 0
+}
+
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x20 && c != '\t' || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// ApplyEnv applies supported GORP_* environment variable overrides.
+func (c *Config) ApplyEnv() error {
+	if v, ok := os.LookupEnv("GORP_SERVER_LISTEN"); ok {
+		c.Server.Listen = v
+	}
+	if v, ok := os.LookupEnv("GORP_METRICS_LISTEN"); ok {
+		c.Metrics.Listen = v
+	}
+	if v, ok := os.LookupEnv("GORP_ADMIN_LISTEN"); ok {
+		c.Admin.Listen = v
+	}
+	if v, ok := os.LookupEnv("GORP_HEADERS_ALLOWLIST_FILE"); ok {
+		c.Headers.AllowlistFile = v
+	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_CLOCK_SKEW"); ok {
+		parsed, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("GORP_TOKEN_CLOCK_SKEW: %w", err)
+		}
+		c.Token.ClockSkew = Duration{Duration: parsed}
+	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_MAX_SIZE_BYTES"); ok {
+		parsed, err := strconv.Atoi(v)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("GORP_TOKEN_MAX_SIZE_BYTES: must be a positive integer")
+		}
+		c.Token.MaxSizeBytes = parsed
+	}
+	return nil
+}
+
+// Validate checks configuration invariants and canonicalizes header names.
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Server.Listen) == "" {
+		return fmt.Errorf("server.listen must not be empty")
+	}
+	if strings.TrimSpace(c.Metrics.Listen) == "" {
+		return fmt.Errorf("metrics.listen must not be empty")
+	}
+	if c.Server.MaxHeaderBytes < 0 {
+		return fmt.Errorf("server.max_header_bytes must not be negative")
+	}
+	if c.Server.MaxRequestBodyBytes < 0 {
+		return fmt.Errorf("server.max_request_body_bytes must not be negative")
+	}
+	if c.Server.MaxURLLength < 0 {
+		return fmt.Errorf("server.max_url_length must not be negative")
+	}
+	if c.Server.MaxInFlight < 0 {
+		return fmt.Errorf("server.max_in_flight must not be negative")
+	}
+	if c.Server.RequestIDHeader != "" {
+		name := strings.TrimSpace(c.Server.RequestIDHeader)
+		if !validHeaderFieldName(name) {
+			return fmt.Errorf("server.request_id_header %q is not a valid HTTP header name", c.Server.RequestIDHeader)
+		}
+		lower := strings.ToLower(textproto.CanonicalMIMEHeaderKey(name))
+		if _, hop := nonAllowlistableHeaders[lower]; hop || strings.HasPrefix(lower, "x-gorp-") {
+			return fmt.Errorf("server.request_id_header %q is reserved", c.Server.RequestIDHeader)
+		}
+		c.Server.RequestIDHeader = textproto.CanonicalMIMEHeaderKey(name)
+	}
+	if c.Server.DrainDelay.Duration < 0 {
+		return fmt.Errorf("server.drain_delay must not be negative")
+	}
+	if c.Server.ShutdownTimeout.Duration <= 0 {
+		return fmt.Errorf("server.shutdown_timeout must be positive")
+	}
+	if c.Server.ReadHeaderTimeout.Duration <= 0 {
+		return fmt.Errorf("server.read_header_timeout must be positive")
+	}
+	if c.Server.IdleTimeout.Duration < 0 {
+		return fmt.Errorf("server.idle_timeout must not be negative")
+	}
+
+	if c.Admin.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Admin.Listen); err != nil {
+			return fmt.Errorf("admin.listen must be host:port: %w", err)
+		}
+	} else if c.Admin.PprofEnabled {
+		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
+	}
+	if c.Logging.AccessLogSampleRate < 0 || c.Logging.AccessLogSampleRate > 1 {
+		return fmt.Errorf("logging.access_log_sample_rate must be between 0 and 1")
+	}
+
+	if c.Token.ClockSkew.Duration < 0 {
+		return fmt.Errorf("token.clock_skew must not be negative")
+	}
+	if c.Token.MaxSizeBytes <= 0 {
+		return fmt.Errorf("token.max_size_bytes must be positive")
+	}
+	global, err := validateAlgorithmList("token.algorithms", c.Token.Algorithms)
+	if err != nil {
+		return err
+	}
+	if len(c.Issuers) == 0 {
+		return fmt.Errorf("at least one issuer must be configured")
+	}
+	seenIssuers := make(map[string]struct{}, len(c.Issuers))
+	for i, iss := range c.Issuers {
+		prefix := fmt.Sprintf("issuers[%d]", i)
+		if strings.TrimSpace(iss.Issuer) == "" {
+			return fmt.Errorf("%s.issuer must not be empty", prefix)
+		}
+		if _, dup := seenIssuers[iss.Issuer]; dup {
+			return fmt.Errorf("%s.issuer %q is duplicated", prefix, iss.Issuer)
+		}
+		seenIssuers[iss.Issuer] = struct{}{}
+		if err := validateHTTPURL(prefix+".jwks_url", iss.JWKSURL); err != nil {
+			return err
+		}
+		if len(iss.Audiences) == 0 {
+			return fmt.Errorf("%s.audiences must not be empty", prefix)
+		}
+		seenAud := make(map[string]struct{}, len(iss.Audiences))
+		for j, aud := range iss.Audiences {
+			if strings.TrimSpace(aud) == "" {
+				return fmt.Errorf("%s.audiences[%d] must not be empty", prefix, j)
+			}
+			if _, dup := seenAud[aud]; dup {
+				return fmt.Errorf("%s.audiences[%d] %q is duplicated", prefix, j, aud)
+			}
+			seenAud[aud] = struct{}{}
+		}
+		if len(iss.Algorithms) == 0 {
+			return fmt.Errorf("%s.algorithms must not be empty; algorithm policy is issuer-specific", prefix)
+		}
+		issuerAlgs, err := validateAlgorithmList(prefix+".algorithms", iss.Algorithms)
+		if err != nil {
+			return err
+		}
+		for alg := range issuerAlgs {
+			if _, ok := global[alg]; !ok {
+				return fmt.Errorf("%s.algorithms contains %q which is not in token.algorithms", prefix, alg)
+			}
+		}
+		if iss.RefreshInterval.Duration < 0 {
+			return fmt.Errorf("%s.refresh_interval must not be negative", prefix)
+		}
+		if iss.RefreshTimeout.Duration < 0 {
+			return fmt.Errorf("%s.refresh_timeout must not be negative", prefix)
+		}
+	}
+
+	if err := c.validateHeaders(); err != nil {
+		return err
+	}
+
+	if len(c.Routes) == 0 {
+		return fmt.Errorf("at least one route must be configured")
+	}
+	seenPaths := make(map[string]struct{}, len(c.Routes))
+	for i := range c.Routes {
+		r := &c.Routes[i]
+		prefix := fmt.Sprintf("routes[%d]", i)
+		if err := validateRoutePath(r.Path); err != nil {
+			return fmt.Errorf("%s.path: %w", prefix, err)
+		}
+		if _, dup := seenPaths[r.Path]; dup {
+			return fmt.Errorf("%s.path %q is duplicated", prefix, r.Path)
+		}
+		seenPaths[r.Path] = struct{}{}
+		if r.Upstream != "" && len(r.Upstreams) > 0 {
+			return fmt.Errorf("%s: use either upstream or upstreams, not both", prefix)
+		}
+		upstreams := r.EffectiveUpstreams()
+		if len(upstreams) == 0 {
+			return fmt.Errorf("%s must configure upstream or upstreams", prefix)
+		}
+		seenUpstreams := make(map[string]struct{}, len(upstreams))
+		for j, up := range upstreams {
+			if err := validateHTTPURL(fmt.Sprintf("%s.upstreams[%d]", prefix, j), up); err != nil {
+				return err
+			}
+			if _, dup := seenUpstreams[up]; dup {
+				return fmt.Errorf("%s.upstreams[%d] %q is duplicated", prefix, j, up)
+			}
+			seenUpstreams[up] = struct{}{}
+		}
+		if !r.RequiresAuth() && len(r.RequiredScopes) > 0 {
+			return fmt.Errorf("%s.required_scopes cannot be set when auth is false", prefix)
+		}
+		if !r.RequiresAuth() && (len(r.AllowedIssuers) > 0 || len(r.AllowedAudiences) > 0) {
+			return fmt.Errorf("%s.allowed_issuers/allowed_audiences cannot be set when auth is false", prefix)
+		}
+		for j, scope := range r.RequiredScopes {
+			if strings.TrimSpace(scope) == "" {
+				return fmt.Errorf("%s.required_scopes[%d] must not be empty", prefix, j)
+			}
+		}
+		for j, issuer := range r.AllowedIssuers {
+			if strings.TrimSpace(issuer) == "" {
+				return fmt.Errorf("%s.allowed_issuers[%d] must not be empty", prefix, j)
+			}
+			if _, ok := seenIssuers[issuer]; !ok {
+				return fmt.Errorf("%s.allowed_issuers[%d] %q is not a configured issuer", prefix, j, issuer)
+			}
+		}
+		for j, aud := range r.AllowedAudiences {
+			if strings.TrimSpace(aud) == "" {
+				return fmt.Errorf("%s.allowed_audiences[%d] must not be empty", prefix, j)
+			}
+		}
+		if r.HeaderAllowlist != nil {
+			normalized, err := normalizeAllowlist(r.HeaderAllowlist)
+			if err != nil {
+				return fmt.Errorf("%s.header_allowlist: %w", prefix, err)
+			}
+			r.HeaderAllowlist = normalized
+		}
+		if r.UpstreamTimeout.Duration < 0 {
+			return fmt.Errorf("%s.upstream_timeout must not be negative", prefix)
+		}
+		if r.RequestTimeout.Duration < 0 {
+			return fmt.Errorf("%s.request_timeout must not be negative", prefix)
+		}
+		if r.UpstreamCooldown.Duration < 0 {
+			return fmt.Errorf("%s.upstream_cooldown must not be negative", prefix)
+		}
+		if r.Retries < 0 || r.Retries > 3 {
+			return fmt.Errorf("%s.retries must be between 0 and 3", prefix)
+		}
+		if r.MaxInFlight < 0 {
+			return fmt.Errorf("%s.max_in_flight must not be negative", prefix)
+		}
+		if r.MaxIdleConns < 0 || r.MaxIdleConnsHost < 0 || r.MaxConnsPerHost < 0 {
+			return fmt.Errorf("%s connection pool limits must not be negative", prefix)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateHeaders() error {
+	id := &c.Headers.Identity
+	fields := []struct {
+		name  string
+		value *string
+	}{
+		{"authenticated", &id.Authenticated},
+		{"subject", &id.Subject},
+		{"issuer", &id.Issuer},
+		{"client_id", &id.ClientID},
+		{"audience", &id.Audience},
+		{"scope", &id.Scope},
+		{"token_expiry", &id.TokenExpiry},
+	}
+	identityNames := make(map[string]struct{}, len(fields)+len(id.ExtraClaims))
+	for _, f := range fields {
+		name := strings.TrimSpace(*f.value)
+		if name == "" {
+			return fmt.Errorf("headers.identity.%s must not be empty", f.name)
+		}
+		if !validHeaderFieldName(name) {
+			return fmt.Errorf("headers.identity.%s %q is not a valid HTTP header name", f.name, name)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		if _, reserved := nonAllowlistableHeaders[strings.ToLower(canonical)]; reserved {
+			return fmt.Errorf("headers.identity.%s %q is reserved", f.name, name)
+		}
+		if _, dup := identityNames[canonical]; dup {
+			return fmt.Errorf("headers.identity header %q is duplicated", canonical)
+		}
+		identityNames[canonical] = struct{}{}
+		*f.value = canonical
+	}
+	extra := make(map[string]string, len(id.ExtraClaims))
+	for rawHeader, claim := range id.ExtraClaims {
+		header := strings.TrimSpace(rawHeader)
+		if !validHeaderFieldName(header) {
+			return fmt.Errorf("headers.identity.extra_claims %q is not a valid HTTP header name", rawHeader)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(header)
+		if _, reserved := nonAllowlistableHeaders[strings.ToLower(canonical)]; reserved {
+			return fmt.Errorf("headers.identity.extra_claims %q is reserved", rawHeader)
+		}
+		if _, dup := identityNames[canonical]; dup {
+			return fmt.Errorf("headers.identity.extra_claims header %q collides with another identity header", canonical)
+		}
+		claim = strings.TrimSpace(claim)
+		if claim == "" || strings.ContainsAny(claim, " \t\r\n") {
+			return fmt.Errorf("headers.identity.extra_claims[%q] has an invalid claim name", rawHeader)
+		}
+		identityNames[canonical] = struct{}{}
+		extra[canonical] = claim
+	}
+	id.ExtraClaims = extra
+
+	stripSet := make(map[string]struct{}, len(c.Headers.ResponseHeaders.Strip))
+	strip := make([]string, 0, len(c.Headers.ResponseHeaders.Strip))
+	for i, raw := range c.Headers.ResponseHeaders.Strip {
+		name := strings.TrimSpace(raw)
+		if !validHeaderFieldName(name) {
+			return fmt.Errorf("headers.response_headers.strip[%d] %q is not a valid HTTP header name", i, raw)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		if _, dup := stripSet[canonical]; dup {
+			continue
+		}
+		stripSet[canonical] = struct{}{}
+		strip = append(strip, canonical)
+	}
+	c.Headers.ResponseHeaders.Strip = strip
+	set := make(map[string]string, len(c.Headers.ResponseHeaders.Set))
+	for rawHeader, value := range c.Headers.ResponseHeaders.Set {
+		header := strings.TrimSpace(rawHeader)
+		if !validHeaderFieldName(header) {
+			return fmt.Errorf("headers.response_headers.set %q is not a valid HTTP header name", rawHeader)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(header)
+		if _, hop := hopByHopHeaders[strings.ToLower(canonical)]; hop {
+			return fmt.Errorf("headers.response_headers.set %q is a hop-by-hop header", rawHeader)
+		}
+		if !validHeaderValue(value) {
+			return fmt.Errorf("headers.response_headers.set[%q] has an invalid header value", rawHeader)
+		}
+		set[canonical] = value
+	}
+	c.Headers.ResponseHeaders.Set = set
+	return nil
+}
+
+func validateAlgorithmList(field string, algs []string) (map[string]struct{}, error) {
+	if len(algs) == 0 {
+		return nil, fmt.Errorf("%s must not be empty", field)
+	}
+	out := make(map[string]struct{}, len(algs))
+	for i, alg := range algs {
+		alg = strings.TrimSpace(alg)
+		if alg == "" {
+			return nil, fmt.Errorf("%s[%d] must not be empty", field, i)
+		}
+		if !algset.IsSupported(alg) {
+			return nil, fmt.Errorf("%s[%d] %q is not supported", field, i, alg)
+		}
+		if _, dup := out[alg]; dup {
+			return nil, fmt.Errorf("%s[%d] %q is duplicated", field, i, alg)
+		}
+		out[alg] = struct{}{}
+	}
+	return out, nil
+}
+
+func validateRoutePath(path string) error {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("must start with /")
+	}
+	if strings.ContainsAny(path, "?#") {
+		return fmt.Errorf("must not contain query or fragment characters")
+	}
+	if len(path) > 1 && strings.HasSuffix(path, "/") {
+		return fmt.Errorf("must not end with / unless it is the root path")
+	}
+	return nil
+}
+
+func validateHTTPURL(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%s must be an absolute URL", field)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s must use http or https", field)
+	}
+	return nil
+}

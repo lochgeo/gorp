@@ -1,0 +1,341 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/lochgeo/gorp/internal/algset"
+	"github.com/lochgeo/gorp/internal/config"
+	"github.com/lochgeo/gorp/internal/metrics"
+)
+
+func newHarnessWithJWKS(t *testing.T, jwks []jose.JSONWebKey, allowed []string) (*Verifier, *jwksServer) {
+	t.Helper()
+	server := newJWKSServer(jwks)
+	t.Cleanup(server.Close)
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Listen: ":8080"},
+		Metrics: config.MetricsConfig{Listen: ":9090"},
+		Token: config.TokenConfig{
+			ClockSkew:    config.Duration{Duration: 30 * time.Second},
+			MaxSizeBytes: 12288,
+			Algorithms:   append([]string(nil), allowed...),
+		},
+		Issuers: []config.IssuerConfig{{
+			Issuer:     server.URL(),
+			JWKSURL:    server.URL() + "/.well-known/jwks.json",
+			Audiences:  []string{"resource-api"},
+			Algorithms: append([]string(nil), allowed...),
+		}},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: "http://127.0.0.1:9002"}},
+	}
+	m := metrics.New("test")
+	mgr := NewJWKSManager([]IssuerSpec{{
+		Issuer:  server.URL(),
+		JWKSURL: server.URL() + "/.well-known/jwks.json",
+	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, DefaultJWKSOptions(), m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	errs := mgr.Start(ctx)
+	cancel()
+	if len(errs) != 0 {
+		t.Fatalf("initial JWKS fetch failed: %v", errs)
+	}
+	return NewVerifier(cfg, mgr, time.Now, m), server
+}
+
+func TestVerifyValidTokensAllAlgorithms(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	for _, alg := range algset.Supported {
+		t.Run(alg, func(t *testing.T) {
+			k := h.keys[alg]
+			claims := baseClaims(h.issuer())
+			token := signToken(t, k, claims)
+			id, err := h.verifier.Verify(context.Background(), token)
+			if err != nil {
+				t.Fatalf("Verify(%s): %v", alg, err)
+			}
+			if id.Subject != "lochan" || id.Issuer != h.issuer() || id.ClientID != "test-client" {
+				t.Fatalf("unexpected identity: %+v", id)
+			}
+			if len(id.Audiences) != 1 || id.Audiences[0] != "resource-api" {
+				t.Fatalf("audiences = %v", id.Audiences)
+			}
+			if len(id.Scopes) != 2 || id.Scopes[0] != "read" || id.Scopes[1] != "write" {
+				t.Fatalf("scopes = %v", id.Scopes)
+			}
+			if id.Algorithm != alg || id.KeyID != k.kid {
+				t.Fatalf("algorithm/key = %s/%s, want %s/%s", id.Algorithm, id.KeyID, alg, k.kid)
+			}
+			wantExp := time.Unix(claims["exp"].(int64), 0).UTC()
+			if !id.TokenExpiry.Equal(wantExp) {
+				t.Fatalf("expiry = %v, want %v", id.TokenExpiry, wantExp)
+			}
+		})
+	}
+}
+
+func TestPerIssuerAlgorithmPolicy(t *testing.T) {
+	h := newTestHarness(t, func(cfg *config.Config) {
+		cfg.Issuers[0].Algorithms = []string{"PS256"}
+	}, nil)
+	if _, err := h.verifier.Verify(context.Background(), signToken(t, h.keys["PS256"], baseClaims(h.issuer()))); err != nil {
+		t.Fatalf("PS256 should be allowed: %v", err)
+	}
+	_, err := h.verifier.Verify(context.Background(), signToken(t, h.keys["ES256"], baseClaims(h.issuer())))
+	requireAuthError(t, err, ReasonUnsupportedAlg)
+
+	// Even if an issuer lists ES256, the global allowlist remains an upper bound.
+	globalOnly := newTestHarness(t, func(cfg *config.Config) {
+		cfg.Token.Algorithms = []string{"PS256"}
+		cfg.Issuers[0].Algorithms = []string{"PS256", "ES256"}
+	}, nil)
+	_, err = globalOnly.verifier.Verify(context.Background(), signToken(t, globalOnly.keys["ES256"], baseClaims(globalOnly.issuer())))
+	requireAuthError(t, err, ReasonUnsupportedAlg)
+}
+
+func TestClaimsValidationNegative(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	k := h.keys["PS256"]
+	now := time.Now().UTC()
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"expired", func(c map[string]any) { c["exp"] = now.Add(-5 * time.Minute).Unix() }, ReasonExpired},
+		{"not yet valid", func(c map[string]any) { c["nbf"] = now.Add(5 * time.Minute).Unix() }, ReasonNotYetValid},
+		{"iat in future", func(c map[string]any) { c["iat"] = now.Add(5 * time.Minute).Unix() }, ReasonNotYetValid},
+		{"wrong audience", func(c map[string]any) { c["aud"] = "other-api" }, ReasonWrongAudience},
+		{"wrong audience array", func(c map[string]any) { c["aud"] = []string{"a", "b"} }, ReasonWrongAudience},
+		{"missing subject", func(c map[string]any) { delete(c, "sub") }, ReasonInvalidClaims},
+		{"blank subject", func(c map[string]any) { c["sub"] = "   " }, ReasonInvalidClaims},
+		{"subject with control chars", func(c map[string]any) { c["sub"] = "evil\r\nX-Evil: 1" }, ReasonInvalidClaims},
+		{"missing expiry", func(c map[string]any) { delete(c, "exp") }, ReasonInvalidClaims},
+		{"expiry wrong type", func(c map[string]any) { c["exp"] = "tomorrow" }, ReasonInvalidClaims},
+		{"missing audience", func(c map[string]any) { delete(c, "aud") }, ReasonInvalidClaims},
+		{"empty audience array", func(c map[string]any) { c["aud"] = []string{} }, ReasonInvalidClaims},
+		{"scope wrong type", func(c map[string]any) { c["scope"] = 42 }, ReasonInvalidClaims},
+		{"scope with control chars", func(c map[string]any) { c["scope"] = "read\nwrite" }, ReasonInvalidClaims},
+		{"client id with control chars", func(c map[string]any) { c["client_id"] = "client\r\nX-Evil: 1" }, ReasonInvalidClaims},
+		{"unknown issuer", func(c map[string]any) { c["iss"] = "https://wrong-issuer.invalid" }, ReasonUnknownIssuer},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := baseClaims(h.issuer())
+			tc.mutate(claims)
+			_, err := h.verifier.Verify(context.Background(), signToken(t, k, claims))
+			requireAuthError(t, err, tc.want)
+		})
+	}
+}
+
+func TestClaimsValidVariants(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	k := h.keys["PS256"]
+
+	t.Run("audience array and scope string", func(t *testing.T) {
+		claims := baseClaims(h.issuer())
+		claims["aud"] = []string{"other", "resource-api"}
+		claims["scope"] = "read write admin"
+		delete(claims, "client_id")
+		claims["azp"] = "azp-client"
+		id, err := h.verifier.Verify(context.Background(), signToken(t, k, claims))
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		if len(id.Audiences) != 2 || id.Audiences[1] != "resource-api" {
+			t.Fatalf("audiences = %v", id.Audiences)
+		}
+		if len(id.Scopes) != 3 || id.Scopes[2] != "admin" {
+			t.Fatalf("scopes = %v", id.Scopes)
+		}
+		if id.ClientID != "azp-client" {
+			t.Fatalf("client id = %q", id.ClientID)
+		}
+	})
+
+	t.Run("clock skew accepted", func(t *testing.T) {
+		claims := baseClaims(h.issuer())
+		claims["exp"] = time.Now().Add(-10 * time.Second).Unix()
+		if _, err := h.verifier.Verify(context.Background(), signToken(t, k, claims)); err != nil {
+			t.Fatalf("token within 30s skew should be valid: %v", err)
+		}
+	})
+
+	t.Run("clock skew exceeded", func(t *testing.T) {
+		strict := newTestHarness(t, func(cfg *config.Config) {
+			cfg.Token.ClockSkew = config.Duration{Duration: 5 * time.Second}
+		}, nil)
+		claims := baseClaims(strict.issuer())
+		claims["exp"] = time.Now().Add(-10 * time.Second).Unix()
+		_, err := strict.verifier.Verify(context.Background(), signToken(t, strict.keys["PS256"], claims))
+		requireAuthError(t, err, ReasonExpired)
+	})
+}
+
+func TestExtraClaimHeaders(t *testing.T) {
+	h := newTestHarness(t, func(cfg *config.Config) {
+		cfg.Headers.Identity.ExtraClaims = map[string]string{
+			"X-Gorp-Tenant":  "tenant_id",
+			"X-Gorp-Roles":   "roles",
+			"X-Gorp-Missing": "missing_claim",
+		}
+	}, nil)
+	k := h.keys["PS256"]
+
+	claims := baseClaims(h.issuer())
+	claims["tenant_id"] = "acme"
+	claims["roles"] = []string{"admin", "ops"}
+	id, err := h.verifier.Verify(context.Background(), signToken(t, k, claims))
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if id.ExtraHeaders["X-Gorp-Tenant"] != "acme" || id.ExtraHeaders["X-Gorp-Roles"] != "admin ops" {
+		t.Fatalf("unexpected extra headers: %v", id.ExtraHeaders)
+	}
+	if _, ok := id.ExtraHeaders["X-Gorp-Missing"]; ok {
+		t.Fatalf("missing claim should be omitted: %v", id.ExtraHeaders)
+	}
+
+	claims["tenant_id"] = 123
+	id, err = h.verifier.Verify(context.Background(), signToken(t, k, claims))
+	if err != nil || id.ExtraHeaders["X-Gorp-Tenant"] != "123" {
+		t.Fatalf("numeric extra claim: id=%+v err=%v", id, err)
+	}
+
+	claims["tenant_id"] = map[string]any{"nested": true}
+	_, err = h.verifier.Verify(context.Background(), signToken(t, k, claims))
+	requireAuthError(t, err, ReasonInvalidClaims)
+
+	claims["tenant_id"] = "bad\r\nX-Evil: 1"
+	_, err = h.verifier.Verify(context.Background(), signToken(t, k, claims))
+	requireAuthError(t, err, ReasonInvalidClaims)
+}
+
+func TestTokenStructureAndSignatureFailures(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	k := h.keys["PS256"]
+	valid := signToken(t, k, baseClaims(h.issuer()))
+
+	t.Run("tampered signature", func(t *testing.T) {
+		_, err := h.verifier.Verify(context.Background(), tamperSignature(t, valid))
+		requireAuthError(t, err, ReasonBadSignature)
+	})
+	t.Run("tampered payload", func(t *testing.T) {
+		_, err := h.verifier.Verify(context.Background(), tamperPayload(t, valid))
+		requireAuthError(t, err, ReasonBadSignature)
+	})
+	t.Run("unknown kid", func(t *testing.T) {
+		token := signTokenWithKid(t, k, "unknown-kid", baseClaims(h.issuer()))
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonUnknownKid)
+	})
+	t.Run("missing kid", func(t *testing.T) {
+		token := signTokenWithoutKid(t, k, baseClaims(h.issuer()))
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+	t.Run("token too large", func(t *testing.T) {
+		_, err := h.verifier.Verify(context.Background(), strings.Repeat("a", 12289))
+		requireAuthError(t, err, ReasonTokenTooLarge)
+	})
+	t.Run("malformed tokens", func(t *testing.T) {
+		for _, token := range []string{"a", "a.b", "a.b.c", "!!!.@@@.###", "eyJhbGciOiJQUzI1NiJ9.@@@.c2ln"} {
+			_, err := h.verifier.Verify(context.Background(), token)
+			requireAuthError(t, err, ReasonInvalidToken)
+		}
+	})
+	t.Run("missing issuer claim", func(t *testing.T) {
+		claims := baseClaims(h.issuer())
+		delete(claims, "iss")
+		_, err := h.verifier.Verify(context.Background(), signToken(t, k, claims))
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+	t.Run("alg none rejected", func(t *testing.T) {
+		token := rawToken(t, map[string]any{"alg": "none", "kid": k.kid}, baseClaims(h.issuer()))
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonUnsupportedAlg)
+	})
+	t.Run("hmac alg rejected", func(t *testing.T) {
+		token := rawToken(t, map[string]any{"alg": "HS256", "kid": k.kid}, baseClaims(h.issuer()))
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonUnsupportedAlg)
+	})
+	t.Run("unknown supported-family alg rejected", func(t *testing.T) {
+		token := rawToken(t, map[string]any{"alg": "PS512", "kid": k.kid}, baseClaims(h.issuer()))
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonUnsupportedAlg)
+	})
+	t.Run("token empty", func(t *testing.T) {
+		_, err := h.verifier.Verify(context.Background(), "")
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+}
+
+func rawToken(t *testing.T, header, claims map[string]any) string {
+	t.Helper()
+	hb, err := json.Marshal(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb) + ".c2ln"
+}
+
+func TestKeyValidation(t *testing.T) {
+	t.Run("weak RSA key rejected", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kid := "weak-rsa"
+		jwk := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: kid, Algorithm: "PS256", Use: "sig"}
+		verifier, _ := newHarnessWithJWKS(t, []jose.JSONWebKey{jwk}, []string{"PS256"})
+		key := &testKey{alg: "PS256", kid: kid, joseAlg: jose.PS256, signerKey: priv}
+		token := signToken(t, key, baseClaims(verifierIssuer(verifier)))
+		_, err = verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonWeakKey)
+	})
+
+	t.Run("key algorithm mismatch rejected", func(t *testing.T) {
+		keys := allTestKeys(t)
+		k := keys["PS256"]
+		jwk := k.jwk
+		jwk.Algorithm = "PS384"
+		verifier, server := newHarnessWithJWKS(t, []jose.JSONWebKey{jwk}, []string{"PS256"})
+		token := signToken(t, k, baseClaims(server.URL()))
+		_, err := verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonKeyAlgorithmMismatch)
+	})
+
+	t.Run("key use mismatch rejected", func(t *testing.T) {
+		keys := allTestKeys(t)
+		k := keys["PS256"]
+		jwk := k.jwk
+		jwk.Use = "enc"
+		verifier, server := newHarnessWithJWKS(t, []jose.JSONWebKey{jwk}, []string{"PS256"})
+		token := signToken(t, k, baseClaims(server.URL()))
+		_, err := verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+}
+
+// verifierIssuer extracts the configured issuer from a verifier's JWKS manager.
+func verifierIssuer(v *Verifier) string {
+	if v.jwks != nil && len(v.jwks.order) > 0 {
+		return v.jwks.order[0]
+	}
+	return ""
+}

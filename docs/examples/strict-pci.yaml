@@ -1,0 +1,96 @@
+server:
+  listen: ":8080"
+  max_header_bytes: 1048576
+  max_request_body_bytes: 1048576
+  max_url_length: 4096
+  max_in_flight: 1500
+  request_id_header: "X-Request-Id"
+  drain_delay: 2s
+  shutdown_timeout: 10s
+  read_header_timeout: 5s
+  idle_timeout: 60s
+
+metrics:
+  listen: ":9090"
+
+admin:
+  listen: "127.0.0.1:9091"
+  pprof_enabled: false
+
+logging:
+  access_log_sample_rate: 0
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 16384
+  algorithms: [PS256, ES256, ML-DSA-65]
+
+headers:
+  allowlist_file: "strict-pci.allowlist.yaml"
+  identity:
+    authenticated: "X-Bank-Authenticated"
+    subject: "X-Bank-Subject"
+    issuer: "X-Bank-Issuer"
+    client_id: "X-Bank-Client-Id"
+    audience: "X-Bank-Audience"
+    scope: "X-Bank-Scope"
+    token_expiry: "X-Bank-Token-Expiry"
+    extra_claims:
+      X-Bank-Tenant: tenant_id
+      X-Bank-Roles: roles
+  response_headers:
+    strip: [Server, X-Powered-By, X-AspNet-Version, Via]
+    set:
+      X-Content-Type-Options: nosniff
+      X-Frame-Options: DENY
+      Referrer-Policy: no-referrer
+      Cache-Control: no-store
+
+issuers:
+  - issuer: "https://idp.bank.example.com"
+    jwks_url: "https://idp.bank.example.com/.well-known/jwks.json"
+    audiences: [card-api, customer-api]
+    algorithms: [PS256, ES256, ML-DSA-65]
+    refresh_interval: 2m
+    refresh_timeout: 5s
+
+routes:
+  - path: "/health"
+    upstream: "http://health.bank.internal:9000"
+    auth: false
+    header_allowlist: []
+
+  - path: "/v1/cards"
+    upstreams:
+      - "http://cards-1.bank.internal:9000"
+      - "http://cards-2.bank.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.bank.example.com"]
+    allowed_audiences: [card-api]
+    required_scopes: [cards:read]
+    header_allowlist: [Content-Type, Idempotency-Key, X-Request-Id, X-Correlation-Id]
+    upstream_timeout: 3s
+    request_timeout: 8s
+    retries: 0
+    max_in_flight: 300
+    max_idle_conns: 256
+    max_idle_conns_per_host: 128
+
+  - path: "/v2/reporting"
+    upstream: "http://reporting.bank.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.bank.example.com"]
+    allowed_audiences: [customer-api]
+    required_scopes: [reports:read]
+    upstream_timeout: 10s
+    request_timeout: 30s
+    retries: 1
+    max_in_flight: 100
+
+  - path: "/"
+    upstream: "http://bank-api.bank.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.bank.example.com"]
+    allowed_audiences: [card-api, customer-api]
+    header_allowlist: []
+    max_in_flight: 200

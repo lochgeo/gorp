@@ -1,0 +1,231 @@
+// Command gorp is a Go reverse proxy that verifies compact JWS access tokens.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/lochgeo/gorp/internal/app"
+	"github.com/lochgeo/gorp/internal/config"
+	"github.com/lochgeo/gorp/internal/metrics"
+)
+
+var (
+	version   = "dev"
+	commit    = "unknown"
+	buildDate = "unknown"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "gorp:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	configPath := flag.String("config", "", "path to YAML configuration file")
+	checkConfig := flag.Bool("check-config", false, "validate configuration and exit")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("gorp %s (commit %s, built %s)\n", version, commit, buildDate)
+		return nil
+	}
+	if *configPath == "" {
+		return fmt.Errorf("--config is required")
+	}
+	if *checkConfig {
+		if _, err := config.Load(*configPath); err != nil {
+			return err
+		}
+		fmt.Printf("configuration OK: %s\n", *configPath)
+		return nil
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	m := metrics.New(version)
+	runtimeApp, err := app.New(*configPath, version, commit, buildDate, logger, m)
+	if err != nil {
+		return err
+	}
+	cfg := runtimeApp.State().Config
+
+	liveHandler := healthHandler(func() (int, map[string]string) {
+		return http.StatusOK, map[string]string{"status": "ok"}
+	})
+	readyHandler := healthHandler(func() (int, map[string]string) {
+		code, reason := runtimeApp.Ready()
+		if code == http.StatusOK {
+			return code, map[string]string{"status": "ready"}
+		}
+		return code, map[string]string{"status": "not_ready", "reason": reason}
+	})
+
+	proxyMux := http.NewServeMux()
+	proxyMux.HandleFunc("/health/live", liveHandler)
+	proxyMux.HandleFunc("/health/ready", readyHandler)
+	proxyMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		runtimeApp.State().Proxy.ServeHTTP(w, r)
+	})
+
+	metricsMux := http.NewServeMux()
+	metricsMux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		runtimeApp.ObserveJWKSMetrics()
+		m.Handler().ServeHTTP(w, r)
+	})
+	metricsMux.HandleFunc("/health/live", liveHandler)
+	metricsMux.HandleFunc("/health/ready", readyHandler)
+
+	proxyLn, err := net.Listen("tcp", cfg.Server.Listen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
+	}
+	metricsLn, err := net.Listen("tcp", cfg.Metrics.Listen)
+	if err != nil {
+		_ = proxyLn.Close()
+		return fmt.Errorf("listen %s: %w", cfg.Metrics.Listen, err)
+	}
+	var adminLn net.Listener
+	var adminServer *http.Server
+	if cfg.Admin.Listen != "" {
+		adminLn, err = net.Listen("tcp", cfg.Admin.Listen)
+		if err != nil {
+			_ = proxyLn.Close()
+			_ = metricsLn.Close()
+			return fmt.Errorf("listen admin %s: %w", cfg.Admin.Listen, err)
+		}
+		adminMux := runtimeApp.AdminMux()
+		adminMux.HandleFunc("/health/live", liveHandler)
+		adminMux.HandleFunc("/health/ready", readyHandler)
+		adminServer = &http.Server{
+			Handler:           adminMux,
+			ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
+			IdleTimeout:       120 * time.Second,
+		}
+	} else if cfg.Admin.PprofEnabled {
+		_ = proxyLn.Close()
+		_ = metricsLn.Close()
+		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
+	}
+
+	proxyServer := &http.Server{
+		Handler:           proxyMux,
+		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
+		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
+	}
+	metricsServer := &http.Server{
+		Handler:           metricsMux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go runtimeApp.WatchConfig(bgCtx)
+
+	hupCh := make(chan os.Signal, 1)
+	notifyReloadSignals(hupCh)
+	defer stopReloadSignals(hupCh)
+	go func() {
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-hupCh:
+				runtimeApp.ReloadAndLog("sighup")
+			}
+		}
+	}()
+
+	errCh := make(chan error, 3)
+	serve := func(name string, srv *http.Server, ln net.Listener) {
+		logger.Info("gorp listening", "server", name, "addr", ln.Addr().String(), "version", version)
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("%s server: %w", name, serveErr)
+		}
+	}
+	go serve("proxy", proxyServer, proxyLn)
+	go serve("metrics", metricsServer, metricsLn)
+	if adminServer != nil {
+		go serve("admin", adminServer, adminLn)
+	}
+
+	var shutdownErr error
+	select {
+	case <-ctx.Done():
+		logger.Info("shutdown signal received; draining")
+	case shutdownErr = <-errCh:
+		logger.Error("server failed", "error", shutdownErr.Error())
+	}
+
+	runtimeApp.BeginDrain()
+	drainDelay := cfg.Server.DrainDelay.Duration
+	if drainDelay > 0 && shutdownErr == nil {
+		logger.Info("waiting for readiness drain", "drain_delay", drainDelay.String())
+		timer := time.NewTimer(drainDelay)
+		select {
+		case <-timer.C:
+		case extraErr := <-errCh:
+			shutdownErr = extraErr
+			timer.Stop()
+		}
+	}
+	bgCancel()
+
+	shutdownTimeout := cfg.Server.ShutdownTimeout.Duration
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 10 * time.Second
+	}
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+	if err := proxyServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
+		shutdownErr = fmt.Errorf("shutdown proxy server: %w", err)
+	}
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
+		shutdownErr = fmt.Errorf("shutdown metrics server: %w", err)
+	}
+	if adminServer != nil {
+		if err := adminServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
+			shutdownErr = fmt.Errorf("shutdown admin server: %w", err)
+		}
+	}
+	logger.Info("gorp stopped")
+	return shutdownErr
+}
+
+func healthHandler(status func() (int, map[string]string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
+		code, body := status()
+		writeJSON(w, code, body)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if status == http.StatusNoContent {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(payload)
+}

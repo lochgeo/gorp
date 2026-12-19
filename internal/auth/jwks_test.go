@@ -1,0 +1,250 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/lochgeo/gorp/internal/config"
+	"github.com/lochgeo/gorp/internal/metrics"
+)
+
+func TestJWKSPrivateKeyRejected(t *testing.T) {
+	keys := allTestKeys(t)
+	priv := keys["PS256"]
+	server := newJWKSServer([]jose.JSONWebKey{{
+		Key:       priv.signerKey,
+		KeyID:     priv.kid,
+		Algorithm: priv.alg,
+		Use:       "sig",
+	}})
+	t.Cleanup(server.Close)
+	mgr := NewJWKSManager([]IssuerSpec{{
+		Issuer:  server.URL(),
+		JWKSURL: server.URL() + "/.well-known/jwks.json",
+	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, DefaultJWKSOptions(), metrics.New("test"))
+	if mgr.Ready() {
+		t.Fatal("manager should not be ready before fetch")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errs := mgr.Start(ctx)
+	if len(errs) != 1 {
+		t.Fatalf("expected private JWKS to be rejected, errors=%v", errs)
+	}
+	if mgr.Ready() {
+		t.Fatal("manager should not be ready after rejected JWKS")
+	}
+}
+
+func TestJWKSConditionalRefreshCacheControlAndStatus(t *testing.T) {
+	keys := allTestKeys(t)
+	var mu sync.Mutex
+	phase := 0
+	requests := 0
+	var ifNoneMatch []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		requests++
+		ifNoneMatch = append(ifNoneMatch, r.Header.Get("If-None-Match"))
+		w.Header().Set("Content-Type", "application/json")
+		switch phase {
+		case 0:
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Cache-Control", "max-age=60")
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk, keys["ES256"].jwk}})
+		case 1:
+			if r.Header.Get("If-None-Match") != `"v1"` {
+				t.Errorf("phase 1 expected If-None-Match %q, got %q", `"v1"`, r.Header.Get("If-None-Match"))
+			}
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Cache-Control", "max-age=60")
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			w.Header().Set("ETag", `"v2"`)
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{keys["PS256"].jwk}})
+		}
+	}))
+	defer server.Close()
+
+	now := time.Now().UTC()
+	opts := DefaultJWKSOptions()
+	opts.TTL = time.Hour // Cache-Control max-age=60s must override this.
+	opts.Cooldown = 10 * time.Second
+	opts.Now = func() time.Time { return now }
+	cfg := &config.Config{
+		Token: config.TokenConfig{
+			ClockSkew:    config.Duration{Duration: 30 * time.Second},
+			MaxSizeBytes: 12288,
+			Algorithms:   []string{"PS256", "ES256"},
+		},
+		Issuers: []config.IssuerConfig{{
+			Issuer: server.URL, JWKSURL: server.URL, Audiences: []string{"resource-api"},
+			Algorithms: []string{"PS256", "ES256"},
+		}},
+	}
+	m := metrics.New("test")
+	mgr := NewJWKSManager([]IssuerSpec{{Issuer: server.URL, JWKSURL: server.URL}},
+		&HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if errs := mgr.Start(ctx); len(errs) != 0 {
+		t.Fatalf("Start: %v", errs)
+	}
+	verifier := NewVerifier(cfg, mgr, time.Now, m)
+	psToken := signToken(t, keys["PS256"], baseClaims(server.URL))
+	esToken := signToken(t, keys["ES256"], baseClaims(server.URL))
+	if _, err := verifier.Verify(ctx, psToken); err != nil {
+		t.Fatalf("PS256: %v", err)
+	}
+
+	getReq := func() (int, []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return requests, append([]string(nil), ifNoneMatch...)
+	}
+	status := mgr.Status()
+	if len(status) != 1 || !status[0].Ready || status[0].KeyCount != 2 || !status[0].ETag || status[0].LastResult != "success" {
+		t.Fatalf("unexpected initial status: %+v", status)
+	}
+	// Before max-age expires, MaybeRefresh should be a no-op.
+	now = now.Add(59 * time.Second)
+	if err := mgr.IssuerCache(server.URL).MaybeRefresh(ctx); err != nil {
+		t.Fatalf("early MaybeRefresh: %v", err)
+	}
+	if reqCount, _ := getReq(); reqCount != 1 {
+		t.Fatalf("requests before max-age = %d, want 1", reqCount)
+	}
+
+	// After max-age, conditional refresh returns 304 and keeps cached keys.
+	now = now.Add(2 * time.Second)
+	mu.Lock()
+	phase = 1
+	mu.Unlock()
+	if err := mgr.IssuerCache(server.URL).MaybeRefresh(ctx); err != nil {
+		t.Fatalf("conditional MaybeRefresh: %v", err)
+	}
+	reqCount, inm := getReq()
+	if reqCount != 2 || inm[1] != `"v1"` {
+		t.Fatalf("conditional request not sent: requests=%d inm=%v", reqCount, inm)
+	}
+	if _, err := verifier.Verify(ctx, esToken); err != nil {
+		t.Fatalf("ES256 after 304: %v", err)
+	}
+	status = mgr.Status()
+	if status[0].KeyCount != 2 || status[0].LastResult != "not_modified" || status[0].LastError != "" {
+		t.Fatalf("unexpected status after 304: %+v", status[0])
+	}
+
+	// Next conditional refresh returns a rotated key set with only PS256.
+	now = now.Add(61 * time.Second)
+	mu.Lock()
+	phase = 2
+	mu.Unlock()
+	if err := mgr.IssuerCache(server.URL).MaybeRefresh(ctx); err != nil {
+		t.Fatalf("rotation MaybeRefresh: %v", err)
+	}
+	reqCount, inm = getReq()
+	if reqCount != 3 || inm[2] != `"v1"` {
+		t.Fatalf("rotation conditional request mismatch: requests=%d inm=%v", reqCount, inm)
+	}
+	if _, err := verifier.Verify(ctx, psToken); err != nil {
+		t.Fatalf("PS256 after rotation: %v", err)
+	}
+	_, err := verifier.Verify(ctx, esToken)
+	requireAuthError(t, err, ReasonUnknownKid)
+	status = mgr.Status()
+	if status[0].KeyCount != 1 || status[0].LastResult != "success" || len(status[0].Kids) != 1 || status[0].Kids[0] != keys["PS256"].kid {
+		t.Fatalf("unexpected status after rotation: %+v", status[0])
+	}
+	if reqCount, _ := getReq(); reqCount != 3 {
+		t.Fatalf("unknown kid within cooldown triggered extra fetch: requests=%d", reqCount)
+	}
+}
+
+func TestJWKSCacheHitRefreshAndCooldown(t *testing.T) {
+	keys := allTestKeys(t)
+	server := newJWKSServer([]jose.JSONWebKey{keys["PS256"].jwk})
+	t.Cleanup(server.Close)
+
+	now := time.Now().UTC()
+	opts := DefaultJWKSOptions()
+	opts.Cooldown = 10 * time.Second
+	opts.TTL = time.Hour
+	opts.Now = func() time.Time { return now }
+
+	cfg := &config.Config{
+		Token: config.TokenConfig{
+			ClockSkew:    config.Duration{Duration: 30 * time.Second},
+			MaxSizeBytes: 12288,
+			Algorithms:   []string{"PS256", "ES256"},
+		},
+		Issuers: []config.IssuerConfig{{
+			Issuer:     server.URL(),
+			JWKSURL:    server.URL() + "/.well-known/jwks.json",
+			Audiences:  []string{"resource-api"},
+			Algorithms: []string{"PS256", "ES256"},
+		}},
+	}
+	m := metrics.New("test")
+	mgr := NewJWKSManager([]IssuerSpec{{
+		Issuer:  server.URL(),
+		JWKSURL: server.URL() + "/.well-known/jwks.json",
+	}}, &HTTPJWKSSource{Client: &http.Client{Timeout: 5 * time.Second}}, opts, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if errs := mgr.Start(ctx); len(errs) != 0 {
+		t.Fatalf("Start errors: %v", errs)
+	}
+	if !mgr.Ready() {
+		t.Fatal("manager should be ready after Start")
+	}
+	verifier := NewVerifier(cfg, mgr, time.Now, m)
+
+	if _, err := verifier.Verify(ctx, signToken(t, keys["PS256"], baseClaims(server.URL()))); err != nil {
+		t.Fatalf("PS256 verify: %v", err)
+	}
+	if got := server.hits.Load(); got != 1 {
+		t.Fatalf("JWKS hits after cached verify = %d, want 1", got)
+	}
+
+	// Rotate: add ES256 key, advance clock past cooldown, and verify an ES256 token.
+	server.SetKeys([]jose.JSONWebKey{keys["PS256"].jwk, keys["ES256"].jwk})
+	now = now.Add(11 * time.Second)
+	if _, err := verifier.Verify(ctx, signToken(t, keys["ES256"], baseClaims(server.URL()))); err != nil {
+		t.Fatalf("ES256 verify after rotation: %v", err)
+	}
+	if got := server.hits.Load(); got != 2 {
+		t.Fatalf("JWKS hits after unknown kid refresh = %d, want 2", got)
+	}
+
+	// Unknown kid attempts inside cooldown must not hammer the JWKS endpoint.
+	now = now.Add(11 * time.Second)
+	unknown := signTokenWithKid(t, keys["PS256"], "still-unknown", baseClaims(server.URL()))
+	_, err := verifier.Verify(ctx, unknown)
+	requireAuthError(t, err, ReasonUnknownKid)
+	if got := server.hits.Load(); got != 3 {
+		t.Fatalf("JWKS hits after first unknown kid = %d, want 3", got)
+	}
+	_, err = verifier.Verify(ctx, unknown)
+	requireAuthError(t, err, ReasonUnknownKid)
+	if got := server.hits.Load(); got != 3 {
+		t.Fatalf("JWKS hits inside cooldown = %d, want 3", got)
+	}
+
+	// TTL-based background refresh.
+	now = now.Add(2 * time.Hour)
+	if err := mgr.IssuerCache(server.URL()).MaybeRefresh(ctx); err != nil {
+		t.Fatalf("MaybeRefresh: %v", err)
+	}
+	if got := server.hits.Load(); got != 4 {
+		t.Fatalf("JWKS hits after TTL refresh = %d, want 4", got)
+	}
+}

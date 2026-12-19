@@ -1,0 +1,88 @@
+server:
+  listen: ":8080"
+  max_header_bytes: 1048576
+  max_request_body_bytes: 1048576
+  max_url_length: 4096
+  max_in_flight: 600
+  request_id_header: "X-Request-Id"
+  drain_delay: 2s
+  shutdown_timeout: 15s
+  read_header_timeout: 5s
+  idle_timeout: 60s
+
+metrics:
+  listen: ":9090"
+
+admin:
+  listen: "127.0.0.1:9091"
+  pprof_enabled: false
+
+logging:
+  access_log_sample_rate: 0
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 12288
+  algorithms: [ES256, PS256, ML-DSA-65]
+
+headers:
+  allowlist_file: "high-volume.allowlist.yaml"
+  identity:
+    extra_claims:
+      X-Gorp-Tenant: tenant_id
+  response_headers:
+    strip: [Server, X-Powered-By]
+    set:
+      X-Content-Type-Options: nosniff
+
+issuers:
+  - issuer: "https://idp.example.com"
+    jwks_url: "https://idp.example.com/.well-known/jwks.json"
+    audiences: [catalog-api, search-api]
+    algorithms: [ES256, PS256, ML-DSA-65]
+    refresh_interval: 5m
+    refresh_timeout: 3s
+
+routes:
+  - path: "/health"
+    upstream: "http://health.internal:9000"
+    auth: false
+    header_allowlist: []
+    max_in_flight: 100
+
+  - path: "/search"
+    upstreams:
+      - "http://search-1.internal:9000"
+      - "http://search-2.internal:9000"
+      - "http://search-3.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.example.com"]
+    allowed_audiences: [search-api, catalog-api]
+    required_scopes: [search:query]
+    header_allowlist: [Accept, Accept-Encoding, X-Request-Id]
+    upstream_timeout: 1s
+    request_timeout: 4s
+    upstream_cooldown: 10s
+    retries: 2
+    max_in_flight: 400
+    max_idle_conns: 512
+    max_idle_conns_per_host: 256
+    max_conns_per_host: 0
+
+  - path: "/catalog"
+    upstreams:
+      - "http://catalog-1.internal:9000"
+      - "http://catalog-2.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.example.com"]
+    allowed_audiences: [catalog-api]
+    required_scopes: [catalog:read]
+    header_allowlist: [Accept, Accept-Encoding, If-None-Match, X-Request-Id]
+    upstream_timeout: 2s
+    request_timeout: 5s
+    upstream_cooldown: 10s
+    retries: 1
+    max_in_flight: 400
+    max_idle_conns: 512
+    max_idle_conns_per_host: 256
+    max_conns_per_host: 0

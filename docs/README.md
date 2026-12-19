@@ -1,0 +1,76 @@
+# Gorp Documentation
+
+Gorp is a single-binary HTTP reverse proxy that verifies compact JWS access tokens before forwarding a request upstream. It is designed to sit inside a trusted network boundary behind a TLS-terminating ingress or service mesh, keep token verification local (no per-request introspection calls), and stay predictable under tight CPU limits.
+
+This documentation describes the configuration and behavior of the Gorp code in this repository (`v0.1`). Every YAML field shown here is validated by `gorp --config <file> --check-config`; unknown fields are rejected.
+
+## Start here
+
+- **New to Gorp?** Read [Getting started](getting-started.md), then [Architecture](architecture.md).
+- **Configuring a deployment?** Keep [Configuration reference](configuration.md) open next to [Authentication](authentication.md), [Headers](headers.md), and [Routing and resilience](routing-and-resilience.md).
+- **Running it in production?** Read [Operations](operations.md), [Kubernetes](kubernetes.md), and [Performance and sizing](performance.md).
+- **Looking for a concrete design?** Browse the [Enterprise recipes](enterprise-recipes.md), the [example configurations](examples.md), and the ready-to-validate files in [`examples/`](examples/minimal.yaml).
+- **Something is failing?** Start with [Troubleshooting](troubleshooting.md).
+
+## Documentation map
+
+| Page | What it covers |
+|---|---|
+| [Getting started](getting-started.md) | Mental model, first configuration, running the binary, first authenticated request, common first-run mistakes |
+| [Architecture](architecture.md) | Components, request lifecycle, immutable state, auth pipeline, JWKS cache, transport, concurrency model |
+| [Configuration reference](configuration.md) | Every YAML field, defaults, validation rules, environment overrides, reload rules, complete annotated configs |
+| [Authentication](authentication.md) | Compact JWS verification, supported algorithms, claims rules, JWKS refresh and key rotation, failure matrix, issuer testing |
+| [Headers](headers.md) | Inbound header handling, global and per-route allowlists, identity headers, extra claim mapping, request IDs, response header hygiene |
+| [Routing and resilience](routing-and-resilience.md) | Prefix routing, multiple upstreams, round-robin, passive health, retries, timeouts, connection pools, request limits, overload protection |
+| [Operations](operations.md) | Process lifecycle, hot reload, graceful drain, health/admin endpoints, metrics reference, logging, security operations |
+| [Kubernetes](kubernetes.md) | Reference manifests, probes, termination flow, ConfigMap reloads, scaling, network policy, zero-downtime checklist |
+| [Performance and sizing](performance.md) | Measured CPU/latency data, capacity planning, Kubernetes sizing math, tuning guidance, benchmark methodology |
+| [Troubleshooting](troubleshooting.md) | Failure reasons, status codes, startup errors, JWKS issues, reload problems, performance diagnosis |
+| [Enterprise recipes](enterprise-recipes.md) | Index and selection guide for the recipe library |
+| [Banking: tiered access](recipes/banking-tiered-access.md) | Separation of read/write payment routes, scopes, strict headers, idempotency keys, auditability |
+| [Multi-issuer workforce + partners](recipes/multi-issuer-workforce-and-partners.md) | Workforce IdP and partner IdP side by side, route-level issuer/audience restrictions, rotation |
+| [Post-quantum migration](recipes/pqc-migration.md) | Phased move from RSA/ECDSA to ML-DSA, overlap windows, capacity tradeoffs, rollback |
+| [Strict PCI-style headers](recipes/strict-pci-headers.md) | Minimal allowlists, custom identity headers, response hygiene, spoof-proofing, verification commands |
+| [High-volume tuning](recipes/high-volume-tuning.md) | Upstream balancing, pooling, timeouts, concurrency caps, sizing above 1,000 RPS |
+| [Multi-tenant SaaS](recipes/multi-tenant-saas.md) | Tenant claims to headers, per-prefix policies, upstream isolation, pitfalls to avoid |
+
+## Reading paths
+
+**"I need to get a gateway in front of our API this sprint."**
+1. [Getting started](getting-started.md)
+2. [Configuration reference](configuration.md) sections *Server* and *Routes*
+3. [Authentication](authentication.md) sections *Issuers* and *Claims*
+4. [Operations](operations.md) sections *Health* and *Metrics*
+5. [Kubernetes](kubernetes.md) if you deploy in-cluster
+
+**"Our security team wants least-privilege headers and no token leakage."**
+1. [Headers](headers.md) — start with *Default behavior* and *Spoofing and sanitization*
+2. [Strict PCI-style headers recipe](recipes/strict-pci-headers.md)
+3. [Troubleshooting](troubleshooting.md) if upstream stops receiving a header it needs
+
+**"We are migrating to post-quantum signatures."**
+1. [Authentication](authentication.md) — algorithms and JWKS rotation
+2. [Post-quantum migration recipe](recipes/pqc-migration.md)
+3. [Performance and sizing](performance.md) for the CPU cost per algorithm
+
+**"We are getting 503s or high p99 latency."**
+1. [Routing and resilience](routing-and-resilience.md)
+2. [Performance and sizing](performance.md)
+3. [Troubleshooting](troubleshooting.md) — sections *Overload* and *Upstream errors*
+
+## Scope and non-goals (v0.1)
+
+Gorp deliberately stays small and keeps the request path predictable:
+
+- **Included:** compact JWS verification, JWKS caching/refresh, claims/scope/issuer/audience policies, header allowlists and identity injection, response header hygiene, multi-upstream round-robin with passive health, bounded retries for bodyless idempotent requests, request limits, overload protection, hot reload, graceful drain, Prometheus metrics, admin endpoints, sampled access logs.
+- **Not included:** TLS termination (terminate at ingress/mesh), token introspection, JWE/encrypted tokens, response caching, WAF/DLP body inspection, per-client rate limiting, weighted or least-connections load balancing, active upstream health checks, clustering/distributed state, or custom CA/mTLS settings for upstreams.
+- Gorp never handles private signing keys and never forwards the client's `Authorization` header upstream.
+
+## Conventions used in these docs
+
+- YAML snippets show field names exactly as accepted by the strict configuration parser.
+- Placeholder hosts use `.example.com`, `.internal`, or `localhost`. Replace them with values valid in your environment; `--check-config` only validates syntax and consistency, not DNS or reachability.
+- Relative `headers.allowlist_file` paths are resolved relative to the **main configuration file's directory**, not the process working directory.
+- Durations use Go duration syntax: `250ms`, `30s`, `5m`, `1h30m`.
+- Example tokens and curl commands assume bash-style shell variables such as `$TOKEN`.
+- The companion development workspace (`gorp-lab/`, not part of this repository) provides a local JWKS server, resource echo server, token generator, and load generator for trying the examples hands-on.

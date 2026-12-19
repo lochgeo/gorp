@@ -1,0 +1,923 @@
+// Package proxy implements Gorp's authenticated reverse proxy handler.
+package proxy
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/textproto"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/lochgeo/gorp/internal/auth"
+	"github.com/lochgeo/gorp/internal/config"
+	"github.com/lochgeo/gorp/internal/metrics"
+)
+
+const (
+	defaultUpstreamTimeout  = 30 * time.Second
+	defaultUpstreamCooldown = 5 * time.Second
+	defaultMaxIdleConns     = 256
+	defaultMaxIdlePerHost   = 128
+	maxRetries              = 3
+)
+
+// TokenVerifier validates a bearer token and returns its identity.
+type TokenVerifier interface {
+	Verify(ctx context.Context, token string) (*auth.Identity, error)
+}
+
+type identityHeaderNames struct {
+	authenticated string
+	subject       string
+	issuer        string
+	clientID      string
+	audience      string
+	scope         string
+	tokenExpiry   string
+}
+
+func defaultIdentityHeaders() identityHeaderNames {
+	return identityHeaderNames{
+		authenticated: "X-Gorp-Authenticated",
+		subject:       "X-Gorp-Subject",
+		issuer:        "X-Gorp-Issuer",
+		clientID:      "X-Gorp-Client-Id",
+		audience:      "X-Gorp-Audience",
+		scope:         "X-Gorp-Scope",
+		tokenExpiry:   "X-Gorp-Token-Expiry",
+	}
+}
+
+func resolveIdentityHeaders(cfg config.IdentityHeadersConfig) identityHeaderNames {
+	d := defaultIdentityHeaders()
+	if cfg.Authenticated != "" {
+		d.authenticated = cfg.Authenticated
+	}
+	if cfg.Subject != "" {
+		d.subject = cfg.Subject
+	}
+	if cfg.Issuer != "" {
+		d.issuer = cfg.Issuer
+	}
+	if cfg.ClientID != "" {
+		d.clientID = cfg.ClientID
+	}
+	if cfg.Audience != "" {
+		d.audience = cfg.Audience
+	}
+	if cfg.Scope != "" {
+		d.scope = cfg.Scope
+	}
+	if cfg.TokenExpiry != "" {
+		d.tokenExpiry = cfg.TokenExpiry
+	}
+	return d
+}
+
+type headerKV struct {
+	name  string
+	value string
+}
+
+type compiledRoute struct {
+	path             string
+	config           config.RouteConfig
+	requiresAuth     bool
+	allowedIssuers   map[string]struct{}
+	allowedAudiences map[string]struct{}
+	requiredScopes   []string
+	allowedHeaders   map[string]struct{} // nil means allowlist disabled for this route
+	maxInFlight      int64
+	inflight         *atomic.Int64
+	requestTimeout   time.Duration
+	proxy            *httputil.ReverseProxy
+	transport        *routeTransport
+}
+
+// Handler routes and authenticates incoming requests before proxying them upstream.
+type Handler struct {
+	routes               []compiledRoute
+	verifier             TokenVerifier
+	metrics              *metrics.Metrics
+	logger               *slog.Logger
+	allowedHeaders       map[string]struct{} // global allowlist; nil when disabled
+	globalMaxInFlight    int64
+	globalInflight       atomic.Int64
+	maxRequestBodyBytes  int64
+	maxURLLength         int
+	requestIDHeader      string
+	identity             identityHeaderNames
+	reservedHeaders      map[string]struct{}
+	extraHeaderNames     map[string]struct{}
+	responseStrip        []string
+	responseSet          []headerKV
+	reqIDPrefix          string
+	reqIDCounter         atomic.Uint64
+	accessLogSampleEvery uint64
+	accessLogCounter     atomic.Uint64
+}
+
+// New builds a proxy handler from configuration.
+func New(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger) (*Handler, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var globalAllowed map[string]struct{}
+	if cfg.HeaderAllowlistConfigured {
+		globalAllowed = compileAllowlist(cfg.HeaderAllowlist)
+	}
+
+	identity := resolveIdentityHeaders(cfg.Headers.Identity)
+	reserved := make(map[string]struct{})
+	for _, name := range []string{
+		identity.authenticated, identity.subject, identity.issuer,
+		identity.clientID, identity.audience, identity.scope, identity.tokenExpiry,
+	} {
+		if name != "" {
+			reserved[textproto.CanonicalMIMEHeaderKey(name)] = struct{}{}
+		}
+	}
+	extraNames := make(map[string]struct{}, len(cfg.Headers.Identity.ExtraClaims))
+	for header := range cfg.Headers.Identity.ExtraClaims {
+		canonical := textproto.CanonicalMIMEHeaderKey(header)
+		extraNames[canonical] = struct{}{}
+		reserved[canonical] = struct{}{}
+	}
+
+	requestIDHeader := ""
+	if cfg.Server.RequestIDHeader != "" {
+		requestIDHeader = textproto.CanonicalMIMEHeaderKey(cfg.Server.RequestIDHeader)
+	}
+
+	responseStrip := make([]string, 0, len(cfg.Headers.ResponseHeaders.Strip))
+	for _, name := range cfg.Headers.ResponseHeaders.Strip {
+		responseStrip = append(responseStrip, textproto.CanonicalMIMEHeaderKey(name))
+	}
+	responseSet := make([]headerKV, 0, len(cfg.Headers.ResponseHeaders.Set))
+	for name, value := range cfg.Headers.ResponseHeaders.Set {
+		responseSet = append(responseSet, headerKV{name: textproto.CanonicalMIMEHeaderKey(name), value: value})
+	}
+	sort.Slice(responseSet, func(i, j int) bool { return responseSet[i].name < responseSet[j].name })
+
+	routes := make([]compiledRoute, 0, len(cfg.Routes))
+	for _, rc := range cfg.Routes {
+		routePath := rc.Path
+		transport, err := newRouteTransport(routePath, rc, m)
+		if err != nil {
+			return nil, err
+		}
+		rp := &httputil.ReverseProxy{
+			Transport: transport,
+		}
+		if fast := transport.fastTarget; fast != nil {
+			target := fast.url
+			rp.Director = func(req *http.Request) {
+				req.URL.Scheme = target.Scheme
+				req.URL.Host = target.Host
+			}
+		} else {
+			rp.Director = func(req *http.Request) {
+				// The routeTransport replaces scheme/host (and joins any target base path)
+				// per attempt so it can load-balance and retry across upstreams.
+				req.URL.Scheme = "http"
+				req.URL.Host = "gorp-upstream.invalid"
+			}
+		}
+		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			status, code := proxyErrorResponse(err)
+			if status == http.StatusRequestEntityTooLarge {
+				m.IncRejected(routePath, "body_too_large")
+			} else {
+				m.IncUpstreamError(routePath)
+			}
+			logger.Warn("upstream proxy error", "route", routePath, "error", err)
+			writeJSON(w, status, map[string]string{"error": code})
+		}
+		var allowed map[string]struct{}
+		if rc.HeaderAllowlist != nil {
+			allowed = compileAllowlist(rc.HeaderAllowlist)
+		} else {
+			allowed = globalAllowed
+		}
+		cr := compiledRoute{
+			path:             rc.Path,
+			config:           rc,
+			requiresAuth:     rc.RequiresAuth(),
+			allowedIssuers:   stringSet(rc.AllowedIssuers),
+			allowedAudiences: stringSet(rc.AllowedAudiences),
+			requiredScopes:   append([]string(nil), rc.RequiredScopes...),
+			allowedHeaders:   allowed,
+			maxInFlight:      int64(rc.MaxInFlight),
+			inflight:         &atomic.Int64{},
+			requestTimeout:   rc.RequestTimeout.Duration,
+			proxy:            rp,
+			transport:        transport,
+		}
+		routes = append(routes, cr)
+	}
+	sort.SliceStable(routes, func(i, j int) bool {
+		return len(routes[i].path) > len(routes[j].path)
+	})
+
+	var prefix [4]byte
+	if _, err := rand.Read(prefix[:]); err != nil {
+		copy(prefix[:], []byte(strconv.FormatInt(time.Now().UnixNano(), 36)))
+	}
+
+	sampleEvery := uint64(0)
+	if cfg.Logging.AccessLogSampleRate > 0 {
+		if cfg.Logging.AccessLogSampleRate >= 1 {
+			sampleEvery = 1
+		} else {
+			sampleEvery = uint64(1 / cfg.Logging.AccessLogSampleRate)
+			if sampleEvery == 0 {
+				sampleEvery = 1
+			}
+		}
+	}
+
+	return &Handler{
+		routes:               routes,
+		verifier:             verifier,
+		metrics:              m,
+		logger:               logger,
+		allowedHeaders:       globalAllowed,
+		globalMaxInFlight:    int64(cfg.Server.MaxInFlight),
+		maxRequestBodyBytes:  cfg.Server.MaxRequestBodyBytes,
+		maxURLLength:         cfg.Server.MaxURLLength,
+		requestIDHeader:      requestIDHeader,
+		identity:             identity,
+		reservedHeaders:      reserved,
+		extraHeaderNames:     extraNames,
+		responseStrip:        responseStrip,
+		responseSet:          responseSet,
+		reqIDPrefix:          hex.EncodeToString(prefix[:]),
+		accessLogSampleEvery: sampleEvery,
+	}, nil
+}
+
+// CloseIdleConnections closes idle upstream connections held by this handler.
+func (h *Handler) CloseIdleConnections() {
+	if h == nil {
+		return
+	}
+	for i := range h.routes {
+		if h.routes[i].transport != nil {
+			h.routes[i].transport.CloseIdleConnections()
+		}
+	}
+}
+
+// ServeHTTP handles an incoming proxy request.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	requestID := h.nextRequestID(r.Header)
+	rec := &statusRecorder{
+		ResponseWriter:  w,
+		handler:         h,
+		requestIDHeader: h.requestIDHeader,
+		requestID:       requestID,
+	}
+
+	route := h.match(r.URL.Path)
+	if route == nil {
+		writeJSON(rec, http.StatusNotFound, map[string]string{"error": "not_found"})
+		h.metrics.ObserveRequest("unmatched", r.Method, rec.statusCode(), time.Since(start))
+		h.maybeLogAccess("unmatched", r, requestID, rec.statusCode(), time.Since(start), rec.bytes)
+		return
+	}
+	routePath := route.path
+
+	defer func() {
+		duration := time.Since(start)
+		status := rec.statusCode()
+		h.metrics.ObserveRequest(routePath, r.Method, status, duration)
+		h.metrics.AddResponseBytes(routePath, rec.bytes)
+		h.maybeLogAccess(routePath, r, requestID, status, duration, rec.bytes)
+	}()
+
+	limited := h.applyRequestLimits(rec, r, routePath)
+	if limited == nil {
+		return
+	}
+	r = limited
+
+	// Concurrency limiting: global then per-route.
+	if !h.acquireGlobal() {
+		h.metrics.IncRejected(routePath, auth.ReasonOverloaded)
+		rejectOverloaded(rec)
+		return
+	}
+	defer h.releaseGlobal()
+	if !route.acquireInflight() {
+		h.metrics.IncRejected(routePath, auth.ReasonOverloaded)
+		rejectOverloaded(rec)
+		return
+	}
+	defer route.releaseInflight()
+	h.metrics.InflightInc(routePath)
+	defer h.metrics.InflightDec(routePath)
+
+	if route.requestTimeout > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), route.requestTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
+
+	var identity *auth.Identity
+	if route.requiresAuth {
+		token, bearerErr := extractBearer(r.Header.Get("Authorization"))
+		if bearerErr != nil {
+			h.metrics.IncAuthFailure("", "", bearerErr.Reason)
+			writeAuthError(rec, bearerErr)
+			return
+		}
+		var err error
+		identity, err = h.verifier.Verify(r.Context(), token)
+		if err != nil {
+			var authErr *auth.AuthError
+			if errors.As(err, &authErr) {
+				writeAuthError(rec, authErr)
+			} else {
+				writeAuthError(rec, &auth.AuthError{
+					Status:  http.StatusUnauthorized,
+					Reason:  auth.ReasonInvalidToken,
+					Message: "token verification failed",
+				})
+			}
+			return
+		}
+		if len(route.allowedIssuers) > 0 {
+			if _, ok := route.allowedIssuers[identity.Issuer]; !ok {
+				h.metrics.IncAuthFailure(identity.Issuer, identity.Algorithm, auth.ReasonIssuerNotAllowed)
+				writeAuthError(rec, &auth.AuthError{Status: http.StatusForbidden, Reason: auth.ReasonIssuerNotAllowed, Message: "token issuer is not allowed for this route"})
+				return
+			}
+		}
+		if len(route.allowedAudiences) > 0 && !hasAnyString(identity.Audiences, route.allowedAudiences) {
+			h.metrics.IncAuthFailure(identity.Issuer, identity.Algorithm, auth.ReasonAudienceNotAllowed)
+			writeAuthError(rec, &auth.AuthError{Status: http.StatusForbidden, Reason: auth.ReasonAudienceNotAllowed, Message: "token audience is not allowed for this route"})
+			return
+		}
+		if !identity.HasScopes(route.requiredScopes) {
+			h.metrics.IncAuthFailure(identity.Issuer, identity.Algorithm, auth.ReasonInsufficientScope)
+			writeJSON(rec, http.StatusForbidden, map[string]string{
+				"error":  "forbidden",
+				"reason": auth.ReasonInsufficientScope,
+			})
+			return
+		}
+	}
+
+	// Never trust client-supplied identity or authorization headers.
+	h.stripTrustedHeaders(r.Header)
+	if route.allowedHeaders != nil {
+		pruneHeaders(r.Header, route.allowedHeaders)
+	}
+	if h.requestIDHeader != "" && requestID != "" {
+		r.Header.Set(h.requestIDHeader, requestID)
+	}
+	if identity != nil {
+		h.injectIdentityHeaders(r.Header, identity)
+	}
+	route.proxy.ServeHTTP(rec, r)
+}
+
+func (h *Handler) applyRequestLimits(rec *statusRecorder, r *http.Request, routePath string) *http.Request {
+	if h.maxURLLength > 0 {
+		uriLen := len(r.RequestURI)
+		if uriLen == 0 {
+			uriLen = len(r.URL.RequestURI())
+		}
+		if uriLen > h.maxURLLength {
+			h.metrics.IncRejected(routePath, "uri_too_long")
+			writeJSON(rec, http.StatusRequestURITooLong, map[string]string{"error": "uri_too_long"})
+			return nil
+		}
+	}
+	if h.maxRequestBodyBytes > 0 {
+		if r.ContentLength > h.maxRequestBodyBytes {
+			h.metrics.IncRejected(routePath, "body_too_large")
+			writeJSON(rec, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload_too_large"})
+			return nil
+		}
+		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+			r.Body = http.MaxBytesReader(rec, r.Body, h.maxRequestBodyBytes)
+		}
+	}
+	return r
+}
+
+func (h *Handler) match(path string) *compiledRoute {
+	for i := range h.routes {
+		r := &h.routes[i]
+		if r.path == "/" || path == r.path || strings.HasPrefix(path, r.path+"/") {
+			return r
+		}
+	}
+	return nil
+}
+
+func (h *Handler) acquireGlobal() bool {
+	for {
+		cur := h.globalInflight.Load()
+		if h.globalMaxInFlight > 0 && cur >= h.globalMaxInFlight {
+			return false
+		}
+		if h.globalInflight.CompareAndSwap(cur, cur+1) {
+			h.metrics.GlobalInflightInc()
+			return true
+		}
+	}
+}
+
+func (h *Handler) releaseGlobal() {
+	h.globalInflight.Add(-1)
+	h.metrics.GlobalInflightDec()
+}
+
+func (r *compiledRoute) acquireInflight() bool {
+	for {
+		cur := r.inflight.Load()
+		if r.maxInFlight > 0 && cur >= r.maxInFlight {
+			return false
+		}
+		if r.inflight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (r *compiledRoute) releaseInflight() {
+	r.inflight.Add(-1)
+}
+
+func rejectOverloaded(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error":  "service_unavailable",
+		"reason": auth.ReasonOverloaded,
+	})
+}
+
+func extractBearer(header string) (string, *auth.AuthError) {
+	if strings.TrimSpace(header) == "" {
+		return "", &auth.AuthError{
+			Status:  http.StatusUnauthorized,
+			Reason:  auth.ReasonMissingToken,
+			Message: "authorization bearer token is required",
+		}
+	}
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return "", &auth.AuthError{
+			Status:  http.StatusUnauthorized,
+			Reason:  auth.ReasonInvalidToken,
+			Message: "authorization header must use the Bearer scheme",
+		}
+	}
+	return parts[1], nil
+}
+
+func (h *Handler) stripTrustedHeaders(hdr http.Header) {
+	for k := range hdr {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-gorp-") || lk == "authorization" || lk == "proxy-authorization" {
+			hdr.Del(k)
+			continue
+		}
+		if _, reserved := h.reservedHeaders[textproto.CanonicalMIMEHeaderKey(k)]; reserved {
+			hdr.Del(k)
+		}
+	}
+}
+
+func pruneHeaders(h http.Header, allowed map[string]struct{}) {
+	for k := range h {
+		if _, ok := allowed[textproto.CanonicalMIMEHeaderKey(k)]; !ok {
+			h.Del(k)
+		}
+	}
+}
+
+func compileAllowlist(names []string) map[string]struct{} {
+	allowed := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		allowed[textproto.CanonicalMIMEHeaderKey(name)] = struct{}{}
+	}
+	return allowed
+}
+
+func (h *Handler) injectIdentityHeaders(hdr http.Header, id *auth.Identity) {
+	set := func(name, value string) {
+		if name != "" {
+			hdr.Set(name, sanitizeHeaderValue(value))
+		}
+	}
+	set(h.identity.authenticated, "true")
+	set(h.identity.subject, id.Subject)
+	set(h.identity.issuer, id.Issuer)
+	if id.ClientID != "" {
+		set(h.identity.clientID, id.ClientID)
+	}
+	if len(id.Audiences) > 0 {
+		set(h.identity.audience, strings.Join(id.Audiences, " "))
+	}
+	if len(id.Scopes) > 0 {
+		set(h.identity.scope, strings.Join(id.Scopes, " "))
+	}
+	set(h.identity.tokenExpiry, id.TokenExpiry.UTC().Format(time.RFC3339))
+	for header, value := range id.ExtraHeaders {
+		if _, ok := h.extraHeaderNames[header]; ok {
+			set(header, value)
+		}
+	}
+}
+
+func (h *Handler) applyResponseHeaders(hdr http.Header, requestIDHeader, requestID string) {
+	for _, name := range h.responseStrip {
+		hdr.Del(name)
+	}
+	for _, kv := range h.responseSet {
+		hdr.Set(kv.name, kv.value)
+	}
+	if requestIDHeader != "" && requestID != "" {
+		hdr.Set(requestIDHeader, requestID)
+	}
+}
+
+func (h *Handler) nextRequestID(in http.Header) string {
+	if h.requestIDHeader == "" {
+		return ""
+	}
+	if values := in.Values(h.requestIDHeader); len(values) > 0 {
+		v := strings.TrimSpace(values[0])
+		if v != "" && len(v) <= 128 && !hasControlChars(v) {
+			return v
+		}
+	}
+	return h.reqIDPrefix + "-" + strconv.FormatUint(h.reqIDCounter.Add(1), 16)
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeHeaderValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+}
+
+func (h *Handler) maybeLogAccess(route string, r *http.Request, requestID string, status int, duration time.Duration, bytes int64) {
+	if h.accessLogSampleEvery == 0 {
+		return
+	}
+	if h.accessLogCounter.Add(1)%h.accessLogSampleEvery != 0 {
+		return
+	}
+	h.logger.Info("access",
+		"request_id", requestID,
+		"route", route,
+		"method", r.Method,
+		"status", status,
+		"duration_ms", float64(duration.Microseconds())/1000,
+		"bytes", bytes,
+	)
+}
+
+func stringSet(values []string) map[string]struct{} {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(values))
+	for _, v := range values {
+		out[v] = struct{}{}
+	}
+	return out
+}
+
+func hasAnyString(values []string, allowed map[string]struct{}) bool {
+	for _, v := range values {
+		if _, ok := allowed[v]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func writeAuthError(w http.ResponseWriter, e *auth.AuthError) {
+	status := e.Status
+	if status == 0 {
+		status = http.StatusUnauthorized
+	}
+	if status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	}
+	errorName := "unauthorized"
+	switch status {
+	case http.StatusForbidden:
+		errorName = "forbidden"
+	case http.StatusUnauthorized:
+	default:
+		if status >= 400 && status < 500 {
+			errorName = "client_error"
+		}
+	}
+	reason := e.Reason
+	if reason == "" {
+		reason = auth.ReasonInvalidToken
+	}
+	writeJSON(w, status, map[string]string{"error": errorName, "reason": reason})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func proxyErrorResponse(err error) (int, string) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return http.StatusRequestEntityTooLarge, "payload_too_large"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, "gateway_timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return http.StatusGatewayTimeout, "gateway_timeout"
+	}
+	return http.StatusBadGateway, "bad_gateway"
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	handler         *Handler
+	requestIDHeader string
+	requestID       string
+	status          int
+	wrote           bool
+	bytes           int64
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.wrote {
+		return
+	}
+	if code >= 200 {
+		if r.handler != nil {
+			r.handler.applyResponseHeaders(r.Header(), r.requestIDHeader, r.requestID)
+		}
+	}
+	r.status = code
+	r.wrote = true
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wrote {
+		r.WriteHeader(http.StatusOK)
+	}
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += int64(n)
+	return n, err
+}
+
+func (r *statusRecorder) statusCode() int {
+	if r.status == 0 {
+		return http.StatusOK
+	}
+	return r.status
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+// routeTransport load-balances across route upstreams with passive health
+// tracking and bounded retries for bodyless idempotent requests.
+type routeTransport struct {
+	routePath  string
+	targets    []*upstreamTarget
+	rr         atomic.Uint64
+	base       *http.Transport
+	retries    int
+	cooldown   time.Duration
+	metrics    *metrics.Metrics
+	fastTarget *upstreamTarget // single simple target with no retries: avoid per-request URL cloning
+}
+
+type upstreamTarget struct {
+	url       *url.URL
+	downUntil atomic.Int64
+}
+
+func (u *upstreamTarget) markDown(now time.Time, cooldown time.Duration) {
+	if cooldown <= 0 {
+		return
+	}
+	u.downUntil.Store(now.Add(cooldown).UnixNano())
+}
+
+func (u *upstreamTarget) markUp() {
+	u.downUntil.Store(0)
+}
+
+func (u *upstreamTarget) healthy(now time.Time) bool {
+	down := u.downUntil.Load()
+	return down == 0 || now.UnixNano() >= down
+}
+
+func newRouteTransport(routePath string, rc config.RouteConfig, m *metrics.Metrics) (*routeTransport, error) {
+	upstreamURLs := rc.EffectiveUpstreams()
+	targets := make([]*upstreamTarget, 0, len(upstreamURLs))
+	for _, raw := range upstreamURLs {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse upstream %q: %w", raw, err)
+		}
+		targets = append(targets, &upstreamTarget{url: u})
+	}
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	upstreamTimeout := rc.UpstreamTimeout.Duration
+	if upstreamTimeout <= 0 {
+		upstreamTimeout = defaultUpstreamTimeout
+	}
+	base.ResponseHeaderTimeout = upstreamTimeout
+	base.MaxIdleConns = rc.MaxIdleConns
+	if base.MaxIdleConns <= 0 {
+		base.MaxIdleConns = defaultMaxIdleConns
+	}
+	base.MaxIdleConnsPerHost = rc.MaxIdleConnsHost
+	if base.MaxIdleConnsPerHost <= 0 {
+		base.MaxIdleConnsPerHost = defaultMaxIdlePerHost
+	}
+	base.MaxConnsPerHost = rc.MaxConnsPerHost
+	cooldown := rc.UpstreamCooldown.Duration
+	if cooldown <= 0 {
+		cooldown = defaultUpstreamCooldown
+	}
+	retries := rc.Retries
+	if retries < 0 {
+		retries = 0
+	}
+	if retries > maxRetries {
+		retries = maxRetries
+	}
+	rt := &routeTransport{
+		routePath: routePath,
+		targets:   targets,
+		base:      base,
+		retries:   retries,
+		cooldown:  cooldown,
+		metrics:   m,
+	}
+	if len(targets) == 1 && retries == 0 && (targets[0].url.Path == "" || targets[0].url.Path == "/") && targets[0].url.RawQuery == "" {
+		rt.fastTarget = targets[0]
+	}
+	return rt, nil
+}
+
+func (t *routeTransport) CloseIdleConnections() {
+	if t != nil && t.base != nil {
+		t.base.CloseIdleConnections()
+	}
+}
+
+func (t *routeTransport) pickTarget(now time.Time) *upstreamTarget {
+	start := int((t.rr.Add(1) - 1) % uint64(len(t.targets)))
+	for i := 0; i < len(t.targets); i++ {
+		target := t.targets[(start+i)%len(t.targets)]
+		if target.healthy(now) {
+			return target
+		}
+	}
+	// All targets are marked down; allow a half-open attempt on the next one.
+	return t.targets[start]
+}
+
+func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.fastTarget != nil {
+		start := time.Now()
+		resp, err := t.base.RoundTrip(req)
+		t.metrics.ObserveUpstream(t.routePath, time.Since(start))
+		if err != nil {
+			t.fastTarget.markDown(time.Now(), t.cooldown)
+			return nil, err
+		}
+		t.fastTarget.markUp()
+		return resp, nil
+	}
+	attempts := 1
+	if t.retries > 0 && canRetryRequest(req) {
+		attempts += t.retries
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		target := t.pickTarget(time.Now())
+		outreq := rewriteTarget(req, target.url)
+		start := time.Now()
+		resp, err := t.base.RoundTrip(outreq)
+		t.metrics.ObserveUpstream(t.routePath, time.Since(start))
+		if err != nil {
+			target.markDown(time.Now(), t.cooldown)
+			lastErr = err
+			continue
+		}
+		target.markUp()
+		return resp, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no upstream target available")
+	}
+	return nil, lastErr
+}
+
+func canRetryRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+	default:
+		return false
+	}
+	return req.Body == nil || req.Body == http.NoBody
+}
+
+func rewriteTarget(req *http.Request, target *url.URL) *http.Request {
+	out := new(http.Request)
+	*out = *req
+	u := *req.URL
+	u.Scheme = target.Scheme
+	u.Host = target.Host
+	if target.Path != "" && target.Path != "/" {
+		u.Path, u.RawPath = joinURLPath(target, req.URL)
+	}
+	if target.RawQuery != "" {
+		if u.RawQuery == "" {
+			u.RawQuery = target.RawQuery
+		} else {
+			u.RawQuery = target.RawQuery + "&" + u.RawQuery
+		}
+	}
+	out.URL = &u
+	return out
+}
+
+func joinURLPath(a, b *url.URL) (path, rawpath string) {
+	if a.RawPath == "" && b.RawPath == "" {
+		return singleJoiningSlash(a.Path, b.Path), ""
+	}
+	apath := a.EscapedPath()
+	bpath := b.EscapedPath()
+	aslash := strings.HasSuffix(apath, "/")
+	bslash := strings.HasPrefix(bpath, "/")
+	switch {
+	case aslash && bslash:
+		return a.Path + b.Path[1:], apath + bpath[1:]
+	case !aslash && !bslash:
+		return a.Path + "/" + b.Path, apath + "/" + bpath
+	}
+	return a.Path + b.Path, apath + bpath
+}
+
+func singleJoiningSlash(a, b string) string {
+	aslash := strings.HasSuffix(a, "/")
+	bslash := strings.HasPrefix(b, "/")
+	switch {
+	case aslash && bslash:
+		return a + b[1:]
+	case !aslash && !bslash:
+		return a + "/" + b
+	}
+	return a + b
+}

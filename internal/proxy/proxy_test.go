@@ -1,0 +1,983 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lochgeo/gorp/internal/auth"
+	"github.com/lochgeo/gorp/internal/config"
+	"github.com/lochgeo/gorp/internal/metrics"
+)
+
+type stubVerifier struct {
+	identities map[string]*auth.Identity
+	errors     map[string]error
+}
+
+func (s *stubVerifier) Verify(_ context.Context, token string) (*auth.Identity, error) {
+	if err, ok := s.errors[token]; ok {
+		return nil, err
+	}
+	if id, ok := s.identities[token]; ok {
+		return id, nil
+	}
+	return nil, &auth.AuthError{Status: http.StatusUnauthorized, Reason: auth.ReasonBadSignature, Message: "bad signature"}
+}
+
+type upstreamEcho struct {
+	Method   string      `json:"method"`
+	Path     string      `json:"path"`
+	RawQuery string      `json:"query"`
+	Name     string      `json:"name"`
+	Headers  http.Header `json:"headers"`
+}
+
+type echoUpstream struct {
+	server *httptest.Server
+	calls  atomic.Int32
+}
+
+func newEchoUpstream(name string) *echoUpstream {
+	e := &echoUpstream{}
+	e.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(upstreamEcho{
+			Method:   r.Method,
+			Path:     r.URL.Path,
+			RawQuery: r.URL.RawQuery,
+			Name:     name,
+			Headers:  r.Header.Clone(),
+		})
+	}))
+	return e
+}
+
+func (e *echoUpstream) Close() { e.server.Close() }
+
+func boolPtr(v bool) *bool { return &v }
+
+func newProxyForTest(t *testing.T, routes []config.RouteConfig, verifier TokenVerifier) *Handler {
+	t.Helper()
+	return newProxyForConfig(t, &config.Config{
+		Server:  config.ServerConfig{Listen: ":8080"},
+		Metrics: config.MetricsConfig{Listen: ":9090"},
+		Token: config.TokenConfig{
+			ClockSkew:    config.Duration{Duration: 30 * time.Second},
+			MaxSizeBytes: 12288,
+		},
+		Routes: routes,
+	}, verifier)
+}
+
+func newProxyForConfig(t *testing.T, cfg *config.Config, verifier TokenVerifier) *Handler {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h, err := New(cfg, verifier, metrics.New("test"), logger)
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	return h
+}
+
+func doProxyRequest(t *testing.T, h http.Handler, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func decodeJSONMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode JSON response %q: %v", rec.Body.String(), err)
+	}
+	return out
+}
+
+func TestPublicRouteStripsCredentialHeaders(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/health", Upstream: upstream.server.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	rec := doProxyRequest(t, h, http.MethodGet, "/health", map[string]string{
+		"Authorization":        "Bearer attacker",
+		"X-Gorp-Subject":       "attacker",
+		"X-Gorp-Authenticated": "true",
+		"X-Gorp-Extra":         "evil",
+		"X-Normal":             "keep-me",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("Authorization") != "" {
+		t.Fatalf("Authorization leaked upstream: %q", echo.Headers.Get("Authorization"))
+	}
+	for k := range echo.Headers {
+		if strings.HasPrefix(strings.ToLower(k), "x-gorp-") {
+			t.Fatalf("unexpected identity header leaked upstream: %s", k)
+		}
+	}
+	if echo.Headers.Get("X-Normal") != "keep-me" {
+		t.Fatalf("normal header missing: %v", echo.Headers)
+	}
+}
+
+func TestProtectedRouteMissingAndMalformedBearer(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/", Upstream: upstream.server.URL,
+	}}, &stubVerifier{})
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/whoami", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", rec.Code)
+	}
+	body := decodeJSONMap(t, rec)
+	if body["reason"] != auth.ReasonMissingToken {
+		t.Fatalf("missing token reason = %v", body["reason"])
+	}
+	if rec.Header().Get("WWW-Authenticate") == "" {
+		t.Fatal("missing WWW-Authenticate header")
+	}
+
+	for _, authHeader := range []string{"Basic abc", "Bearer", "Bearer a b", "bearer"} {
+		rec = doProxyRequest(t, h, http.MethodGet, "/whoami", map[string]string{"Authorization": authHeader})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("header %q status = %d, want 401", authHeader, rec.Code)
+		}
+		body = decodeJSONMap(t, rec)
+		if body["reason"] != auth.ReasonInvalidToken {
+			t.Fatalf("header %q reason = %v", authHeader, body["reason"])
+		}
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called %d times for rejected requests", upstream.calls.Load())
+	}
+}
+
+func TestValidTokenInjectsIdentityHeaders(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	expiry := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject:     "lochan",
+			Issuer:      "http://localhost:9001",
+			ClientID:    "test-client",
+			Audiences:   []string{"resource-api"},
+			Scopes:      []string{"read", "write"},
+			TokenExpiry: expiry,
+			Algorithm:   "PS256",
+			KeyID:       "rsa-ps256-001",
+		},
+	}}
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/", Upstream: upstream.server.URL,
+	}}, verifier)
+	rec := doProxyRequest(t, h, http.MethodGet, "/whoami?x=1", map[string]string{
+		"Authorization":   "Bearer valid-token",
+		"X-Gorp-Subject":  "attacker",
+		"X-Gorp-Audience": "evil",
+		"X-Gorp-Extra":    "evil",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Path != "/whoami" || echo.RawQuery != "x=1" {
+		t.Fatalf("upstream request = %s?%s", echo.Path, echo.RawQuery)
+	}
+	want := map[string]string{
+		"X-Gorp-Authenticated": "true",
+		"X-Gorp-Subject":       "lochan",
+		"X-Gorp-Issuer":        "http://localhost:9001",
+		"X-Gorp-Client-Id":     "test-client",
+		"X-Gorp-Audience":      "resource-api",
+		"X-Gorp-Scope":         "read write",
+		"X-Gorp-Token-Expiry":  "2026-12-19T08:00:00Z",
+	}
+	for k, v := range want {
+		if got := echo.Headers.Get(k); got != v {
+			t.Fatalf("%s = %q, want %q", k, got, v)
+		}
+	}
+	if echo.Headers.Get("Authorization") != "" {
+		t.Fatalf("Authorization leaked upstream: %q", echo.Headers.Get("Authorization"))
+	}
+	if echo.Headers.Get("X-Gorp-Extra") != "" {
+		t.Fatalf("spoofed X-Gorp-Extra leaked upstream")
+	}
+}
+
+func TestIdentityHeadersSanitized(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject:     "evil\r\nX-Injected: yes",
+			Issuer:      "http://localhost:9001",
+			ClientID:    "client\nid",
+			Audiences:   []string{"resource-api"},
+			Scopes:      []string{"read\r\nX-Bad: 1"},
+			TokenExpiry: time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC),
+			Algorithm:   "PS256",
+		},
+	}}
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/", Upstream: upstream.server.URL,
+	}}, verifier)
+	rec := doProxyRequest(t, h, http.MethodGet, "/whoami", map[string]string{"Authorization": "Bearer valid-token"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("X-Injected") != "" || echo.Headers.Get("X-Bad") != "" {
+		t.Fatalf("header injection occurred: %v", echo.Headers)
+	}
+	if got := echo.Headers.Get("X-Gorp-Subject"); got != "evilX-Injected: yes" {
+		t.Fatalf("sanitized subject = %q", got)
+	}
+	if got := echo.Headers.Get("X-Gorp-Client-Id"); got != "clientid" {
+		t.Fatalf("sanitized client id = %q", got)
+	}
+}
+
+func TestVerifierErrorsReturnStatusAndReason(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{errors: map[string]error{
+		"expired": &auth.AuthError{Status: http.StatusUnauthorized, Reason: auth.ReasonExpired, Message: "token is expired"},
+		"weird":   errors.New("unexpected verifier failure"),
+	}}
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/", Upstream: upstream.server.URL,
+	}}, verifier)
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/whoami", map[string]string{"Authorization": "Bearer expired"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	body := decodeJSONMap(t, rec)
+	if body["reason"] != auth.ReasonExpired {
+		t.Fatalf("reason = %v", body["reason"])
+	}
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/whoami", map[string]string{"Authorization": "Bearer weird"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unexpected error status = %d, want 401", rec.Code)
+	}
+	body = decodeJSONMap(t, rec)
+	if body["reason"] != auth.ReasonInvalidToken {
+		t.Fatalf("reason = %v, want %s", body["reason"], auth.ReasonInvalidToken)
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called for verifier failures")
+	}
+}
+
+func TestRequiredScopes(t *testing.T) {
+	upstream := newEchoUpstream("admin")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"read-write": {
+			Subject: "lochan", Issuer: "issuer", Audiences: []string{"resource-api"},
+			Scopes: []string{"read", "write"}, TokenExpiry: time.Now().Add(time.Minute), Algorithm: "PS256",
+		},
+		"admin": {
+			Subject: "admin", Issuer: "issuer", Audiences: []string{"resource-api"},
+			Scopes: []string{"read", "admin"}, TokenExpiry: time.Now().Add(time.Minute), Algorithm: "PS256",
+		},
+	}}
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/admin", Upstream: upstream.server.URL, RequiredScopes: []string{"read", "admin"},
+	}}, verifier)
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/admin/users", map[string]string{"Authorization": "Bearer read-write"})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing scope status = %d, want 403", rec.Code)
+	}
+	body := decodeJSONMap(t, rec)
+	if body["reason"] != auth.ReasonInsufficientScope {
+		t.Fatalf("reason = %v", body["reason"])
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatal("upstream called on 403")
+	}
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/admin/users", map[string]string{"Authorization": "Bearer admin"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("with scope status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLongestPrefixRouting(t *testing.T) {
+	root := newEchoUpstream("root")
+	defer root.Close()
+	api := newEchoUpstream("api")
+	defer api.Close()
+	v1 := newEchoUpstream("v1")
+	defer v1.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/", Upstream: root.server.URL, Auth: boolPtr(false)},
+		{Path: "/api", Upstream: api.server.URL, Auth: boolPtr(false)},
+		{Path: "/api/v1", Upstream: v1.server.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+
+	cases := map[string]string{
+		"/":         "root",
+		"/other":    "root",
+		"/api":      "api",
+		"/api/x":    "api",
+		"/api/v1":   "v1",
+		"/api/v1/x": "v1",
+		"/api/v10":  "api",
+	}
+	for path, wantName := range cases {
+		rec := doProxyRequest(t, h, http.MethodGet, path, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("path %s status = %d", path, rec.Code)
+		}
+		var echo upstreamEcho
+		if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+			t.Fatal(err)
+		}
+		if echo.Name != wantName {
+			t.Fatalf("path %s routed to %q, want %q", path, echo.Name, wantName)
+		}
+	}
+}
+
+func TestHeaderAllowlistConfigured(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject:     "lochan",
+			Issuer:      "http://localhost:9001",
+			ClientID:    "test-client",
+			Audiences:   []string{"resource-api"},
+			Scopes:      []string{"read"},
+			TokenExpiry: time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC),
+			Algorithm:   "PS256",
+		},
+	}}
+	cfg := &config.Config{
+		HeaderAllowlist:           []string{"Content-Type", "X-Request-Id"},
+		HeaderAllowlistConfigured: true,
+		Routes: []config.RouteConfig{{
+			Path: "/", Upstream: upstream.server.URL,
+		}},
+	}
+	h := newProxyForConfig(t, cfg, verifier)
+	rec := doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{
+		"Authorization":  "Bearer valid-token",
+		"Content-Type":   "application/json",
+		"X-Request-Id":   "req-123",
+		"X-Drop-Me":      "secret",
+		"User-Agent":     "custom-agent",
+		"X-Gorp-Subject": "attacker",
+		"X-Gorp-Extra":   "evil",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("Content-Type") != "application/json" {
+		t.Fatalf("allowed Content-Type missing: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Request-Id") != "req-123" {
+		t.Fatalf("allowed X-Request-Id missing: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Drop-Me") != "" {
+		t.Fatalf("non-allowlisted X-Drop-Me leaked upstream")
+	}
+	if echo.Headers.Get("User-Agent") == "custom-agent" {
+		t.Fatalf("non-allowlisted User-Agent leaked upstream")
+	}
+	if echo.Headers.Get("X-Gorp-Subject") != "lochan" {
+		t.Fatalf("Gorp-identity header was affected by allowlist: %q", echo.Headers.Get("X-Gorp-Subject"))
+	}
+	if echo.Headers.Get("X-Gorp-Authenticated") != "true" {
+		t.Fatalf("X-Gorp-Authenticated missing: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Gorp-Extra") != "" {
+		t.Fatalf("spoofed X-Gorp-Extra leaked upstream")
+	}
+	if echo.Headers.Get("Authorization") != "" {
+		t.Fatalf("Authorization leaked upstream")
+	}
+}
+
+func TestHeaderAllowlistEmptyDropsAllClientHeaders(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject: "lochan", Issuer: "http://localhost:9001",
+			Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+			TokenExpiry: time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC), Algorithm: "PS256",
+		},
+	}}
+	cfg := &config.Config{
+		HeaderAllowlist:           []string{},
+		HeaderAllowlistConfigured: true,
+		Routes: []config.RouteConfig{
+			{Path: "/public", Upstream: upstream.server.URL, Auth: boolPtr(false)},
+			{Path: "/", Upstream: upstream.server.URL},
+		},
+	}
+	h := newProxyForConfig(t, cfg, verifier)
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{
+		"Authorization": "Bearer valid-token",
+		"X-Drop-Me":     "secret",
+		"X-Normal":      "value",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("X-Drop-Me") != "" || echo.Headers.Get("X-Normal") != "" {
+		t.Fatalf("client headers leaked with empty allowlist: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Gorp-Authenticated") != "true" || echo.Headers.Get("X-Gorp-Subject") != "lochan" {
+		t.Fatalf("identity headers should still be injected: %v", echo.Headers)
+	}
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/public", map[string]string{
+		"X-Drop-Me": "secret",
+		"X-Normal":  "value",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public status = %d", rec.Code)
+	}
+	echo = upstreamEcho{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("X-Drop-Me") != "" || echo.Headers.Get("X-Normal") != "" {
+		t.Fatalf("client headers leaked on public route: %v", echo.Headers)
+	}
+	for k := range echo.Headers {
+		if strings.HasPrefix(strings.ToLower(k), "x-gorp-") {
+			t.Fatalf("public route should not have identity headers: %s", k)
+		}
+	}
+}
+
+func TestHeaderAllowlistCaseInsensitiveEntries(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	cfg := &config.Config{
+		HeaderAllowlist:           []string{"x-request-id"},
+		HeaderAllowlistConfigured: true,
+		Routes: []config.RouteConfig{{
+			Path: "/", Upstream: upstream.server.URL, Auth: boolPtr(false),
+		}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	rec := doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{
+		"X-Request-Id": "abc",
+		"X-Other":      "drop",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("X-Request-Id") != "abc" {
+		t.Fatalf("case-insensitive allowlist entry did not match: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Other") != "" {
+		t.Fatalf("X-Other leaked upstream: %v", echo.Headers)
+	}
+}
+
+func TestRoutePoliciesIssuerAndAudience(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject: "lochan", Issuer: "http://issuer-a",
+			Audiences: []string{"resource-api", "other-api"}, Scopes: []string{"read"},
+			TokenExpiry: time.Now().Add(time.Minute), Algorithm: "PS256",
+		},
+	}}
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{
+			{Path: "/issuer", Upstream: upstream.server.URL, AllowedIssuers: []string{"http://issuer-b"}},
+			{Path: "/audience", Upstream: upstream.server.URL, AllowedIssuers: []string{"http://issuer-a"}, AllowedAudiences: []string{"different-api"}},
+			{Path: "/ok", Upstream: upstream.server.URL, AllowedIssuers: []string{"http://issuer-a"}, AllowedAudiences: []string{"resource-api"}},
+		},
+	}
+	h := newProxyForConfig(t, cfg, verifier)
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/issuer", map[string]string{"Authorization": "Bearer valid-token"})
+	if rec.Code != http.StatusForbidden || decodeJSONMap(t, rec)["reason"] != auth.ReasonIssuerNotAllowed {
+		t.Fatalf("issuer policy response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doProxyRequest(t, h, http.MethodGet, "/audience", map[string]string{"Authorization": "Bearer valid-token"})
+	if rec.Code != http.StatusForbidden || decodeJSONMap(t, rec)["reason"] != auth.ReasonAudienceNotAllowed {
+		t.Fatalf("audience policy response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doProxyRequest(t, h, http.MethodGet, "/ok", map[string]string{"Authorization": "Bearer valid-token"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allowed policy response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConcurrencyLimits(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	t.Run("route max in flight", func(t *testing.T) {
+		cfg := &config.Config{
+			Routes: []config.RouteConfig{{Path: "/slow", Upstream: upstream.URL, Auth: boolPtr(false), MaxInFlight: 1}},
+		}
+		h := newProxyForConfig(t, cfg, &stubVerifier{})
+		rec1 := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/slow", nil))
+			close(done)
+		}()
+		<-entered
+		rec2 := doProxyRequest(t, h, http.MethodGet, "/slow", nil)
+		if rec2.Code != http.StatusServiceUnavailable || rec2.Header().Get("Retry-After") != "1" {
+			t.Fatalf("overload response: status=%d retry-after=%q body=%s", rec2.Code, rec2.Header().Get("Retry-After"), rec2.Body.String())
+		}
+		if decodeJSONMap(t, rec2)["reason"] != auth.ReasonOverloaded {
+			t.Fatalf("overload body = %s", rec2.Body.String())
+		}
+		close(release)
+		<-done
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("first request status=%d", rec1.Code)
+		}
+	})
+
+	t.Run("global max in flight", func(t *testing.T) {
+		entered2 := make(chan struct{}, 1)
+		release2 := make(chan struct{})
+		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			entered2 <- struct{}{}
+			<-release2
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer slow.Close()
+		cfg := &config.Config{
+			Server: config.ServerConfig{MaxInFlight: 1},
+			Routes: []config.RouteConfig{
+				{Path: "/a", Upstream: slow.URL, Auth: boolPtr(false)},
+				{Path: "/b", Upstream: slow.URL, Auth: boolPtr(false)},
+			},
+		}
+		h := newProxyForConfig(t, cfg, &stubVerifier{})
+		rec1 := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/a", nil))
+			close(done)
+		}()
+		<-entered2
+		rec2 := doProxyRequest(t, h, http.MethodGet, "/b", nil)
+		if rec2.Code != http.StatusServiceUnavailable {
+			t.Fatalf("global overload status=%d body=%s", rec2.Code, rec2.Body.String())
+		}
+		close(release2)
+		<-done
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("first request status=%d", rec1.Code)
+		}
+	})
+}
+
+func TestProtocolLimitsAndRequestID(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			MaxURLLength:        30,
+			MaxRequestBodyBytes: 10,
+			RequestIDHeader:     "X-Request-Id",
+		},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL, Auth: boolPtr(false)}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+
+	rec := doProxyRequest(t, h, http.MethodGet, "/?abcdefghijklmnopqrstuvwxyz0123456789", nil)
+	if rec.Code != http.StatusRequestURITooLong {
+		t.Fatalf("long URL status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = doProxyRequest(t, h, http.MethodPost, "/submit", nil)
+	req := httptest.NewRequest(http.MethodPost, "/submit", strings.NewReader("01234567890"))
+	req.ContentLength = 11
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("large body status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/submit", strings.NewReader("01234567890"))
+	req.ContentLength = -1
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked large body status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{"X-Request-Id": "client-req-123"})
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Request-Id") != "client-req-123" {
+		t.Fatalf("request id response: status=%d id=%q", rec.Code, rec.Header().Get("X-Request-Id"))
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("X-Request-Id") != "client-req-123" {
+		t.Fatalf("upstream request id=%q", echo.Headers.Get("X-Request-Id"))
+	}
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{"X-Request-Id": strings.Repeat("x", 200)})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("generated request id status=%d", rec.Code)
+	}
+	generated := rec.Header().Get("X-Request-Id")
+	if generated == "" || generated == strings.Repeat("x", 200) {
+		t.Fatalf("request id was not generated: %q", generated)
+	}
+	echo = upstreamEcho{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("X-Request-Id") != generated {
+		t.Fatalf("upstream generated id=%q, response id=%q", echo.Headers.Get("X-Request-Id"), generated)
+	}
+}
+
+func TestIdentityHeaderCustomizationAndExtraClaims(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject: "lochan", Issuer: "http://issuer-a", ClientID: "client-1",
+			Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+			TokenExpiry:  time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC),
+			ExtraHeaders: map[string]string{"X-Gateway-Tenant": "acme"},
+		},
+	}}
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{
+			Identity: config.IdentityHeadersConfig{
+				Authenticated: "X-Gateway-Auth",
+				Subject:       "X-User-Subject",
+				Issuer:        "X-Token-Issuer",
+				ClientID:      "X-Client-Id",
+				Audience:      "X-Token-Audience",
+				Scope:         "X-Token-Scope",
+				TokenExpiry:   "X-Token-Expiry",
+				ExtraClaims:   map[string]string{"X-Gateway-Tenant": "tenant_id"},
+			},
+		},
+		Routes: []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL}},
+	}
+	h := newProxyForConfig(t, cfg, verifier)
+	rec := doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{
+		"Authorization":    "Bearer valid-token",
+		"X-User-Subject":   "attacker",
+		"X-Gateway-Tenant": "evil",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{
+		"X-Gateway-Auth":   "true",
+		"X-User-Subject":   "lochan",
+		"X-Token-Issuer":   "http://issuer-a",
+		"X-Client-Id":      "client-1",
+		"X-Token-Audience": "resource-api",
+		"X-Token-Scope":    "read",
+		"X-Token-Expiry":   "2026-12-19T08:00:00Z",
+		"X-Gateway-Tenant": "acme",
+	} {
+		if got := echo.Headers.Get(k); got != want {
+			t.Fatalf("%s=%q, want %q", k, got, want)
+		}
+	}
+	if echo.Headers.Get("X-Gorp-Subject") != "" {
+		t.Fatalf("default identity header should not be injected when custom names are configured")
+	}
+}
+
+func TestResponseHeaderHygiene(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "upstream-server")
+		w.Header().Set("X-Powered-By", "test")
+		w.Header().Set("X-Keep", "yes")
+		w.Header().Set("X-Static", "old")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{
+			ResponseHeaders: config.ResponseHeadersConfig{
+				Strip: []string{"Server", "X-Powered-By"},
+				Set:   map[string]string{"X-Static": "gorp", "X-Content-Type-Options": "nosniff"},
+			},
+		},
+		Routes: []config.RouteConfig{
+			{Path: "/public", Upstream: upstream.URL, Auth: boolPtr(false)},
+			{Path: "/", Upstream: upstream.URL},
+		},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	rec := doProxyRequest(t, h, http.MethodGet, "/public", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	if rec.Header().Get("Server") != "" || rec.Header().Get("X-Powered-By") != "" {
+		t.Fatalf("headers not stripped: %v", rec.Header())
+	}
+	if rec.Header().Get("X-Static") != "gorp" || rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Keep") != "yes" {
+		t.Fatalf("unexpected response headers: %v", rec.Header())
+	}
+
+	// Error responses get the static hygiene headers too.
+	rec = doProxyRequest(t, h, http.MethodGet, "/private", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("error status=%d", rec.Code)
+	}
+	if rec.Header().Get("X-Static") != "gorp" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("error response missing static headers: %v", rec.Header())
+	}
+}
+
+func TestMultipleUpstreamsRoundRobinAndRetry(t *testing.T) {
+	a := newEchoUpstream("a")
+	defer a.Close()
+	b := newEchoUpstream("b")
+	defer b.Close()
+
+	t.Run("round robin", func(t *testing.T) {
+		cfg := &config.Config{
+			Routes: []config.RouteConfig{{Path: "/", Upstreams: []string{a.server.URL, b.server.URL}, Auth: boolPtr(false)}},
+		}
+		h := newProxyForConfig(t, cfg, &stubVerifier{})
+		want := []string{"a", "b", "a", "b"}
+		for i, name := range want {
+			rec := doProxyRequest(t, h, http.MethodGet, "/echo", nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("request %d status=%d", i, rec.Code)
+			}
+			var echo upstreamEcho
+			if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+				t.Fatal(err)
+			}
+			if echo.Name != name {
+				t.Fatalf("request %d upstream=%q, want %q", i, echo.Name, name)
+			}
+		}
+	})
+
+	t.Run("retry and passive health", func(t *testing.T) {
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := dead.URL
+		dead.Close()
+		live := newEchoUpstream("live")
+		defer live.Close()
+		cfg := &config.Config{
+			Routes: []config.RouteConfig{{
+				Path: "/", Upstreams: []string{deadURL, live.server.URL}, Auth: boolPtr(false),
+				Retries: 1, UpstreamTimeout: config.Duration{Duration: time.Second},
+			}},
+		}
+		h := newProxyForConfig(t, cfg, &stubVerifier{})
+		rec := doProxyRequest(t, h, http.MethodGet, "/echo", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("retried GET status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var echo upstreamEcho
+		if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+			t.Fatal(err)
+		}
+		if echo.Name != "live" {
+			t.Fatalf("retry did not use live upstream: %q", echo.Name)
+		}
+		if h.routes[0].transport.targets[0].healthy(time.Now()) {
+			t.Fatalf("failed upstream should be marked unhealthy")
+		}
+		callsBefore := live.calls.Load()
+		rec = doProxyRequest(t, h, http.MethodGet, "/echo", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("second GET status=%d", rec.Code)
+		}
+		if live.calls.Load() != callsBefore+1 {
+			t.Fatalf("second GET did not go straight to healthy upstream")
+		}
+
+		// POST with body is not retried (fresh route with both targets initially healthy).
+		cfg2 := &config.Config{
+			Routes: []config.RouteConfig{{
+				Path: "/", Upstreams: []string{deadURL, live.server.URL}, Auth: boolPtr(false),
+				Retries: 1, UpstreamTimeout: config.Duration{Duration: time.Second},
+			}},
+		}
+		h2 := newProxyForConfig(t, cfg2, &stubVerifier{})
+		callsBefore = live.calls.Load()
+		req := httptest.NewRequest(http.MethodPost, "/echo", strings.NewReader("body"))
+		req.Header.Set("Content-Type", "text/plain")
+		rec = httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("non-retryable POST status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if live.calls.Load() != callsBefore {
+			t.Fatalf("POST was unexpectedly retried")
+		}
+	})
+}
+
+func TestUpstreamAndRequestTimeouts(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+
+	t.Run("upstream timeout", func(t *testing.T) {
+		cfg := &config.Config{
+			Routes: []config.RouteConfig{{
+				Path: "/", Upstream: slow.URL, Auth: boolPtr(false),
+				UpstreamTimeout: config.Duration{Duration: 40 * time.Millisecond},
+			}},
+		}
+		h := newProxyForConfig(t, cfg, &stubVerifier{})
+		rec := doProxyRequest(t, h, http.MethodGet, "/", nil)
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("upstream timeout status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if decodeJSONMap(t, rec)["error"] != "gateway_timeout" {
+			t.Fatalf("upstream timeout body=%s", rec.Body.String())
+		}
+	})
+
+	t.Run("request timeout", func(t *testing.T) {
+		cfg := &config.Config{
+			Routes: []config.RouteConfig{{
+				Path: "/", Upstream: slow.URL, Auth: boolPtr(false),
+				RequestTimeout: config.Duration{Duration: 40 * time.Millisecond},
+			}},
+		}
+		h := newProxyForConfig(t, cfg, &stubVerifier{})
+		rec := doProxyRequest(t, h, http.MethodGet, "/", nil)
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("request timeout status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestAccessLogSampling(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	cfg := &config.Config{
+		Logging: config.LoggingConfig{AccessLogSampleRate: 1},
+		Routes:  []config.RouteConfig{{Path: "/", Upstream: upstream.server.URL, Auth: boolPtr(false)}},
+	}
+	h, err := New(cfg, &stubVerifier{}, metrics.New("test"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doProxyRequest(t, h, http.MethodGet, "/echo", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, `"msg":"access"`) || !strings.Contains(logged, `"route":"/"`) {
+		t.Fatalf("access log not emitted: %s", logged)
+	}
+}
+
+func TestUnmatchedRouteAndUpstreamFailure(t *testing.T) {
+	upstream := newEchoUpstream("api")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/api", Upstream: upstream.server.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	rec := doProxyRequest(t, h, http.MethodGet, "/nope", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unmatched status = %d, want 404", rec.Code)
+	}
+	body := decodeJSONMap(t, rec)
+	if body["error"] != "not_found" {
+		t.Fatalf("unmatched body = %v", body)
+	}
+
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	h = newProxyForTest(t, []config.RouteConfig{{
+		Path: "/", Upstream: deadURL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	rec = doProxyRequest(t, h, http.MethodGet, "/anything", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("dead upstream status = %d, want 502", rec.Code)
+	}
+	body = decodeJSONMap(t, rec)
+	if body["error"] != "bad_gateway" {
+		t.Fatalf("dead upstream body = %v", body)
+	}
+}

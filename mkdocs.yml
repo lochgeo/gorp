@@ -1,0 +1,68 @@
+site_name: Gorp
+site_description: Documentation for Gorp, a lightweight Go reverse proxy with local compact JWS verification.
+site_url: https://lochgeo.github.io/gorp/
+repo_url: https://github.com/lochgeo/gorp
+repo_name: lochgeo/gorp
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+  palette:
+    - scheme: default
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+
+nav:
+  - Home: README.md
+  - Getting started: getting-started.md
+  - Architecture: architecture.md
+  - Configuration: configuration.md
+  - Authentication: authentication.md
+  - Headers: headers.md
+  - Routing and resilience: routing-and-resilience.md
+  - Operations: operations.md
+  - Kubernetes: kubernetes.md
+  - Performance and sizing: performance.md
+  - Troubleshooting: troubleshooting.md
+  - Enterprise recipes:
+      - Overview: enterprise-recipes.md
+      - "Banking: tiered access": recipes/banking-tiered-access.md
+      - Multi-issuer workforce and partners: recipes/multi-issuer-workforce-and-partners.md
+      - Post-quantum migration: recipes/pqc-migration.md
+      - Strict PCI-style headers: recipes/strict-pci-headers.md
+      - High-volume tuning: recipes/high-volume-tuning.md
+      - Multi-tenant SaaS: recipes/multi-tenant-saas.md
+  - Example configs: examples.md

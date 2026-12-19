@@ -1,0 +1,7 @@
+allowed_headers:
+  - Accept
+  - Accept-Encoding
+  - Accept-Language
+  - Content-Type
+  - User-Agent
+  - X-Request-Id

@@ -1,0 +1,103 @@
+server:
+  listen: ":8080"
+  max_header_bytes: 1048576
+  max_request_body_bytes: 2097152
+  max_url_length: 4096
+  max_in_flight: 4000
+  request_id_header: "X-Request-Id"
+  drain_delay: 2s
+  shutdown_timeout: 15s
+  read_header_timeout: 5s
+  idle_timeout: 60s
+
+metrics:
+  listen: ":9090"
+
+admin:
+  listen: "127.0.0.1:9091"
+  pprof_enabled: false
+
+logging:
+  access_log_sample_rate: 0.01
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 16384
+  algorithms: [PS256, ES256, ML-DSA-65]
+
+headers:
+  allowlist_file: "banking-tiered.allowlist.yaml"
+  identity:
+    authenticated: "X-Gorp-Authenticated"
+    subject: "X-Gorp-Subject"
+    issuer: "X-Gorp-Issuer"
+    client_id: "X-Gorp-Client-Id"
+    audience: "X-Gorp-Audience"
+    scope: "X-Gorp-Scope"
+    token_expiry: "X-Gorp-Token-Expiry"
+    extra_claims:
+      X-Gorp-Tenant: tenant_id
+      X-Gorp-Cost-Center: cost_center
+  response_headers:
+    strip: [Server, X-Powered-By, X-AspNet-Version]
+    set:
+      X-Content-Type-Options: nosniff
+      X-Frame-Options: DENY
+      Referrer-Policy: no-referrer
+
+issuers:
+  - issuer: "https://idp.bank.example.com"
+    jwks_url: "https://idp.bank.example.com/.well-known/jwks.json"
+    audiences: [bank-api, accounts-api, payments-api]
+    algorithms: [PS256, ES256, ML-DSA-65]
+    refresh_interval: 3m
+    refresh_timeout: 5s
+
+routes:
+  - path: "/health"
+    upstream: "http://health.bank.internal:9000"
+    auth: false
+    header_allowlist: []
+
+  - path: "/api/accounts"
+    upstreams:
+      - "http://accounts-1.bank.internal:9000"
+      - "http://accounts-2.bank.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.bank.example.com"]
+    allowed_audiences: [bank-api, accounts-api]
+    required_scopes: [accounts:read]
+    header_allowlist: [Accept, X-Request-Id, X-Correlation-Id]
+    upstream_timeout: 3s
+    request_timeout: 8s
+    upstream_cooldown: 5s
+    retries: 2
+    max_in_flight: 800
+    max_idle_conns: 512
+    max_idle_conns_per_host: 256
+    max_conns_per_host: 0
+
+  - path: "/api/payments"
+    upstreams:
+      - "http://payments-1.bank.internal:9000"
+      - "http://payments-2.bank.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.bank.example.com"]
+    allowed_audiences: [bank-api, payments-api]
+    required_scopes: [payments:write, payments:transfer]
+    header_allowlist: [Content-Type, Idempotency-Key, X-Request-Id, X-Correlation-Id]
+    upstream_timeout: 5s
+    request_timeout: 12s
+    upstream_cooldown: 10s
+    retries: 0
+    max_in_flight: 250
+    max_idle_conns: 256
+    max_idle_conns_per_host: 128
+    max_conns_per_host: 0
+
+  - path: "/"
+    upstream: "http://bank-api.bank.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.bank.example.com"]
+    allowed_audiences: [bank-api]
+    max_in_flight: 500

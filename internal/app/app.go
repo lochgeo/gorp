@@ -1,0 +1,414 @@
+// Package app manages Gorp's immutable runtime state, hot reload, lifecycle, and admin endpoints.
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/pprof"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lochgeo/gorp/internal/auth"
+	"github.com/lochgeo/gorp/internal/config"
+	"github.com/lochgeo/gorp/internal/metrics"
+	"github.com/lochgeo/gorp/internal/proxy"
+)
+
+// State is an immutable configuration/runtime snapshot.
+type State struct {
+	Config     *config.Config
+	JWKS       *auth.JWKSManager
+	Verifier   *auth.Verifier
+	Proxy      *proxy.Handler
+	Generation uint64
+	LoadedAt   time.Time
+	cancel     context.CancelFunc
+}
+
+// App owns the active state and supports atomic hot reloads.
+type App struct {
+	configPath string
+	version    string
+	commit     string
+	buildDate  string
+	logger     *slog.Logger
+	metrics    *metrics.Metrics
+	source     *auth.HTTPJWKSSource
+
+	state    atomic.Pointer[State]
+	draining atomic.Bool
+
+	reloadMu      sync.Mutex
+	watchInterval time.Duration
+	lastReloadAt  atomic.Int64
+	lastReloadErr atomic.Value // string
+}
+
+// New loads the initial configuration and builds the active runtime state.
+func New(configPath, version, commit, buildDate string, logger *slog.Logger, m *metrics.Metrics) (*App, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, err
+	}
+	a := &App{
+		configPath:    configPath,
+		version:       version,
+		commit:        commit,
+		buildDate:     buildDate,
+		logger:        logger,
+		metrics:       m,
+		source:        &auth.HTTPJWKSSource{Client: &http.Client{Timeout: 15 * time.Second}},
+		watchInterval: 2 * time.Second,
+	}
+	a.lastReloadErr.Store("")
+	state, err := a.buildState(cfg, 1, false)
+	if err != nil {
+		return nil, err
+	}
+	a.state.Store(state)
+	a.metrics.SetConfigGeneration(float64(state.Generation))
+	a.lastReloadAt.Store(state.LoadedAt.UnixNano())
+	return a, nil
+}
+
+func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady bool) (*State, error) {
+	specs := make([]auth.IssuerSpec, 0, len(cfg.Issuers))
+	for _, iss := range cfg.Issuers {
+		specs = append(specs, auth.IssuerSpec{
+			Issuer:          iss.Issuer,
+			JWKSURL:         iss.JWKSURL,
+			RefreshInterval: iss.RefreshInterval.Duration,
+			RefreshTimeout:  iss.RefreshTimeout.Duration,
+		})
+	}
+	mgr := auth.NewJWKSManager(specs, a.source, auth.DefaultJWKSOptions(), a.metrics)
+	startCtx, cancelStart := context.WithTimeout(context.Background(), 10*time.Second)
+	errs := mgr.Start(startCtx)
+	cancelStart()
+	if len(errs) > 0 {
+		if enforceReady {
+			return nil, fmt.Errorf("initial JWKS fetch failed: %s", formatFetchErrors(errs))
+		}
+		for issuer, fetchErr := range errs {
+			a.logger.Warn("initial JWKS fetch failed", "issuer", issuer, "error", fetchErr.Error())
+		}
+	}
+	verifier := auth.NewVerifier(cfg, mgr, time.Now, a.metrics)
+	proxyHandler, err := proxy.New(cfg, verifier, a.metrics, a.logger)
+	if err != nil {
+		return nil, err
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	go mgr.Run(bgCtx, 15*time.Second)
+	return &State{
+		Config:     cfg,
+		JWKS:       mgr,
+		Verifier:   verifier,
+		Proxy:      proxyHandler,
+		Generation: generation,
+		LoadedAt:   time.Now().UTC(),
+		cancel:     bgCancel,
+	}, nil
+}
+
+func formatFetchErrors(errs map[string]error) string {
+	keys := make([]string, 0, len(errs))
+	for k := range errs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s: %v", k, errs[k]))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// State returns the active immutable runtime snapshot.
+func (a *App) State() *State {
+	return a.state.Load()
+}
+
+// Reload loads and validates configuration, then atomically swaps runtime state.
+func (a *App) Reload() error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
+	old := a.state.Load()
+	cfg, err := config.Load(a.configPath)
+	if err != nil {
+		a.recordReload(err)
+		return err
+	}
+	if !sameImmutableConfig(old.Config, cfg) {
+		err = fmt.Errorf("reload cannot change listeners or admin.pprof_enabled")
+		a.recordReload(err)
+		return err
+	}
+	next, err := a.buildState(cfg, old.Generation+1, true)
+	if err != nil {
+		a.recordReload(err)
+		return err
+	}
+	a.state.Store(next)
+	if old.cancel != nil {
+		old.cancel()
+	}
+	if old.Proxy != nil {
+		old.Proxy.CloseIdleConnections()
+	}
+	a.metrics.IncConfigReload(true)
+	a.metrics.SetConfigGeneration(float64(next.Generation))
+	a.lastReloadAt.Store(time.Now().UnixNano())
+	a.lastReloadErr.Store("")
+	return nil
+}
+
+func (a *App) recordReload(err error) {
+	a.metrics.IncConfigReload(false)
+	a.lastReloadAt.Store(time.Now().UnixNano())
+	a.lastReloadErr.Store(err.Error())
+}
+
+func sameImmutableConfig(a, b *config.Config) bool {
+	return a.Server.Listen == b.Server.Listen &&
+		a.Metrics.Listen == b.Metrics.Listen &&
+		a.Admin.Listen == b.Admin.Listen &&
+		a.Admin.PprofEnabled == b.Admin.PprofEnabled
+}
+
+// ReloadAndLog reloads configuration and logs the result.
+func (a *App) ReloadAndLog(source string) {
+	if err := a.Reload(); err != nil {
+		a.logger.Error("config reload failed", "source", source, "error", err.Error())
+		return
+	}
+	st := a.State()
+	a.logger.Info("config reloaded", "source", source, "generation", st.Generation)
+}
+
+// WatchConfig polls the config file and its allowlist for changes until ctx is canceled.
+func (a *App) WatchConfig(ctx context.Context) {
+	if a.watchInterval <= 0 {
+		a.watchInterval = 2 * time.Second
+	}
+	lastSig := a.configSignature(a.State())
+	ticker := time.NewTicker(a.watchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			st := a.state.Load()
+			if st == nil {
+				continue
+			}
+			sig := a.configSignature(st)
+			if sig == lastSig {
+				continue
+			}
+			lastSig = sig
+			if err := a.Reload(); err != nil {
+				a.logger.Error("config reload failed", "source", "file-watch", "error", err.Error())
+				continue
+			}
+			newState := a.State()
+			lastSig = a.configSignature(newState)
+			a.logger.Info("config reloaded", "source", "file-watch", "generation", newState.Generation)
+		}
+	}
+}
+
+func (a *App) configSignature(st *State) string {
+	h := sha256.New()
+	hashFile := func(path string) {
+		if path == "" {
+			return
+		}
+		h.Write([]byte(path))
+		h.Write([]byte{0})
+		if data, err := os.ReadFile(path); err == nil {
+			h.Write(data)
+		} else {
+			h.Write([]byte("ERR:" + err.Error()))
+		}
+		h.Write([]byte{0})
+	}
+	hashFile(a.configPath)
+	if st != nil && st.Config != nil {
+		hashFile(config.ResolveAllowlistPath(a.configPath, st.Config.Headers.AllowlistFile))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// BeginDrain flips readiness to draining.
+func (a *App) BeginDrain() {
+	a.draining.Store(true)
+}
+
+// Draining reports whether graceful drain has started.
+func (a *App) Draining() bool {
+	return a.draining.Load()
+}
+
+// Ready reports readiness status HTTP code and reason string.
+func (a *App) Ready() (int, string) {
+	if a.draining.Load() {
+		return http.StatusServiceUnavailable, "draining"
+	}
+	st := a.state.Load()
+	if st == nil || st.JWKS == nil || !st.JWKS.Ready() {
+		return http.StatusServiceUnavailable, "jwks_unavailable"
+	}
+	return http.StatusOK, "ready"
+}
+
+// ObserveJWKSMetrics refreshes JWKS age/last-success gauges before a metrics scrape.
+func (a *App) ObserveJWKSMetrics() {
+	if st := a.state.Load(); st != nil && st.JWKS != nil {
+		st.JWKS.ObserveMetrics()
+	}
+}
+
+// AdminMux builds the admin endpoints (pprof is enabled only when configured).
+func (a *App) AdminMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/status", a.handleAdminStatus)
+	mux.HandleFunc("/admin/jwks", a.handleAdminJWKS)
+	st := a.state.Load()
+	if st != nil && st.Config != nil && st.Config.Admin.PprofEnabled {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
+	return mux
+}
+
+type routeSummary struct {
+	Path             string   `json:"path"`
+	Auth             bool     `json:"auth"`
+	Upstreams        []string `json:"upstreams"`
+	RequiredScopes   []string `json:"required_scopes,omitempty"`
+	AllowedIssuers   []string `json:"allowed_issuers,omitempty"`
+	AllowedAudiences []string `json:"allowed_audiences,omitempty"`
+	HeaderAllowlist  bool     `json:"header_allowlist_override"`
+	MaxInFlight      int      `json:"max_in_flight,omitempty"`
+	RequestTimeout   string   `json:"request_timeout,omitempty"`
+	Retries          int      `json:"retries,omitempty"`
+}
+
+type adminStatus struct {
+	Status               string            `json:"status"`
+	Version              string            `json:"version"`
+	Commit               string            `json:"commit"`
+	BuildDate            string            `json:"build_date"`
+	Generation           uint64            `json:"generation"`
+	LoadedAt             string            `json:"loaded_at"`
+	Draining             bool              `json:"draining"`
+	ConfigPath           string            `json:"config_path"`
+	LastReloadAt         string            `json:"last_reload_at,omitempty"`
+	LastReloadError      string            `json:"last_reload_error,omitempty"`
+	Listeners            map[string]string `json:"listeners"`
+	Issuers              []string          `json:"issuers"`
+	JwksReady            bool              `json:"jwks_ready"`
+	HeaderAllowlist      bool              `json:"header_allowlist_configured"`
+	HeaderAllowlistCount int               `json:"header_allowlist_count"`
+	Algorithms           []string          `json:"algorithms"`
+	Routes               []routeSummary    `json:"routes"`
+}
+
+func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
+	if !adminMethodOK(w, r) {
+		return
+	}
+	st := a.State()
+	if st == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "not_ready"})
+		return
+	}
+	cfg := st.Config
+	status := adminStatus{
+		Status:               "ok",
+		Version:              a.version,
+		Commit:               a.commit,
+		BuildDate:            a.buildDate,
+		Generation:           st.Generation,
+		LoadedAt:             st.LoadedAt.UTC().Format(time.RFC3339),
+		Draining:             a.Draining(),
+		ConfigPath:           a.configPath,
+		Listeners:            map[string]string{"proxy": cfg.Server.Listen, "metrics": cfg.Metrics.Listen, "admin": cfg.Admin.Listen},
+		Issuers:              st.JWKS.Issuers(),
+		JwksReady:            st.JWKS.Ready(),
+		HeaderAllowlist:      cfg.HeaderAllowlistConfigured,
+		HeaderAllowlistCount: len(cfg.HeaderAllowlist),
+		Algorithms:           append([]string(nil), cfg.Token.Algorithms...),
+		Routes:               make([]routeSummary, 0, len(cfg.Routes)),
+	}
+	if ts := a.lastReloadAt.Load(); ts > 0 {
+		status.LastReloadAt = time.Unix(0, ts).UTC().Format(time.RFC3339)
+	}
+	if s, ok := a.lastReloadErr.Load().(string); ok {
+		status.LastReloadError = s
+	}
+	for _, route := range cfg.Routes {
+		summary := routeSummary{
+			Path:             route.Path,
+			Auth:             route.RequiresAuth(),
+			Upstreams:        append([]string(nil), route.EffectiveUpstreams()...),
+			RequiredScopes:   append([]string(nil), route.RequiredScopes...),
+			AllowedIssuers:   append([]string(nil), route.AllowedIssuers...),
+			AllowedAudiences: append([]string(nil), route.AllowedAudiences...),
+			HeaderAllowlist:  route.HeaderAllowlist != nil,
+			MaxInFlight:      route.MaxInFlight,
+			RequestTimeout:   route.RequestTimeout.Duration.String(),
+			Retries:          route.Retries,
+		}
+		if route.RequestTimeout.Duration <= 0 {
+			summary.RequestTimeout = ""
+		}
+		status.Routes = append(status.Routes, summary)
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (a *App) handleAdminJWKS(w http.ResponseWriter, r *http.Request) {
+	if !adminMethodOK(w, r) {
+		return
+	}
+	st := a.State()
+	if st == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "not_ready"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"issuers": st.JWKS.Status()})
+}
+
+func adminMethodOK(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	w.Header().Set("Allow", "GET, HEAD")
+	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

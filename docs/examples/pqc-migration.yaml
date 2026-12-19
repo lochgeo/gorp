@@ -1,0 +1,73 @@
+server:
+  listen: ":8080"
+  max_request_body_bytes: 1048576
+  max_url_length: 4096
+  max_in_flight: 2000
+  drain_delay: 2s
+metrics:
+  listen: ":9090"
+admin:
+  listen: "127.0.0.1:9091"
+
+logging:
+  access_log_sample_rate: 0.01
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 24576
+  algorithms: [PS256, ES256, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
+
+headers:
+  identity:
+    extra_claims:
+      X-Gorp-Tenant: tenant_id
+  response_headers:
+    strip: [Server, X-Powered-By]
+    set:
+      X-Content-Type-Options: nosniff
+
+issuers:
+  - issuer: "https://idp.pqc-transition.example.com"
+    jwks_url: "https://idp.pqc-transition.example.com/.well-known/jwks.json"
+    audiences: [bank-api, pqc-pilot-api]
+    algorithms: [PS256, ES256, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
+    refresh_interval: 2m
+    refresh_timeout: 5s
+
+routes:
+  - path: "/health"
+    upstream: "http://health.internal:9000"
+    auth: false
+    header_allowlist: []
+
+  - path: "/api/pqc-pilot"
+    upstreams:
+      - "http://pqc-pilot-1.internal:9000"
+      - "http://pqc-pilot-2.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.pqc-transition.example.com"]
+    allowed_audiences: [pqc-pilot-api]
+    required_scopes: [pqc:read]
+    header_allowlist: [Accept, Content-Type, X-Request-Id]
+    upstream_timeout: 5s
+    request_timeout: 15s
+    retries: 1
+    max_in_flight: 250
+    max_idle_conns: 128
+    max_idle_conns_per_host: 64
+
+  - path: "/api/classic"
+    upstreams:
+      - "http://api-1.internal:9000"
+      - "http://api-2.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.pqc-transition.example.com"]
+    allowed_audiences: [bank-api]
+    required_scopes: [api:read]
+    header_allowlist: [Accept, Accept-Encoding, Content-Type, X-Request-Id]
+    upstream_timeout: 2s
+    request_timeout: 6s
+    retries: 2
+    max_in_flight: 600
+    max_idle_conns: 512
+    max_idle_conns_per_host: 256

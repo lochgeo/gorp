@@ -1,1 +1,203 @@
 # gorp
+
+Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens before forwarding requests to upstream services.
+
+**Documentation:** <https://lochgeo.github.io/gorp/>
+
+## Features
+
+- HTTP reverse proxy with longest-prefix routing
+- Compact JWS verification: `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`
+- Per-issuer algorithm and audience policy, plus optional route-level `allowed_issuers` / `allowed_audiences`
+- JWKS discovery with conditional refresh (`ETag` / `If-None-Match`, `Last-Modified`, `Cache-Control: max-age`), background refresh, unknown-`kid` refresh with cooldown, pre-validated key cache, and admin/metrics visibility
+- Claims validation (`iss`, `aud`, `exp`, `nbf`, `iat`, clock skew) and required scopes per route
+- Configurable inbound header allowlist (global or per-route), YAML/JSON list or `allowed_headers` object
+- Configurable identity header names, extra claim-to-header mappings, and response header strip/set hygiene
+- Protocol limits: max header bytes, max URL length, max request body size, request ID propagation/generation
+- Multiple upstreams per route with round-robin balancing, passive health tracking, pooled transports, and bounded retries for bodyless idempotent requests
+- Global and per-route max-in-flight limits with `503` + `Retry-After`
+- Atomic hot reload via `SIGHUP` (Unix) or config file watcher (~2s), with last-good config retained on errors
+- Graceful drain: readiness flips to `503` on shutdown, optional `drain_delay` before shutdown
+- Prometheus metrics, optional admin/control listener, opt-in pprof, sampled access logs
+- YAML configuration with `GORP_*` environment overrides, static (`CGO_ENABLED=0`) builds
+
+## Documentation
+
+Full multi-page documentation lives in [`docs/`](docs/README.md):
+
+- [Getting started](docs/getting-started.md), [Architecture](docs/architecture.md), [Configuration reference](docs/configuration.md)
+- [Authentication](docs/authentication.md), [Headers](docs/headers.md), [Routing and resilience](docs/routing-and-resilience.md)
+- [Operations](docs/operations.md), [Kubernetes](docs/kubernetes.md), [Performance and sizing](docs/performance.md), [Troubleshooting](docs/troubleshooting.md)
+- [Enterprise recipes](docs/enterprise-recipes.md) with validated example configs in [`docs/examples/`](docs/examples/)
+
+## Build and test
+
+```sh
+go test ./...
+go vet ./...
+go test -run '^$' -bench . -benchmem ./internal/auth ./internal/proxy   # or: make bench
+go test -run '^$' -fuzz FuzzVerifierVerify -fuzztime=10s ./internal/auth  # or: make fuzz
+go build ./cmd/gorp
+```
+
+CI (`.github/workflows/ci.yml`) runs formatting, vet, `-race` tests, fuzz smoke, benchmarks smoke, and a static build on Linux.
+
+## Usage
+
+```sh
+gorp --config /path/to/config.yaml
+gorp --config /path/to/config.yaml --check-config
+gorp --version
+```
+
+See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/headers.allowlist.example.yaml`](configs/headers.allowlist.example.yaml) for a complete example.
+
+### Environment overrides
+
+- `GORP_SERVER_LISTEN`
+- `GORP_METRICS_LISTEN`
+- `GORP_ADMIN_LISTEN`
+- `GORP_TOKEN_CLOCK_SKEW`
+- `GORP_TOKEN_MAX_SIZE_BYTES`
+- `GORP_HEADERS_ALLOWLIST_FILE`
+
+### Hot reload and graceful shutdown
+
+- Configuration is reloaded atomically when the main config file or referenced allowlist file changes (polled about every 2s) or on `SIGHUP` on Unix.
+- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`) and `admin.pprof_enabled` are immutable on reload; changes are rejected and the active config remains in place.
+- On reload, the new config must pass validation and initial JWKS fetches; on failure the previous state stays active. The result is logged and exposed via `gorp_config_reloads_total{result=...}`, `gorp_config_generation`, and `/admin/status`.
+- On shutdown signal, readiness immediately returns `503 {"status":"not_ready","reason":"draining"}`, Gorp waits `server.drain_delay`, then gracefully shuts down within `server.shutdown_timeout`.
+
+## Configuration overview
+
+### Server, metrics, admin, logging
+
+```yaml
+server:
+  listen: ":8080"
+  max_header_bytes: 1048576
+  max_request_body_bytes: 10485760   # 0 = unlimited
+  max_url_length: 8192               # 0 = unlimited; returns 414 when exceeded
+  max_in_flight: 0                   # 0 = unlimited; 503 + Retry-After: 1 when exceeded
+  request_id_header: "X-Request-Id"  # reused when valid, otherwise generated; "" disables
+  drain_delay: 2s
+  shutdown_timeout: 10s
+  read_header_timeout: 10s
+  idle_timeout: 120s
+metrics:
+  listen: ":9090"
+admin:
+  listen: "127.0.0.1:9091"           # optional; empty disables the admin listener
+  pprof_enabled: false                # requires admin.listen; immutable on reload
+logging:
+  access_log_sample_rate: 0           # 0 disables; 1 logs every request; sampled otherwise
+```
+
+### Token and issuers
+
+```yaml
+token:
+  clock_skew: 30s
+  max_size_bytes: 12288
+  algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
+issuers:
+  - issuer: "https://issuer.example.com"
+    jwks_url: "https://issuer.example.com/.well-known/jwks.json"
+    audiences: [resource-api]
+    algorithms: [PS256, ES256, ML-DSA-65]
+    refresh_interval: 5m    # background refresh TTL; Cache-Control max-age overrides
+    refresh_timeout: 5s
+```
+
+Algorithm policy is enforced per issuer against the intersection with the global `token.algorithms` list. Keys are pre-validated at JWKS load time (type, curve, RSA >= 2048 bits, ML-DSA parameter set). Removed keys stop being accepted at the next successful refresh.
+
+### Headers
+
+```yaml
+headers:
+  allowlist_file: "headers.allowlist.yaml" # relative to this config file, or absolute
+  identity:
+    authenticated: "X-Gorp-Authenticated"
+    subject: "X-Gorp-Subject"
+    issuer: "X-Gorp-Issuer"
+    client_id: "X-Gorp-Client-Id"
+    audience: "X-Gorp-Audience"
+    scope: "X-Gorp-Scope"
+    token_expiry: "X-Gorp-Token-Expiry"
+    extra_claims:
+      X-Gorp-Tenant: tenant_id   # header name -> JWT claim name (string/number/bool/array)
+  response_headers:
+    strip: [Server, X-Powered-By]
+    set:
+      X-Content-Type-Options: nosniff
+```
+
+**Inbound header handling:** without a `headers.allowlist_file`, Gorp strips `X-Gorp-*`, `Authorization`, `Proxy-Authorization`, configured identity headers, and hop-by-hop headers, then passes through all other client headers. With an allowlist configured, only listed client headers pass; a route-level `header_allowlist` overrides the global list (including `[]` to drop all client headers on that route). `Authorization`/`Proxy-Authorization`, hop-by-hop headers, and `X-Gorp-*` are rejected in allowlists. Gorp-injected identity headers always pass regardless of the allowlist. Go's transport may still add `X-Forwarded-For`, request ID, and default `User-Agent`/`Accept-Encoding` when absent.
+
+**Allowlist file formats (YAML or JSON):**
+
+```yaml
+allowed_headers: [Accept, Content-Type, X-Request-Id]
+```
+
+```yaml
+- Accept
+- Content-Type
+- X-Request-Id
+```
+
+```json
+{"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
+```
+
+### Routes
+
+```yaml
+routes:
+  - path: "/health"
+    upstream: "http://127.0.0.1:9002"
+    auth: false
+  - path: "/api"
+    upstreams: ["http://api-1:9002", "http://api-2:9002"] # or single `upstream`
+    auth: true
+    required_scopes: [read]
+    allowed_issuers: ["https://issuer.example.com"]
+    allowed_audiences: [resource-api]
+    header_allowlist: [Content-Type, X-Request-Id]
+    upstream_timeout: 15s       # response-header timeout (default 30s)
+    request_timeout: 30s        # total request timeout (0 disables)
+    upstream_cooldown: 5s       # passive health cooldown after transport error
+    retries: 1                  # 0..3; only bodyless GET/HEAD/OPTIONS/TRACE
+    max_in_flight: 500          # per-route concurrency cap
+    max_idle_conns: 256         # per-route transport pool
+    max_idle_conns_per_host: 128
+    max_conns_per_host: 0       # 0 = unlimited
+```
+
+Route matching is longest prefix. Multiple upstreams are selected round-robin, skipping targets marked unhealthy after transport errors; retries attempt another target. Route-level `allowed_issuers` / `allowed_audiences` return `403` with reasons `issuer_not_allowed` / `audience_not_allowed`. Overload rejections return `503` with `Retry-After: 1` and reason `overloaded`.
+
+### Endpoints
+
+- **Proxy listener:** configured routes plus `/health/live` and `/health/ready`
+- **Metrics listener:** `/metrics`, `/health/live`, `/health/ready`
+- **Admin listener (optional):** `/admin/status`, `/admin/jwks`, `/health/live`, `/health/ready`, and `/debug/pprof/*` only when `admin.pprof_enabled` is true. Bind it to loopback or protect it with network policy; it has no built-in authentication.
+
+### Metrics
+
+- `gorp_http_requests_total{route,method,status}`
+- `gorp_http_request_duration_seconds{route}`
+- `gorp_http_response_bytes_total{route}`
+- `gorp_inflight_requests{route}`, `gorp_inflight_requests_global`
+- `gorp_auth_failures_total{issuer,alg,reason}`
+- `gorp_requests_rejected_total{route,reason}`
+- `gorp_jwks_refreshes_total{issuer,result}` (`success`, `not_modified`, `error`)
+- `gorp_jwks_cached_keys{issuer}`, `gorp_jwks_age_seconds{issuer}`, `gorp_jwks_last_success_timestamp_seconds{issuer}`
+- `gorp_upstream_request_duration_seconds{route}`, `gorp_upstream_errors_total{route}`
+- `gorp_config_reloads_total{result}`, `gorp_config_last_reload_success_timestamp_seconds`, `gorp_config_generation`
+- `gorp_build_info{version}`
+
+## Kubernetes
+
+See [`deployments/kubernetes/README.md`](deployments/kubernetes/README.md) and [`deployments/kubernetes/gorp.yaml`](deployments/kubernetes/gorp.yaml) for a reference Deployment with startup/readiness probes, drain handling, resource requests/limits, PDB, and spread/anti-affinity.
+
+Local development services (JWKS server, resource server, token generator, load generator) live in the sibling `gorp-lab/` directory in the workspace and are not part of this repository.

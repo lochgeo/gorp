@@ -1,0 +1,103 @@
+server:
+  listen: ":8080"
+  max_header_bytes: 1048576
+  max_request_body_bytes: 10485760
+  max_url_length: 8192
+  max_in_flight: 0
+  request_id_header: "X-Request-Id"
+  drain_delay: 2s
+  shutdown_timeout: 10s
+  read_header_timeout: 10s
+  idle_timeout: 120s
+
+metrics:
+  listen: ":9090"
+
+admin:
+  listen: "127.0.0.1:9091"
+  pprof_enabled: false
+
+logging:
+  access_log_sample_rate: 0
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 12288
+  algorithms:
+    - PS256
+    - PS384
+    - RS256
+    - ES256
+    - ES384
+    - ML-DSA-44
+    - ML-DSA-65
+    - ML-DSA-87
+    - EdDSA
+
+headers:
+  allowlist_file: "headers.allowlist.example.yaml"
+  identity:
+    authenticated: "X-Gorp-Authenticated"
+    subject: "X-Gorp-Subject"
+    issuer: "X-Gorp-Issuer"
+    client_id: "X-Gorp-Client-Id"
+    audience: "X-Gorp-Audience"
+    scope: "X-Gorp-Scope"
+    token_expiry: "X-Gorp-Token-Expiry"
+    extra_claims:
+      X-Gorp-Tenant: tenant_id
+  response_headers:
+    strip:
+      - Server
+      - X-Powered-By
+    set:
+      X-Content-Type-Options: nosniff
+      X-Frame-Options: DENY
+
+issuers:
+  - issuer: "https://issuer.example.com"
+    jwks_url: "https://issuer.example.com/.well-known/jwks.json"
+    audiences:
+      - resource-api
+    algorithms:
+      - PS256
+      - PS384
+      - RS256
+      - ES256
+      - ES384
+      - ML-DSA-44
+      - ML-DSA-65
+      - ML-DSA-87
+      - EdDSA
+    refresh_interval: 5m
+    refresh_timeout: 5s
+
+routes:
+  - path: "/health"
+    upstream: "http://127.0.0.1:9002"
+    auth: false
+  - path: "/api"
+    upstreams:
+      - "https://api-1.internal.example"
+      - "https://api-2.internal.example"
+    auth: true
+    required_scopes:
+      - read
+    allowed_issuers:
+      - "https://issuer.example.com"
+    allowed_audiences:
+      - resource-api
+    header_allowlist:
+      - Content-Type
+      - X-Request-Id
+    upstream_timeout: 15s
+    request_timeout: 30s
+    upstream_cooldown: 5s
+    retries: 1
+    max_in_flight: 500
+    max_idle_conns: 256
+    max_idle_conns_per_host: 128
+    max_conns_per_host: 0
+  - path: "/"
+    upstream: "https://api.internal.example"
+    auth: true

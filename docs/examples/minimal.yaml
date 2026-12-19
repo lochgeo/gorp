@@ -1,0 +1,30 @@
+server:
+  listen: ":8080"
+  drain_delay: 2s
+metrics:
+  listen: ":9090"
+admin:
+  listen: "127.0.0.1:9091"
+token:
+  clock_skew: 30s
+  max_size_bytes: 12288
+  algorithms: [PS256, ES256, ML-DSA-65]
+headers:
+  response_headers:
+    strip: [Server, X-Powered-By]
+    set:
+      X-Content-Type-Options: nosniff
+issuers:
+  - issuer: "https://idp.example.com"
+    jwks_url: "https://idp.example.com/.well-known/jwks.json"
+    audiences: [orders-api]
+    algorithms: [PS256, ES256, ML-DSA-65]
+    refresh_interval: 5m
+routes:
+  - path: "/health"
+    upstream: "http://orders.internal:9000"
+    auth: false
+  - path: "/"
+    upstream: "http://orders.internal:9000"
+    auth: true
+    required_scopes: [orders:read]

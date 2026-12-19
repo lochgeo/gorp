@@ -1,0 +1,85 @@
+server:
+  listen: ":8080"
+  drain_delay: 2s
+metrics:
+  listen: ":9090"
+admin:
+  listen: "127.0.0.1:9091"
+
+logging:
+  access_log_sample_rate: 0.01
+
+token:
+  clock_skew: 30s
+  max_size_bytes: 16384
+  algorithms: [PS256, RS256, ES256, ML-DSA-65]
+
+headers:
+  identity:
+    extra_claims:
+      X-Gorp-Workforce-Org: org_id
+  response_headers:
+    strip: [Server, X-Powered-By]
+    set:
+      X-Content-Type-Options: nosniff
+
+issuers:
+  - issuer: "https://login.workforce.example.com"
+    jwks_url: "https://login.workforce.example.com/.well-known/jwks.json"
+    audiences: [internal-api, admin-api]
+    algorithms: [PS256, RS256]
+    refresh_interval: 5m
+    refresh_timeout: 3s
+
+  - issuer: "https://idp.partner.example.net"
+    jwks_url: "https://idp.partner.example.net/.well-known/jwks.json"
+    audiences: [partner-api]
+    algorithms: [ES256, ML-DSA-65]
+    refresh_interval: 2m
+    refresh_timeout: 5s
+
+routes:
+  - path: "/health"
+    upstream: "http://health.internal:9000"
+    auth: false
+    header_allowlist: []
+
+  - path: "/internal"
+    upstreams:
+      - "http://internal-1.internal:9000"
+      - "http://internal-2.internal:9000"
+    auth: true
+    allowed_issuers: ["https://login.workforce.example.com"]
+    allowed_audiences: [internal-api]
+    required_scopes: [internal:read]
+    header_allowlist: [Accept, X-Request-Id, X-Correlation-Id]
+    upstream_timeout: 3s
+    request_timeout: 8s
+    retries: 1
+    max_in_flight: 400
+
+  - path: "/admin"
+    upstream: "http://admin.internal:9000"
+    auth: true
+    allowed_issuers: ["https://login.workforce.example.com"]
+    allowed_audiences: [admin-api]
+    required_scopes: [admin:manage]
+    header_allowlist: [Content-Type, X-Request-Id, X-Correlation-Id]
+    upstream_timeout: 5s
+    request_timeout: 15s
+    retries: 0
+    max_in_flight: 50
+
+  - path: "/partner"
+    upstreams:
+      - "http://partner-1.internal:9000"
+      - "http://partner-2.internal:9000"
+    auth: true
+    allowed_issuers: ["https://idp.partner.example.net"]
+    allowed_audiences: [partner-api]
+    required_scopes: [partner:submit]
+    header_allowlist: [Accept, Content-Type, X-Request-Id]
+    upstream_timeout: 5s
+    request_timeout: 12s
+    retries: 0
+    max_in_flight: 200
