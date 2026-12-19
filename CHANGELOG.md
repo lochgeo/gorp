@@ -8,6 +8,8 @@ with pre-1.0 (`0.x`) semantics: minor releases may include breaking changes.
 
 ## [Unreleased]
 
+## [v0.1.0] - 2026-12-19
+
 ### Added
 
 - Compact JWS verification (`PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`) with per-issuer algorithm and audience policy, claims validation, and route-level `allowed_issuers` / `allowed_audiences` / `required_scopes`.
@@ -20,10 +22,12 @@ with pre-1.0 (`0.x`) semantics: minor releases may include breaking changes.
 - Atomic hot reload (config file watcher and `SIGHUP` on Unix) with last-good config retained on errors, immutable listeners/admin pprof/log level, and transport reuse.
 - Graceful drain (`drain_delay`), concurrent shutdown of proxy/metrics/admin servers under one `shutdown_timeout`, readiness flip to `503`, and structured JSON `slog` logging (including `logging.level` / `GORP_LOG_LEVEL` and net/http server errors).
 - Prometheus metrics, optional admin listener (`/admin/status`, `/admin/jwks`, opt-in loopback-only pprof), and reference Kubernetes manifests with NetworkPolicy example.
+- `Dockerfile` for a distroless, non-root container image (`docker build`), plus a Kubernetes sidecar example running Gorp in the app's pod.
 
 ### Changed
 
 - Header validation now rejects dash/underscore-normalized collisions across identity headers, extra claims, and `server.request_id_header`, and rejects allowlist entries such as `X_Gorp_*`.
+- Default minimum RSA key size is 2048 bits (`token.min_rsa_bits`; configurable to stricter floors, minimum 2048).
 - `logging.level` is an immutable startup setting; reloads that change it are rejected.
 
 ### Fixed
