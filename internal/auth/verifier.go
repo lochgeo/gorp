@@ -128,24 +128,43 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure("", "", ReasonInvalidToken, "token is not a compact JWS")
 	}
 
-	headerBytes, err := base64.RawURLEncoding.DecodeString(token[:dot1])
+	// Strict decoding rejects non-canonical base64url (non-zero trailing
+	// bits). The received segments are used verbatim as the signing input, so
+	// an encoding that a signer did not produce must not be accepted.
+	strictURL := base64.RawURLEncoding.Strict()
+	headerBytes, err := strictURL.DecodeString(token[:dot1])
 	if err != nil {
 		return nil, v.failure("", "", ReasonInvalidToken, "token header is not valid base64url")
 	}
-	var header jwsHeader
-	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Algorithm == "" {
-		return nil, v.failure("", header.Algorithm, ReasonInvalidToken, "token header is invalid")
-	}
-
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(token[dot1+1 : dot2])
+	header, b64, err := parseJWSHeader(headerBytes)
 	if err != nil {
-		return nil, v.failure("", header.Algorithm, ReasonInvalidToken, "token payload is not valid base64url")
+		return nil, v.failure("", "", ReasonInvalidToken, "token header is invalid: "+err.Error())
+	}
+	alg := header.Algorithm
+
+	payloadSegment := token[dot1+1 : dot2]
+	var payloadBytes []byte
+	if b64 {
+		payloadBytes, err = strictURL.DecodeString(payloadSegment)
+		if err != nil {
+			return nil, v.failure("", alg, ReasonInvalidToken, "token payload is not valid base64url")
+		}
+	} else {
+		// RFC 7797 §5.2: with b64=false the raw segment is the payload. The
+		// compact serialization already rules out '.'; require printable
+		// ASCII so the segment cannot be reinterpreted in transit.
+		for i := 0; i < len(payloadSegment); i++ {
+			if payloadSegment[i] < 0x20 || payloadSegment[i] > 0x7e {
+				return nil, v.failure("", alg, ReasonInvalidToken, "token payload has invalid unencoded characters")
+			}
+		}
+		payloadBytes = []byte(payloadSegment)
 	}
 	var unverified struct {
 		Issuer string `json:"iss"`
 	}
 	if err := json.Unmarshal(payloadBytes, &unverified); err != nil || unverified.Issuer == "" {
-		return nil, v.failure("", header.Algorithm, ReasonInvalidToken, "token payload has no issuer")
+		return nil, v.failure("", alg, ReasonInvalidToken, "token payload has no issuer")
 	}
 
 	policy, ok := v.policies[unverified.Issuer]
@@ -156,11 +175,10 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
 	}
 
-	signature, err := base64.RawURLEncoding.DecodeString(token[dot2+1:])
+	signature, err := strictURL.DecodeString(token[dot2+1:])
 	if err != nil {
-		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token JWS is invalid")
+		return nil, v.failure(policy.issuer, alg, ReasonInvalidToken, "token JWS is invalid")
 	}
-	alg := header.Algorithm
 	if _, ok := policy.allowed[alg]; !ok {
 		return nil, v.failure(policy.issuer, alg, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
 	}
@@ -187,8 +205,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, alg, keyErr.Reason, keyErr.Message)
 	}
 
-	b64, critOK := jwsHeaderB64(&header)
-	if !critOK || !verifyJWS(alg, prepared.Key, headerBytes, payloadBytes, signature, b64) {
+	// Signing input is the exact received "header.payload" ASCII, whether the
+	// payload segment is base64url-encoded or an RFC 7797 raw payload.
+	if !verifyJWS(alg, prepared.Key, token[:dot2], signature) {
 		return nil, v.failure(policy.issuer, alg, ReasonBadSignature, "token signature verification failed")
 	}
 

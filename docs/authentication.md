@@ -14,9 +14,22 @@ Gorp verifies compact JWS access tokens locally using public keys fetched from e
 
 - **Compact JWS only:** three base64url parts `header.payload.signature`; JWS JSON serialization and JWE are rejected (`invalid_token`).
 - **Exactly one signature.**
-- **Protected header:** `alg` must be present and allowed for the token's issuer; `kid` must be present and non-empty (Gorp requires an explicit key ID). `typ` is not required or checked. Unsupported critical headers cause parse failure (`invalid_token`).
+- **Protected header:** `alg` must be present and allowed for the token's issuer; `kid` must be present and non-empty (Gorp requires an explicit key ID). `typ` is not required or checked. Unsupported or malformed critical headers cause parse failure (`invalid_token`).
 - **Maximum size:** `token.max_size_bytes` (default 12288 bytes) applies to the token string, excluding `"Bearer "`. Larger tokens fail with `token_too_large`.
 - The token's `alg` must match the JWK's `alg` when the JWK declares one; if the JWK omits `alg`, the key is pre-validated against compatible algorithms.
+
+### Signing input and critical headers
+
+Gorp verifies over the **exact received segments**: the signing input is the ASCII string `header.payload` as it appeared on the wire (RFC 7515 §5.2). It does not re-encode decoded header/payload bytes. Each segment must be canonical base64url: encodings with non-zero unused trailing bits are rejected as `invalid_token`, even when they decode to the same bytes as a canonical token.
+
+The `crit` (critical) protected header is validated before verification:
+
+- it must be a non-empty array of strings, with no duplicate names;
+- it must not name registered parameters (`alg`, `kid`, `typ`, `crit`, …);
+- every name must be understood by Gorp — currently only `b64` (RFC 7797);
+- a listed name must actually be present in the protected header, and `b64` must be `false` when listed.
+
+`b64: false` selects the RFC 7797 unencoded-payload option: the payload segment is used verbatim as the JWS payload and as the signing input, and its claims are parsed from those raw bytes. It is only accepted when marked critical (`crit: ["b64"]`), and the raw segment must be printable ASCII without a `.` (the compact serialization's delimiter). Note that RFC 7797 forbids `b64: false` for JWTs; it is supported here for general compact-JWS interoperability, but normal Gorp access tokens should omit `b64` entirely.
 
 ## Supported algorithms
 
@@ -156,7 +169,7 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
 | Condition | Status | `error` | `reason` |
 |---|---:|---|---|
 | No `Authorization` header | 401 | `unauthorized` | `missing_token` |
-| Malformed `Authorization` scheme / empty bearer / multiple `Authorization` values / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
+| Malformed `Authorization` scheme / empty bearer / multiple `Authorization` values / not compact 3-part JWS / missing `kid` / invalid JSON / non-canonical base64url / unsupported or malformed `crit`/`b64` | 401 | `unauthorized` | `invalid_token` |
 | Token longer than `token.max_size_bytes` | 401 | `unauthorized` | `token_too_large` |
 | `iss` does not match any configured issuer | 401 | `unauthorized` | `unknown_issuer` |
 | Post-claim issuer mismatch (defensive) | 401 | `unauthorized` | `wrong_issuer` |

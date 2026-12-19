@@ -9,8 +9,8 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
 )
 
@@ -21,24 +21,91 @@ type jwsHeader struct {
 	B64       json.RawMessage `json:"b64"`
 }
 
-// verifyJWS verifies a compact JWS signature over the canonical base64url
-// encoding of the decoded protected header and payload.
-func verifyJWS(alg string, key any, headerBytes, payloadBytes, signature []byte, b64 bool) bool {
-	headerLen := base64.RawURLEncoding.EncodedLen(len(headerBytes))
-	payloadLen := 0
-	if b64 {
-		payloadLen = base64.RawURLEncoding.EncodedLen(len(payloadBytes))
-	} else {
-		payloadLen = len(payloadBytes)
+// registeredJWSHeaders are the protected-header parameters defined by RFC
+// 7515. RFC 7515 §4.1.11 forbids listing them in "crit": a recipient is
+// already required to understand them, so such a list is malformed.
+var registeredJWSHeaders = map[string]struct{}{
+	"alg": {}, "jku": {}, "jwk": {}, "kid": {}, "x5u": {}, "x5c": {},
+	"x5t": {}, "x5t#S256": {}, "typ": {}, "cty": {}, "crit": {},
+}
+
+// parseJWSHeader decodes and validates a compact JWS protected header,
+// including the "crit" and "b64" rules from RFC 7515 and RFC 7797. It returns
+// the decoded header and whether the payload segment is base64url-encoded.
+func parseJWSHeader(headerBytes []byte) (*jwsHeader, bool, error) {
+	var header jwsHeader
+	if err := json.Unmarshal(headerBytes, &header); err != nil {
+		return nil, false, fmt.Errorf("invalid header JSON: %w", err)
 	}
-	input := make([]byte, headerLen+1+payloadLen)
-	base64.RawURLEncoding.Encode(input, headerBytes)
-	input[headerLen] = '.'
-	if b64 {
-		base64.RawURLEncoding.Encode(input[headerLen+1:], payloadBytes)
-	} else {
-		copy(input[headerLen+1:], payloadBytes)
+	if header.Algorithm == "" {
+		return nil, false, fmt.Errorf("missing alg")
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(headerBytes, &fields); err != nil {
+		return nil, false, fmt.Errorf("header is not a JSON object: %w", err)
+	}
+
+	b64 := true
+	if raw, ok := fields["b64"]; ok {
+		if string(raw) == "null" {
+			return nil, false, fmt.Errorf("b64 must be a boolean")
+		}
+		if err := json.Unmarshal(raw, &b64); err != nil {
+			return nil, false, fmt.Errorf("b64 must be a boolean")
+		}
+	}
+
+	critListsB64 := false
+	if raw, ok := fields["crit"]; ok {
+		var crit []string
+		if err := json.Unmarshal(raw, &crit); err != nil {
+			return nil, false, fmt.Errorf("crit must be an array of strings")
+		}
+		if len(crit) == 0 {
+			return nil, false, fmt.Errorf("crit must not be empty")
+		}
+		seen := make(map[string]struct{}, len(crit))
+		for _, name := range crit {
+			if name == "" {
+				return nil, false, fmt.Errorf("crit contains an empty name")
+			}
+			if _, dup := seen[name]; dup {
+				return nil, false, fmt.Errorf("crit lists %q more than once", name)
+			}
+			seen[name] = struct{}{}
+			if _, registered := registeredJWSHeaders[name]; registered {
+				return nil, false, fmt.Errorf("crit must not list registered parameter %q", name)
+			}
+			if name != "b64" {
+				return nil, false, fmt.Errorf("unsupported critical header %q", name)
+			}
+			critListsB64 = true
+		}
+		if critListsB64 {
+			if _, present := fields["b64"]; !present {
+				return nil, false, fmt.Errorf("crit lists b64 but the header has no b64")
+			}
+			if b64 {
+				return nil, false, fmt.Errorf("b64 must be false when listed in crit")
+			}
+		}
+	}
+	// RFC 7797 §6: a recipient that does not understand "b64" must reject
+	// the JWS rather than misinterpret the payload, so b64=false is only
+	// accepted when it is explicitly marked critical.
+	if !b64 && !critListsB64 {
+		return nil, false, fmt.Errorf("b64=false must be listed in crit")
+	}
+	return &header, b64, nil
+}
+
+// verifyJWS verifies a compact JWS over the exact received signing input,
+// which is the ASCII string "encodedHeader.encodedPayload". RFC 7515 §5.2
+// defines the signing input from the received segments; re-encoding decoded
+// bytes would accept non-canonical encodings and costs an allocation per
+// verification. Callers must already have validated the segments.
+func verifyJWS(alg string, key any, signingInput string, signature []byte) bool {
+	input := []byte(signingInput)
 
 	switch alg {
 	case "RS256":
@@ -107,28 +174,4 @@ func verifyJWS(alg string, key any, headerBytes, payloadBytes, signature []byte,
 	default:
 		return false
 	}
-}
-
-// jwsHeaderB64 validates critical headers and returns whether the payload is
-// base64url encoded, matching go-jose's supported "b64" extension.
-func jwsHeaderB64(header *jwsHeader) (bool, bool) {
-	b64 := true
-	if len(header.Critical) > 0 {
-		var crit []string
-		if err := json.Unmarshal(header.Critical, &crit); err != nil {
-			return true, false
-		}
-		for _, name := range crit {
-			if name != "b64" {
-				return true, false
-			}
-		}
-	}
-	if len(header.B64) > 0 {
-		var decoded bool
-		if err := json.Unmarshal(header.B64, &decoded); err == nil {
-			b64 = decoded
-		}
-	}
-	return b64, true
 }
