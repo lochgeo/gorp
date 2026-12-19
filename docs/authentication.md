@@ -36,6 +36,8 @@ Rejected regardless of configuration: `none`, `HS256`/`HS384`/`HS512` and any HM
 
 > Gorp supports EdDSA in code and tests, but the local `gorp-lab` key generator currently ships the original eight algorithms (RSA/ECDSA/ML-DSA). Use your own issuer keys or extend the lab if you want to exercise EdDSA locally.
 
+> **FIPS note:** ML-DSA support implements the FIPS 204 algorithm (using Go's `crypto/mldsa`); Gorp itself is not a FIPS 140-3 validated cryptographic module.
+
 **Algorithm policy is layered:** a token algorithm is accepted only when it appears in **both** `token.algorithms` and the matching issuer's `algorithms`. Configuration validation already rejects issuer algorithms outside the global list, and the verifier computes the intersection at runtime anyway.
 
 ## Claims reference
