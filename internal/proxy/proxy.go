@@ -190,14 +190,16 @@ func NewWithTransportCache(cfg *config.Config, verifier TokenVerifier, m *metric
 	return newHandler(cfg, verifier, m, logger, cache, nil)
 }
 
-// NewWithRuntimeCache builds a handler that reuses both the transport cache
-// and the per-IP rate limiter across hot reloads, so pooled connections and
-// rate-limit buckets survive a generation swap.
-func NewWithRuntimeCache(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache, limiter *IPRateLimiter) (*Handler, error) {
+// NewWithCaches builds a proxy handler that reuses both the transport cache
+// and an optional App-owned per-IP rate limiter across hot reloads, so pooled
+// connections and rate-limit buckets survive generation swaps. A nil limiter
+// means a fresh limiter is created from cfg (or none when rate limiting is
+// disabled); a nil cache behaves like New.
+func NewWithCaches(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache, limiter *IPRateLimiter) (*Handler, error) {
 	return newHandler(cfg, verifier, m, logger, cache, limiter)
 }
 
-func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache, limiter *IPRateLimiter) (*Handler, error) {
+func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, logger *slog.Logger, cache *TransportCache, sharedLimiter *IPRateLimiter) (*Handler, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -344,9 +346,8 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 
 	var rateLimiter *IPRateLimiter
 	if cfg.Server.RateLimitPerSecond > 0 {
-		if limiter != nil {
-			limiter.Reconfigure(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst))
-			rateLimiter = limiter
+		if sharedLimiter != nil {
+			rateLimiter = sharedLimiter
 		} else {
 			rateLimiter = NewIPRateLimiter(cfg.Server.RateLimitPerSecond, float64(cfg.Server.Burst), time.Now)
 		}
@@ -377,6 +378,61 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 	}, nil
 }
 
+// TargetHealth is a point-in-time snapshot of one upstream target's passive
+// health. DownUntil and DownFor are set only while the target is cooling down.
+type TargetHealth struct {
+	URL       string `json:"url"`
+	Healthy   bool   `json:"healthy"`
+	DownUntil string `json:"down_until,omitempty"`
+	DownFor   string `json:"down_for,omitempty"`
+}
+
+// RouteHealth is a point-in-time snapshot of a route's passive upstream health
+// and half-open probe gate state.
+type RouteHealth struct {
+	Targets       []TargetHealth `json:"targets"`
+	ProbeInFlight bool           `json:"probe_in_flight"`
+}
+
+// RouteHealth returns a snapshot of passive upstream health keyed by configured
+// route path.
+func (h *Handler) RouteHealth() map[string]RouteHealth {
+	out := make(map[string]RouteHealth)
+	if h == nil {
+		return out
+	}
+	now := time.Now()
+	for i := range h.routes {
+		r := &h.routes[i]
+		if r.transport == nil {
+			continue
+		}
+		out[r.path] = r.transport.healthSnapshot(now)
+	}
+	return out
+}
+
+func (t *routeTransport) healthSnapshot(now time.Time) RouteHealth {
+	snapshot := RouteHealth{
+		Targets:       make([]TargetHealth, 0, len(t.targets)),
+		ProbeInFlight: t.probeInFlight.Load(),
+	}
+	for _, target := range t.targets {
+		th := TargetHealth{URL: target.url.String()}
+		down := target.downUntil.Load()
+		if down != 0 && now.UnixNano() < down {
+			until := time.Unix(0, down).UTC()
+			th.Healthy = false
+			th.DownUntil = until.Format(time.RFC3339Nano)
+			th.DownFor = until.Sub(now).Round(time.Millisecond).String()
+		} else {
+			th.Healthy = true
+		}
+		snapshot.Targets = append(snapshot.Targets, th)
+	}
+	return snapshot
+}
+
 // CloseIdleConnections closes idle upstream connections held by this handler.
 func (h *Handler) CloseIdleConnections() {
 	if h == nil {
@@ -400,14 +456,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID:       requestID,
 	}
 
-	// Match up front so the limiter can be applied to every request, including
-	// unmatched and dot-segment floods. The match is only used for metrics
-	// labeling here; no route work is performed until after the limiter gate.
+	// Resolve the route up front (skipping dot-segment paths) so the rate
+	// limiter can gate every request, including unmatched and dot-segment
+	// floods. The route is used for metrics labeling here; no route work runs
+	// until after the limiter check.
+	dotSegment := hasDotSegment(r.URL.Path)
 	var route *compiledRoute
-	if !hasDotSegment(r.URL.Path) {
+	if !dotSegment {
 		route = h.match(r.URL.Path)
 	}
-
 	if route != nil {
 		routePath := route.path
 		defer func() {
@@ -417,18 +474,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			route.metrics.AddResponseBytes(rec.bytes)
 			h.maybeLogAccess(routePath, r, requestID, status, duration, rec.bytes)
 		}()
+	} else {
+		defer func() {
+			duration := time.Since(start)
+			status := rec.statusCode()
+			h.unmatchedMetrics.ObserveRequest(r.Method, status, duration)
+			h.maybeLogAccess("unmatched", r, requestID, status, duration, rec.bytes)
+		}()
 	}
 
 	// Rate limiting is a server-level control: it runs before route rejection,
-	// authentication and upstream work, keyed by the direct TCP peer IP (never
-	// client-supplied X-Forwarded-For). Unmatched floods are counted under the
-	// "unmatched" route label.
+	// request limits, authentication, and upstream work, keyed by the direct
+	// TCP peer IP (never client-supplied X-Forwarded-For). Unmatched and
+	// dot-segment floods are limited too and counted under route "unmatched".
 	if h.rateLimiter != nil && !h.rateLimiter.Allow(clientIP(r.RemoteAddr)) {
-		limitedMetrics := h.unmatchedMetrics
+		routeMetrics := h.unmatchedMetrics
 		if route != nil {
-			limitedMetrics = route.metrics
+			routeMetrics = route.metrics
 		}
-		limitedMetrics.IncRejected("rate_limited")
+		routeMetrics.IncRejected("rate_limited")
 		rec.Header().Set("Retry-After", "1")
 		writeJSON(rec, http.StatusTooManyRequests, map[string]string{
 			"error":  "too_many_requests",
@@ -437,17 +501,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if hasDotSegment(r.URL.Path) {
+	if dotSegment {
 		writeJSON(rec, http.StatusBadRequest, map[string]string{"error": "bad_request", "reason": "dot_segment"})
-		h.unmatchedMetrics.ObserveRequest(r.Method, rec.statusCode(), time.Since(start))
-		h.maybeLogAccess("unmatched", r, requestID, rec.statusCode(), time.Since(start), rec.bytes)
 		return
 	}
-
 	if route == nil {
 		writeJSON(rec, http.StatusNotFound, map[string]string{"error": "not_found"})
-		h.unmatchedMetrics.ObserveRequest(r.Method, rec.statusCode(), time.Since(start))
-		h.maybeLogAccess("unmatched", r, requestID, rec.statusCode(), time.Since(start), rec.bytes)
 		return
 	}
 

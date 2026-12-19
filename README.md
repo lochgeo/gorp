@@ -13,15 +13,22 @@ Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens b
 - Claims validation (`iss`, `aud`, `exp`, `nbf`, `iat`, clock skew) and required scopes per route
 - Configurable inbound header allowlist (global or per-route), YAML/JSON list or `allowed_headers` object
 - Configurable identity header names, extra claim-to-header mappings, and response header strip/set hygiene
-- Protocol limits: max header bytes, max URL length, max request body size, request ID propagation/generation
-- Multiple upstreams per route with round-robin balancing, passive health tracking, pooled transports, and bounded retries for bodyless idempotent requests
-- Global and per-route max-in-flight limits with `503` + `Retry-After`
+- Protocol limits: max header bytes, max URL length, max request body size, read/write timeouts, request ID propagation/generation
+- Multiple upstreams per route with round-robin balancing, passive health tracking, half-open all-down probe gate, pooled transports shared across reloads, and bounded retries for bodyless idempotent requests
+- Global and per-route max-in-flight limits with `503` + `Retry-After`, plus optional per-client-IP rate limiting
 - Atomic hot reload via `SIGHUP` (Unix) or config file watcher (~2s), with last-good config retained on errors
 - Graceful drain: readiness flips to `503` on shutdown, optional `drain_delay` before shutdown
 - Prometheus metrics, optional admin/control listener, opt-in pprof, sampled access logs
-- YAML configuration with `GORP_*` environment overrides, static (`CGO_ENABLED=0`) builds
+- YAML configuration with `GORP_*` environment overrides; static (`CGO_ENABLED=0`) builds for Linux, macOS, and Windows on `amd64`/`arm64`; Go 1.27.5+ toolchain required
 
 > **FIPS note:** ML-DSA support implements the FIPS 204 algorithm; Gorp itself is not a FIPS 140-3 validated cryptographic module.
+
+## Protocol scope (v0.1)
+
+- Listeners are plain HTTP/1.1 (cleartext); terminate TLS at an ingress, load balancer, or service mesh.
+- WebSocket `Upgrade` passthrough is supported in pass-through header mode (no header allowlist) and covered by a 101 Switching Protocols echo test; a configured allowlist strips the non-allowlistable hop-by-hop `Connection`/`Upgrade` headers, so WebSocket upgrades require pass-through in v0.1.
+- No HTTP/2, h2c, or gRPC ingress in v0.1; gRPC requires HTTP/2 end-to-end and is out of scope.
+- `traceparent`/`tracestate` are forwarded in pass-through mode and stripped in allowlist mode unless explicitly allowlisted.
 
 ## Documentation
 
@@ -44,13 +51,18 @@ go build ./cmd/gorp
 
 CI (`.github/workflows/ci.yml`) runs formatting, vet, `govulncheck`, `-race` tests, fuzz smoke, benchmarks smoke, and a static build on Linux. Actions are pinned to full commit SHAs with version comments; `.github/dependabot.yml` keeps Go modules and GitHub Actions pins up to date.
 
+Releases are tagged `vX.Y.Z` on `main`; `.github/workflows/release.yml` builds static linux/darwin/windows binaries (amd64/arm64), publishes `SHA256SUMS`, and creates a GitHub Release. See [Operations → Release process](docs/operations.md#release-process) and [`CHANGELOG.md`](CHANGELOG.md).
+
 ## Usage
 
 ```sh
 gorp --config /path/to/config.yaml
 gorp --config /path/to/config.yaml --check-config
+gorp --config /path/to/config.yaml --check-config-deep
 gorp --version
 ```
+
+`--check-config` validates YAML, semantic rules, and the allowlist offline. `--check-config-deep` additionally fetches every issuer's JWKS (bounded by per-issuer `refresh_timeout` and a 10s wall clock), requires at least one usable key per issuer for its configured algorithms and the RSA floor, and constructs the verifier and proxy handler without binding listeners; use it for deploy gating.
 
 See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/headers.allowlist.example.yaml`](configs/headers.allowlist.example.yaml) for a complete example.
 
@@ -59,6 +71,7 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/heade
 - `GORP_SERVER_LISTEN`
 - `GORP_METRICS_LISTEN`
 - `GORP_ADMIN_LISTEN`
+- `GORP_LOG_LEVEL`
 - `GORP_TOKEN_CLOCK_SKEW`
 - `GORP_TOKEN_MAX_SIZE_BYTES`
 - `GORP_HEADERS_ALLOWLIST_FILE`
@@ -66,7 +79,7 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/heade
 ### Hot reload and graceful shutdown
 
 - Configuration is reloaded atomically when the main config file or referenced allowlist file changes (polled about every 2s) or on `SIGHUP` on Unix.
-- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`) and `admin.pprof_enabled` are immutable on reload; changes are rejected and the active config remains in place.
+- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`), `admin.pprof_enabled`, and `logging.level` are immutable on reload; changes are rejected and the active config remains in place.
 - On reload, the new config must pass validation and initial JWKS fetches; on failure the previous state stays active. The result is logged and exposed via `gorp_config_reloads_total{result=...}`, `gorp_config_generation`, and `/admin/status`.
 - On shutdown signal, readiness immediately returns `503 {"status":"not_ready","reason":"draining"}`, Gorp waits `server.drain_delay`, then gracefully shuts down within `server.shutdown_timeout`.
 
@@ -92,6 +105,7 @@ admin:
   listen: "127.0.0.1:9091"           # optional; empty disables the admin listener
   pprof_enabled: false                # requires admin.listen; immutable on reload
 logging:
+  level: info                         # debug, info, warn, error; startup-only (not reloadable)
   access_log_sample_rate: 0           # 0 disables; 1 logs every request; sampled otherwise
 ```
 
@@ -215,3 +229,11 @@ make e2e
 make benchmark
 make lab-down
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the vulnerability reporting process, scope, and supported-version policy. Please report suspected vulnerabilities privately through GitHub Private Vulnerability Reporting rather than opening a public issue.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

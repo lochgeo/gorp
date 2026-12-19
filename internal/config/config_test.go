@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,47 @@ func TestLoadValidConfig(t *testing.T) {
 	}
 	if !cfg.Routes[1].RequiresAuth() {
 		t.Fatal("root route should require auth by default")
+	}
+}
+
+func TestLoadWithFilesSignature(t *testing.T) {
+	path := writeTempConfig(t, validYAML)
+	cfg, files, err := LoadWithFiles(path)
+	if err != nil {
+		t.Fatalf("LoadWithFiles: %v", err)
+	}
+	if len(files) != 1 || files[0].Path != path || files[0].Err != nil || string(files[0].Data) != validYAML {
+		t.Fatalf("unexpected config files: %+v", files)
+	}
+	if cfg.LoadSignature == "" || cfg.LoadSignature != Signature(files...) {
+		t.Fatalf("LoadSignature = %q, want %q", cfg.LoadSignature, Signature(files...))
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.LoadSignature != cfg.LoadSignature {
+		t.Fatalf("Load signature = %q, LoadWithFiles signature = %q", loaded.LoadSignature, cfg.LoadSignature)
+	}
+
+	// Allowlist bytes are part of the loaded files/signature.
+	configPath := writeConfigWithAllowlist(t, "allowlist.yaml", "- Accept\n")
+	cfg, files, err = LoadWithFiles(configPath)
+	if err != nil {
+		t.Fatalf("LoadWithFiles allowlist: %v", err)
+	}
+	allowlistPath := filepath.Join(filepath.Dir(configPath), "allowlist.yaml")
+	if len(files) != 2 || files[1].Path != allowlistPath || string(files[1].Data) != "- Accept\n" {
+		t.Fatalf("unexpected files with allowlist: %+v", files)
+	}
+	if cfg.LoadSignature != Signature(files...) {
+		t.Fatalf("allowlist LoadSignature mismatch")
+	}
+
+	// Failed loads still report the config file bytes that were read.
+	badPath := writeTempConfig(t, "not: [valid")
+	if _, files, err := LoadWithFiles(badPath); err == nil || len(files) != 1 || files[0].Path != badPath || files[0].Err != nil {
+		t.Fatalf("failed LoadWithFiles files = %+v, err = %v", files, err)
 	}
 }
 
@@ -300,6 +342,9 @@ func TestHeaderAllowlistErrors(t *testing.T) {
 		{"invalid header name", "invalid.yaml", "- Bad Header\n", "not a valid HTTP header name"},
 		{"invalid colon", "colon.yaml", "- \"X-Foo: bar\"\n", "not a valid HTTP header name"},
 		{"reserved identity header", "reserved.yaml", "- X-Gorp-Subject\n", "reserved"},
+		{"reserved identity header underscore", "reserved-underscore.yaml", "- X_Gorp_Subject\n", "reserved"},
+		{"reserved identity header lowercase underscore", "reserved-lower.yaml", "- x_gorp_tenant\n", "reserved"},
+		{"proxy authorization underscore", "proxy-auth.yaml", "- Proxy_Authorization\n", "cannot be allowlisted"},
 		{"authorization", "auth.yaml", "- Authorization\n", "cannot be allowlisted"},
 		{"connection", "connection.yaml", "- Connection\n", "cannot be allowlisted"},
 		{"transfer encoding", "te.yaml", "- Transfer-Encoding\n", "cannot be allowlisted"},
@@ -313,6 +358,46 @@ func TestHeaderAllowlistErrors(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsTrailingYAMLDocument(t *testing.T) {
+	path := writeTempConfig(t, validYAML+"\n---\nserver:\n  listen: \":9999\"\n")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for trailing YAML document")
+	}
+	if !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Fatalf("error = %q, want substring %q", err.Error(), "multiple YAML documents")
+	}
+	if !strings.Contains(err.Error(), filepath.Base(path)) {
+		t.Fatalf("error = %q, want offending file %q", err.Error(), filepath.Base(path))
+	}
+}
+
+func TestHeaderAllowlistRejectsTrailingYAMLDocument(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"sequence", "- Accept\n---\n- Content-Type\n"},
+		{"mapping", "allowed_headers: [Accept]\n---\nallowed_headers: [Content-Type]\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := writeConfigWithAllowlist(t, "allowlist.yaml", tc.content)
+			allowlistPath := filepath.Join(filepath.Dir(configPath), "allowlist.yaml")
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatal("expected error for trailing YAML document in allowlist")
+			}
+			if !strings.Contains(err.Error(), "multiple YAML documents") {
+				t.Fatalf("error = %q, want substring %q", err.Error(), "multiple YAML documents")
+			}
+			if !strings.Contains(err.Error(), filepath.Base(allowlistPath)) {
+				t.Fatalf("error = %q, want offending file %q", err.Error(), filepath.Base(allowlistPath))
 			}
 		})
 	}
@@ -670,6 +755,159 @@ func TestServerReadWriteTimeoutConfig(t *testing.T) {
 		if _, err := Load(writeTempConfig(t, content)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("expected %s negative error containing %q, got %v", tc.edit, tc.want, err)
 		}
+	}
+}
+
+func TestLogLevelConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Logging.Level != "info" {
+		t.Fatalf("default logging.level = %q, want info", cfg.Logging.Level)
+	}
+
+	for raw, want := range map[string]slog.Level{
+		"debug":     slog.LevelDebug,
+		"info":      slog.LevelInfo,
+		"warn":      slog.LevelWarn,
+		"error":     slog.LevelError,
+		"WARN":      slog.LevelWarn,
+		"  Debug  ": slog.LevelDebug,
+	} {
+		got, err := ParseLogLevel(raw)
+		if err != nil {
+			t.Fatalf("ParseLogLevel(%q): %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("ParseLogLevel(%q) = %v, want %v", raw, got, want)
+		}
+	}
+	if _, err := ParseLogLevel("verbose"); err == nil || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("ParseLogLevel(verbose) error = %v, want invalid log level", err)
+	}
+
+	content := strings.Replace(validYAML, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nlogging:\n  level: WARN", 1)
+	cfg, err = Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load logging.level=WARN: %v", err)
+	}
+	if cfg.Logging.Level != "warn" {
+		t.Fatalf("logging.level = %q, want normalized warn", cfg.Logging.Level)
+	}
+
+	bad := strings.Replace(validYAML, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nlogging:\n  level: verbose", 1)
+	if _, err := Load(writeTempConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "logging.level") || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("expected logging.level validation error, got %v", err)
+	}
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("GORP_LOG_LEVEL", "debug")
+		cfg, err := Load(writeTempConfig(t, content))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Logging.Level != "debug" {
+			t.Fatalf("env logging.level = %q, want debug", cfg.Logging.Level)
+		}
+	})
+	t.Run("env invalid", func(t *testing.T) {
+		t.Setenv("GORP_LOG_LEVEL", "loud")
+		_, err := Load(writeTempConfig(t, validYAML))
+		if err == nil || !strings.Contains(err.Error(), "GORP_LOG_LEVEL") || !strings.Contains(err.Error(), "invalid log level") {
+			t.Fatalf("expected GORP_LOG_LEVEL validation error, got %v", err)
+		}
+	})
+}
+
+func TestHeaderNormalizationCollisionValidation(t *testing.T) {
+	base := validYAML
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			"normalized duplicate identity headers",
+			strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: X-Custom-Subject\n    client_id: x_custom_subject\ntoken:\n", 1),
+			"duplicated",
+		},
+		{
+			"identity header collides with extra claim under normalization",
+			strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: X-Custom-Subject\n    extra_claims:\n      X_Custom_Subject: tenant_id\ntoken:\n", 1),
+			"collides",
+		},
+		{
+			"normalized duplicate extra claim headers",
+			strings.Replace(base, "token:\n", "headers:\n  identity:\n    extra_claims:\n      X-Tenant-Id: tenant_id\n      x_tenant_id: tenant\ntoken:\n", 1),
+			"collides",
+		},
+		{
+			"request id header collides with identity header under normalization",
+			strings.Replace(
+				strings.Replace(base, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  request_id_header: X_Custom_Subject", 1),
+				"token:\n", "headers:\n  identity:\n    subject: X-Custom-Subject\ntoken:\n", 1),
+			"request_id_header",
+		},
+		{
+			"request id header collides with extra claim under normalization",
+			strings.Replace(
+				strings.Replace(base, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  request_id_header: X_Custom_Tenant", 1),
+				"token:\n", "headers:\n  identity:\n    extra_claims:\n      X-Custom_Tenant: tenant_id\ntoken:\n", 1),
+			"request_id_header",
+		},
+		{
+			"reserved request id header normalized",
+			strings.Replace(base, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  request_id_header: X_Gorp_Request_Id", 1),
+			"reserved",
+		},
+		{
+			"identity header reserved under normalization",
+			strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: Proxy_Authorization\ntoken:\n", 1),
+			"reserved",
+		},
+		{
+			"extra claim reserved under normalization",
+			strings.Replace(base, "token:\n", "headers:\n  identity:\n    extra_claims:\n      Transfer_Encoding: te\ntoken:\n", 1),
+			"reserved",
+		},
+		{
+			"route allowlist reserved under normalization",
+			strings.Replace(base, "  - path: \"/\"\n    upstream: \"http://localhost:9002\"", "  - path: \"/\"\n    upstream: \"http://localhost:9002\"\n    header_allowlist: [X_Gorp_Subject]", 1),
+			"reserved",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTempConfig(t, tc.content))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestHeaderUnderscoreNamesWithoutCollisionAllowed(t *testing.T) {
+	content := strings.Replace(validYAML, "server:\n  listen: \":8080\"", "server:\n  listen: \":8080\"\n  request_id_header: X_Request_Id", 1)
+	content = strings.Replace(content, "token:\n", "headers:\n  identity:\n    subject: X_Subject_Id\n    extra_claims:\n      X_Tenant_Id: tenant_id\ntoken:\n", 1)
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load with unique underscore header names: %v", err)
+	}
+	if cfg.Server.RequestIDHeader != "X_request_id" || cfg.Headers.Identity.Subject != "X_subject_id" {
+		t.Fatalf("underscore header names were not canonicalized as expected: request_id=%q subject=%q", cfg.Server.RequestIDHeader, cfg.Headers.Identity.Subject)
+	}
+	if _, ok := cfg.Headers.Identity.ExtraClaims["X_tenant_id"]; !ok {
+		t.Fatalf("extra claim underscore header missing: %v", cfg.Headers.Identity.ExtraClaims)
+	}
+
+	allowlistPath := writeConfigWithAllowlist(t, "allowlist.yaml", "- X_Custom_Header\n")
+	cfg, err = Load(allowlistPath)
+	if err != nil {
+		t.Fatalf("Load allowlist with underscore header name: %v", err)
+	}
+	if len(cfg.HeaderAllowlist) != 1 || cfg.HeaderAllowlist[0] != "X_custom_header" {
+		t.Fatalf("unexpected allowlist: %v", cfg.HeaderAllowlist)
 	}
 }
 

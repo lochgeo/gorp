@@ -3,7 +3,12 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/textproto"
@@ -54,6 +59,10 @@ type Config struct {
 	// (plus Gorp-injected identity headers) are forwarded upstream.
 	HeaderAllowlist           []string `yaml:"-"`
 	HeaderAllowlistConfigured bool     `yaml:"-"`
+	// LoadSignature is the SHA-256 hex digest over the exact config and
+	// allowlist file bytes read while loading. It is set by Load and
+	// LoadWithFiles for hot-reload change detection.
+	LoadSignature string `yaml:"-"`
 }
 
 // ServerConfig configures the public proxy listener and request limits.
@@ -85,9 +94,26 @@ type AdminConfig struct {
 	PprofEnabled bool   `yaml:"pprof_enabled"`
 }
 
-// LoggingConfig configures optional request logging.
+// LoggingConfig configures optional request logging and the startup log level.
 type LoggingConfig struct {
+	Level               string  `yaml:"level"`
 	AccessLogSampleRate float64 `yaml:"access_log_sample_rate"`
+}
+
+// ParseLogLevel parses a configured log level name into a slog.Level.
+func ParseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("invalid log level %q (expected debug, info, warn, or error)", raw)
+	}
 }
 
 // DefaultMinRSABits is the default minimum accepted RSA key size.
@@ -204,6 +230,7 @@ func Default() Config {
 			IdleTimeout:         Duration{Duration: 120 * time.Second},
 		},
 		Metrics: MetricsConfig{Listen: ":9090"},
+		Logging: LoggingConfig{Level: "info"},
 		Token: TokenConfig{
 			ClockSkew:    Duration{Duration: 30 * time.Second},
 			MaxSizeBytes: 12288,
@@ -234,54 +261,121 @@ func ResolveAllowlistPath(configPath, allowlistPath string) string {
 	return filepath.Join(filepath.Dir(configPath), allowlistPath)
 }
 
+// File is a watched file path and the exact contents read from it (or the
+// error encountered while reading it).
+type File struct {
+	Path string
+	Data []byte
+	Err  error
+}
+
+// Signature returns a deterministic SHA-256 hex digest over an ordered list of
+// files, used for hot-reload change detection.
+func Signature(files ...File) string {
+	h := sha256.New()
+	for _, f := range files {
+		if f.Path == "" {
+			continue
+		}
+		h.Write([]byte(f.Path))
+		h.Write([]byte{0})
+		if f.Err != nil {
+			h.Write([]byte("ERR:" + f.Err.Error()))
+		} else {
+			h.Write(f.Data)
+		}
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // Load reads, parses, applies environment overrides, and validates a config file.
 func Load(path string) (*Config, error) {
+	cfg, _, err := LoadWithFiles(path)
+	return cfg, err
+}
+
+// LoadWithFiles is like Load but also returns the exact config and allowlist
+// files read while loading, so callers can record a change-detection signature
+// for the bytes actually loaded. On error the returned files still include the
+// config file entry when it was read or attempted.
+func LoadWithFiles(path string) (*Config, []File, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
+		files := []File{{Path: path, Err: err}}
+		return nil, files, fmt.Errorf("read config %q: %w", path, err)
 	}
+	files := []File{{Path: path, Data: data}}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	cfg := Default()
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+		return nil, files, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if err := ensureSingleYAMLDocument(dec); err != nil {
+		return nil, files, fmt.Errorf("parse config %q: %w", path, err)
 	}
 	if err := cfg.ApplyEnv(); err != nil {
-		return nil, err
+		return nil, files, err
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config %q: %w", path, err)
+		return nil, files, fmt.Errorf("invalid config %q: %w", path, err)
 	}
 	if cfg.Headers.AllowlistFile != "" {
-		allowlist, err := loadHeaderAllowlist(path, cfg.Headers.AllowlistFile)
+		resolved := ResolveAllowlistPath(path, cfg.Headers.AllowlistFile)
+		allowlist, allowlistData, err := loadHeaderAllowlist(path, cfg.Headers.AllowlistFile)
 		if err != nil {
-			return nil, fmt.Errorf("invalid config %q: headers.allowlist_file: %w", path, err)
+			return nil, files, fmt.Errorf("invalid config %q: headers.allowlist_file: %w", path, err)
 		}
+		files = append(files, File{Path: resolved, Data: allowlistData})
 		cfg.HeaderAllowlist = allowlist
 		cfg.HeaderAllowlistConfigured = true
 	}
-	return &cfg, nil
+	cfg.LoadSignature = Signature(files...)
+	return &cfg, files, nil
 }
 
-func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, error) {
+// errMultipleYAMLDocuments is returned when a YAML file contains a second
+// document after the first one.
+var errMultipleYAMLDocuments = errors.New("multiple YAML documents are not supported; remove the extra document after ---")
+
+// ensureSingleYAMLDocument verifies that dec contains no document after the
+// one already decoded. It returns nil when the stream is exhausted (io.EOF).
+func ensureSingleYAMLDocument(dec *yaml.Decoder) error {
+	var trailing yaml.Node
+	switch err := dec.Decode(&trailing); {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err != nil:
+		return fmt.Errorf("trailing YAML document: %w", err)
+	default:
+		return errMultipleYAMLDocuments
+	}
+}
+
+func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, []byte, error) {
 	resolved := ResolveAllowlistPath(configPath, allowlistPath)
 	data, err := os.ReadFile(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
+		return nil, nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
 	}
+	rootDec := yaml.NewDecoder(bytes.NewReader(data))
 	var root yaml.Node
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+	if err := rootDec.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
+		return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+	}
+	if err := ensureSingleYAMLDocument(rootDec); err != nil {
+		return nil, data, fmt.Errorf("allowlist %q: %w", resolved, err)
 	}
 	if len(root.Content) == 0 {
-		return nil, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
+		return nil, data, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
 	}
 	node := root.Content[0]
 	var names []string
 	switch node.Kind {
 	case yaml.SequenceNode:
 		if err := node.Decode(&names); err != nil {
-			return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+			return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
 		}
 	case yaml.MappingNode:
 		var doc struct {
@@ -290,20 +384,20 @@ func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, error) {
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
 		if err := dec.Decode(&doc); err != nil {
-			return nil, fmt.Errorf("parse allowlist %q: %w", resolved, err)
+			return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
 		}
 		if doc.AllowedHeaders == nil {
-			return nil, fmt.Errorf("allowlist %q must define allowed_headers", resolved)
+			return nil, data, fmt.Errorf("allowlist %q must define allowed_headers", resolved)
 		}
 		names = doc.AllowedHeaders
 	default:
-		return nil, fmt.Errorf("allowlist %q must be a YAML/JSON list or an object with allowed_headers", resolved)
+		return nil, data, fmt.Errorf("allowlist %q must be a YAML/JSON list or an object with allowed_headers", resolved)
 	}
 	normalized, err := normalizeAllowlist(names)
 	if err != nil {
-		return nil, fmt.Errorf("allowlist %q: %w", resolved, err)
+		return nil, data, fmt.Errorf("allowlist %q: %w", resolved, err)
 	}
-	return normalized, nil
+	return normalized, data, nil
 }
 
 var nonAllowlistableHeaders = map[string]struct{}{
@@ -331,6 +425,21 @@ var hopByHopHeaders = map[string]struct{}{
 	"upgrade":             {},
 }
 
+// normalizeHeaderCollisionName lowercases s and folds '_' to '-', mirroring
+// the proxy's runtime dash/underscore collision normalization.
+func normalizeHeaderCollisionName(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "_", "-")
+}
+
+func isGorpReservedHeaderName(name string) bool {
+	return strings.HasPrefix(normalizeHeaderCollisionName(name), "x-gorp-")
+}
+
+func isNonAllowlistableHeaderName(name string) bool {
+	_, reserved := nonAllowlistableHeaders[normalizeHeaderCollisionName(name)]
+	return reserved
+}
+
 func normalizeAllowlist(names []string) ([]string, error) {
 	out := make([]string, 0, len(names))
 	seen := make(map[string]struct{}, len(names))
@@ -343,11 +452,10 @@ func normalizeAllowlist(names []string) ([]string, error) {
 			return nil, fmt.Errorf("entry %d %q is not a valid HTTP header name", i, raw)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(name)
-		lower := strings.ToLower(canonical)
-		if strings.HasPrefix(lower, "x-gorp-") {
+		if isGorpReservedHeaderName(canonical) {
 			return nil, fmt.Errorf("entry %q is reserved for Gorp identity headers", raw)
 		}
-		if _, reserved := nonAllowlistableHeaders[lower]; reserved {
+		if isNonAllowlistableHeaderName(canonical) {
 			return nil, fmt.Errorf("entry %q is an authorization or hop-by-hop header and cannot be allowlisted", raw)
 		}
 		if _, dup := seen[canonical]; dup {
@@ -395,6 +503,12 @@ func (c *Config) ApplyEnv() error {
 	}
 	if v, ok := os.LookupEnv("GORP_ADMIN_LISTEN"); ok {
 		c.Admin.Listen = v
+	}
+	if v, ok := os.LookupEnv("GORP_LOG_LEVEL"); ok {
+		if _, err := ParseLogLevel(v); err != nil {
+			return fmt.Errorf("GORP_LOG_LEVEL: %w", err)
+		}
+		c.Logging.Level = v
 	}
 	if v, ok := os.LookupEnv("GORP_HEADERS_ALLOWLIST_FILE"); ok {
 		c.Headers.AllowlistFile = v
@@ -457,8 +571,7 @@ func (c *Config) Validate() error {
 		if !validHeaderFieldName(name) {
 			return fmt.Errorf("server.request_id_header %q is not a valid HTTP header name", c.Server.RequestIDHeader)
 		}
-		lower := strings.ToLower(textproto.CanonicalMIMEHeaderKey(name))
-		if _, hop := nonAllowlistableHeaders[lower]; hop || strings.HasPrefix(lower, "x-gorp-") {
+		if isGorpReservedHeaderName(name) || isNonAllowlistableHeaderName(name) {
 			return fmt.Errorf("server.request_id_header %q is reserved", c.Server.RequestIDHeader)
 		}
 		c.Server.RequestIDHeader = textproto.CanonicalMIMEHeaderKey(name)
@@ -489,6 +602,10 @@ func (c *Config) Validate() error {
 	} else if c.Admin.PprofEnabled {
 		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
 	}
+	if _, err := ParseLogLevel(c.Logging.Level); err != nil {
+		return fmt.Errorf("logging.level: %w", err)
+	}
+	c.Logging.Level = strings.ToLower(strings.TrimSpace(c.Logging.Level))
 	if c.Logging.AccessLogSampleRate < 0 || c.Logging.AccessLogSampleRate > 1 {
 		return fmt.Errorf("logging.access_log_sample_rate must be between 0 and 1")
 	}
@@ -673,13 +790,14 @@ func (c *Config) validateHeaders() error {
 			return fmt.Errorf("headers.identity.%s %q is not a valid HTTP header name", f.name, name)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(name)
-		if _, reserved := nonAllowlistableHeaders[strings.ToLower(canonical)]; reserved {
+		if isNonAllowlistableHeaderName(canonical) {
 			return fmt.Errorf("headers.identity.%s %q is reserved", f.name, name)
 		}
-		if _, dup := identityNames[canonical]; dup {
-			return fmt.Errorf("headers.identity header %q is duplicated", canonical)
+		normalized := normalizeHeaderCollisionName(canonical)
+		if _, dup := identityNames[normalized]; dup {
+			return fmt.Errorf("headers.identity header %q is duplicated after dash/underscore normalization", canonical)
 		}
-		identityNames[canonical] = struct{}{}
+		identityNames[normalized] = struct{}{}
 		*f.value = canonical
 	}
 	extra := make(map[string]string, len(id.ExtraClaims))
@@ -689,20 +807,27 @@ func (c *Config) validateHeaders() error {
 			return fmt.Errorf("headers.identity.extra_claims %q is not a valid HTTP header name", rawHeader)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(header)
-		if _, reserved := nonAllowlistableHeaders[strings.ToLower(canonical)]; reserved {
+		if isNonAllowlistableHeaderName(canonical) {
 			return fmt.Errorf("headers.identity.extra_claims %q is reserved", rawHeader)
 		}
-		if _, dup := identityNames[canonical]; dup {
-			return fmt.Errorf("headers.identity.extra_claims header %q collides with another identity header", canonical)
+		normalized := normalizeHeaderCollisionName(canonical)
+		if _, dup := identityNames[normalized]; dup {
+			return fmt.Errorf("headers.identity.extra_claims header %q collides with another identity header after dash/underscore normalization", canonical)
 		}
 		claim = strings.TrimSpace(claim)
 		if claim == "" || strings.ContainsAny(claim, " \t\r\n") {
 			return fmt.Errorf("headers.identity.extra_claims[%q] has an invalid claim name", rawHeader)
 		}
-		identityNames[canonical] = struct{}{}
+		identityNames[normalized] = struct{}{}
 		extra[canonical] = claim
 	}
 	id.ExtraClaims = extra
+
+	if c.Server.RequestIDHeader != "" {
+		if _, collision := identityNames[normalizeHeaderCollisionName(c.Server.RequestIDHeader)]; collision {
+			return fmt.Errorf("server.request_id_header %q collides with a headers.identity header after dash/underscore normalization", c.Server.RequestIDHeader)
+		}
+	}
 
 	stripSet := make(map[string]struct{}, len(c.Headers.ResponseHeaders.Strip))
 	strip := make([]string, 0, len(c.Headers.ResponseHeaders.Strip))

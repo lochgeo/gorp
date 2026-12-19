@@ -7,19 +7,27 @@ This page covers running Gorp day to day: startup and shutdown, health and readi
 Gorp is a single stateless process. It holds configuration, JWKS caches, route transports, and counters in memory. Multiple replicas share nothing and can sit behind a normal load balancer.
 
 ```text
-gorp --config /etc/gorp/gorp.yaml              # run
-gorp --config /etc/gorp/gorp.yaml --check-config  # validate and exit 0/1
-gorp --version                                 # print version, commit, build date
+gorp --config /etc/gorp/gorp.yaml                   # run
+gorp --config /etc/gorp/gorp.yaml --check-config       # offline validate and exit 0/1
+gorp --config /etc/gorp/gorp.yaml --check-config-deep  # validate + JWKS fetch + runtime build, exit 0/1
+gorp --version                                      # print version, commit, build date
 ```
 
-- `--config` is required for running and `--check-config`.
+- `--config` is required for running, `--check-config`, and `--check-config-deep`.
+- `--check-config` is offline: YAML parsing, defaults, environment overrides, semantic validation, and allowlist loading only. `--check-config-deep` runs the same validation and then performs the startup build without binding listeners or starting background loops: it fetches every issuer's JWKS (per-issuer `refresh_timeout`, overall 10s cap), requires at least one usable key per issuer for its configured algorithms/RSA floor, constructs the verifier and proxy handler, prints per-issuer `OK`/`FAILED` lines, and exits non-zero on any failure. Use it as a deploy/CI gate where the IdP is reachable; the two flags cannot be combined.
 - Exit code is `0` on normal shutdown/validation and `1` on startup/config/serve failure or validation failure.
 - Startup logs are structured JSON on stdout; fatal startup errors are printed to stderr before exit.
 - Listener bind errors are synchronous: if any configured listener (`server.listen`, `metrics.listen`, `admin.listen`) cannot bind, startup fails before serving.
 
+### Supported platforms and Go versions
+
+Gorp supports Linux, macOS (`darwin`), and Windows on `amd64` and `arm64`. CI cross-compiles (`go build` + `go vet`) all six targets on every pull request, so platform-specific code - including Unix `SIGHUP` handling and the Windows no-op signal stub in `cmd/gorp` - stays compile-checked. The test suite runs on Linux in CI; Windows is also a supported development platform.
+
+Building from source requires **Go 1.27.5 or newer** (the `go.mod` floor). ML-DSA support (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`) relies on the standard library `crypto/mldsa` package available in Go 1.27+, and CI pins Go 1.27.5. Older Go toolchains are not supported.
+
 ### Startup sequence
 
-1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file.
+1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file; construct the JSON logger at the configured level (`logging.level` / `GORP_LOG_LEVEL`).
 2. Build the initial `app.State`:
    - create `JWKSManager` and fetch every issuer's JWKS concurrently (overall 10s window, per-issuer own `refresh_timeout`)
    - build verifier policies, proxy handler, and route transports
@@ -51,7 +59,7 @@ Probe guidance:
 
 ## Hot reload
 
-Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). Windows has no console `SIGHUP`; file watching is the reload mechanism there.
+Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). The recorded signature is derived from the exact config and allowlist bytes read by the attempt, not from a post-rebuild re-read: edits that land while a reload is fetching JWKS or building state are detected on a subsequent watcher tick and applied. Windows has no console `SIGHUP`; file watching is the reload mechanism there.
 
 A reload:
 
@@ -68,11 +76,13 @@ What reloads cleanly:
 - global token limits/algorithms
 - header identity names, extra claims, response headers
 - server limits, request ID header, drain timing, logging sampling
+- `logging.access_log_sample_rate`
 
 What requires a restart:
 
 - proxy/metrics/admin listen addresses
 - enabling/disabling `admin.pprof_enabled` (changing it is rejected on reload)
+- `logging.level` (parsed once at startup; changing it is rejected on reload)
 
 Operational notes:
 
@@ -93,7 +103,7 @@ On `SIGINT` or `SIGTERM` (or a fatal serve error):
 
 1. Gorp sets draining immediately. `/health/ready` returns `503 {"status":"not_ready","reason":"draining"}`; `/health/live` stays `200`.
 2. If `server.drain_delay` > 0 and shutdown was signal-initiated, Gorp waits that long while continuing to serve. This gives load balancers and Kubernetes endpoints time to stop sending new requests. (If a listener itself failed, drain delay is skipped.)
-3. After the drain delay, Gorp calls `http.Server.Shutdown` on all listeners with a deadline of `server.shutdown_timeout` (default 10s). Existing in-flight requests may finish; idle connections close; new connections are refused.
+3. After the drain delay, Gorp calls `http.Server.Shutdown` on the proxy, metrics, and admin listeners **concurrently** under a single deadline of `server.shutdown_timeout` (default 10s). Existing in-flight requests may finish; idle connections close; new connections are refused. Running the drains in parallel means a slow proxy drain does not consume the shutdown budget of the metrics and admin servers, while total shutdown remains bounded by `server.shutdown_timeout`.
 4. Background JWKS refresh and config watch loops are cancelled. The process logs `gorp stopped` and exits 0.
 
 Sizing the timings for Kubernetes (see [Kubernetes](kubernetes.md#termination-flow)):
@@ -151,13 +161,17 @@ Sample response (some fields omitted when empty):
       "header_allowlist_override": true,
       "max_in_flight": 200,
       "request_timeout": "10s",
-      "retries": 1
+      "retries": 1,
+      "upstream_health": [
+        {"url": "http://127.0.0.1:9002", "healthy": true}
+      ],
+      "probe_in_flight": false
     }
   ]
 }
 ```
 
-Use it to confirm which generation is active, whether JWKS is ready, why the last reload failed, and which policy is attached to each route. It does not print tokens or secrets (the configuration contains none; JWKS/private keys are not part of config). Issuer and upstream URLs containing userinfo or fragments are rejected at load, so these endpoints can never disclose embedded URL credentials; a plaintext `http://` JWKS URL on a non-loopback host logs a startup/reload warning (use https remotely).
+Each route summary includes `upstream_health`: one entry per upstream target with `url` and `healthy`, plus `down_until` (RFC 3339 UTC deadline) and `down_for` (remaining cooldown duration) while the target is cooling down after a transport error. The route-level `probe_in_flight` boolean reports whether the single half-open probe admitted while all targets are down is currently in flight. Use it to confirm which generation is active, whether JWKS is ready, why the last reload failed, which upstream targets are cooling down, and which policy is attached to each route. It does not print tokens or secrets (the configuration contains none; JWKS/private keys are not part of config). Issuer and upstream URLs containing userinfo or fragments are rejected at load, so these endpoints can never disclose embedded URL credentials; a plaintext `http://` JWKS URL on a non-loopback host logs a startup/reload warning (use https remotely).
 
 ### `GET /admin/jwks`
 
@@ -268,6 +282,7 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 {"time":"2026-12-19T08:00:04.000Z","level":"INFO","msg":"access","request_id":"9f3a1c2b-1a","route":"/payments","method":"POST","status":200,"duration_ms":12.482,"bytes":341}
 ```
 
+- Logger verbosity is controlled by `logging.level` or `GORP_LOG_LEVEL` (`debug`, `info`, `warn`, or `error`; default `info`). It is parsed once at startup and is **not reloadable**: changing it requires a restart, and a reload that changes it is rejected. For example, `GORP_LOG_LEVEL=warn` suppresses info-level startup and access lines.
 - No tokens, Authorization headers, request bodies, or response bodies are logged.
 - Upstream warnings are logged per final proxy error, not per retry attempt, and are rate-limited per route (at most one `upstream proxy error` warning every 10 seconds). The next emitted line includes a `suppressed` count for errors hidden since the previous line; `gorp_upstream_errors_total` remains the authoritative error count. Client responses and metrics are unchanged by this limiting.
 - Sampled access logs are controlled by `logging.access_log_sample_rate`; default `0` emits no per-request access logs. Sampling is deterministic (every Nth request), not statistically random per request.
@@ -275,15 +290,51 @@ Gorp writes JSON logs to stdout via `slog`. Examples:
 
 ## Security operations
 
+- **Reporting vulnerabilities:** follow [`SECURITY.md`](https://github.com/lochgeo/gorp/blob/main/SECURITY.md) and report privately through GitHub Private Vulnerability Reporting; do not open a public issue for a suspected vulnerability.
 - **TLS:** Gorp listeners are plain HTTP. Terminate TLS at an ingress/load balancer/service mesh and keep Gorp on a private network. The `X-Gorp-*` identity trust model depends on clients not reaching upstreams or upstream-facing listeners directly.
 - **No token/private-key storage:** Gorp fetches public JWKS only, never private keys. Private signing keys stay with your IdP/lab. By default `Authorization` is stripped before proxying; if a route sets `forward_authorization: true`, the original token is forwarded and upstream/tracing/logging systems in that path must treat it as sensitive.
 - **Admin and metrics exposure:** neither has authentication. Bind admin to `127.0.0.1` (or a management port protected by NetworkPolicy); restrict metrics scraping to Prometheus/management networks.
 - **Header trust boundaries:** upstreams must accept identity headers only from Gorp. Avoid exposing upstreams via other paths that bypass Gorp.
 - **Key rotation runbook:** publish new key with old keys → switch issuer signing → observe `/admin/jwks` for new `kid` and `last_success` → wait token lifetime + skew → remove old key. See [Authentication](authentication.md#jwks-behavior-and-rotation).
-- **Reload runbook:** validate the edited config with `gorp --check-config` in CI/init → apply file atomically (write temp + rename or ConfigMap rollout) → check `/admin/status` generation increment and `gorp_config_reloads_total{result="error"}` → if failed, inspect `last_reload_error` and logs; old config is still serving.
+- **Reload runbook:** validate the edited config with `gorp --check-config` in CI/init (or `gorp --check-config-deep` in deploy gates that can reach the IdP) → apply file atomically (write temp + rename or ConfigMap rollout) → check `/admin/status` generation increment and `gorp_config_reloads_total{result="error"}` → if failed, inspect `last_reload_error` and logs; old config is still serving.
 - **pprof:** keep disabled by default. If enabled for an incident, use loopback port-forward, capture short profiles, then disable via restart (it is immutable on reload).
 - **Version and build identity:** inject version via `-ldflags "-X main.version=... -X main.commit=... -X main.buildDate=..."`; verify `/admin/status` and `gorp_build_info`.
 - **Config management:** keep `gorp.yaml` and allowlists in version control, review changes like code, and run `--check-config` in CI for every proposed config.
+
+## Release process
+
+Gorp uses pre-1.0 (`0.x`) semantic versioning: minor releases may include breaking changes, and patch releases contain fixes. Releases are cut from `main` as Git tags named `vX.Y.Z` (for example `v0.1.0`).
+
+### Cutting a release
+
+1. Update `CHANGELOG.md`: move entries from `[Unreleased]` into a new `## [vX.Y.Z] - YYYY-MM-DD` section and leave an empty `[Unreleased]` section for future changes.
+2. Run the checks locally: `go test ./...`, `go vet ./...`, and `gorp --check-config` on the example configs.
+3. Commit the changelog update to `main` and push it.
+4. Tag the commit and push the tag:
+
+   ```sh
+   git tag -a v0.1.0 -m "v0.1.0"
+   git push origin v0.1.0
+   ```
+
+5. The `Release` workflow (`.github/workflows/release.yml`, triggered by `v*` tags) runs `go vet` and `go test`, builds static (`CGO_ENABLED=0`) binaries for `linux`, `darwin`, and `windows` on `amd64` and `arm64` with version/commit/date ldflags, writes `SHA256SUMS`, verifies that the `linux/amd64` binary reports the tag from `gorp --version`, and creates a GitHub Release on the tag with generated notes and all binary/checksum assets.
+
+### Release assets
+
+Each release publishes:
+
+- `gorp_vX.Y.Z_linux_amd64`, `gorp_vX.Y.Z_linux_arm64`
+- `gorp_vX.Y.Z_darwin_amd64`, `gorp_vX.Y.Z_darwin_arm64`
+- `gorp_vX.Y.Z_windows_amd64.exe`, `gorp_vX.Y.Z_windows_arm64.exe`
+- `SHA256SUMS` (SHA-256 checksums for the six binaries)
+
+Verify downloaded assets from the directory containing them with `sha256sum -c SHA256SUMS --ignore-missing` on Linux/macOS, or compare the hashes manually on Windows.
+
+### Supported versions and container images
+
+- Security fixes target the latest tagged `0.x` release and `main`; older tags are not maintained. See [SECURITY.md](https://github.com/lochgeo/gorp/blob/main/SECURITY.md).
+- Gorp does not ship a Dockerfile, and the release workflow does **not** publish container images. The `ghcr.io/lochgeo/gorp:0.1.0` image referenced in `deployments/kubernetes/gorp.yaml` is a placeholder: build and publish your own image from the released binary (see [Kubernetes → Before you apply](kubernetes.md#before-you-apply)).
+- The Go toolchain floor for building from source is Go 1.27.5 (`go.mod`).
 
 ## Incident checklist
 

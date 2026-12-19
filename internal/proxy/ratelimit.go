@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"hash/fnv"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,19 +13,20 @@ const (
 	defaultRateLimiterIdleTTL       = 10 * time.Minute
 	defaultRateLimiterSweepInterval = time.Minute
 	rateLimiterShards               = 64
-	evictionSampleSize              = 8
+	rateLimiterEvictionSample       = 8
 )
 
-// limiterConfig is the shiftable rate/burst pair. It is stored atomically so
-// reloads can reconfigure a live limiter without dropping its buckets.
+// limiterConfig is the reloadable rate/burst pair stored atomically so a live
+// limiter can be reconfigured without dropping its buckets.
 type limiterConfig struct {
 	rate  float64
 	burst float64
 }
 
-// IPRateLimiter is a sharded per-IP token bucket limiter. Distinct IPs hash to
-// different shards, so unrelated clients do not serialize on one mutex. It is
-// owned by app.App so buckets survive hot reloads.
+// IPRateLimiter is a sharded per-IP token-bucket limiter. Distinct peer IPs
+// hash to different shards so unrelated clients rarely contend on a mutex.
+// App owns the limiter and shares it across handler generations so buckets
+// survive hot reloads while rate limiting stays enabled.
 type IPRateLimiter struct {
 	config        atomic.Pointer[limiterConfig]
 	maxEntries    int
@@ -49,8 +49,8 @@ type tokenBucket struct {
 	lastSeen time.Time
 }
 
-// NewIPRateLimiter builds a limiter with the default bounded entry count. A
-// nil now uses time.Now.
+// NewIPRateLimiter builds a sharded limiter with the default bounded entry
+// count. A nil now uses time.Now.
 func NewIPRateLimiter(ratePerSecond, burst float64, now func() time.Time) *IPRateLimiter {
 	return newIPRateLimiter(ratePerSecond, burst, defaultRateLimiterMaxEntries, now)
 }
@@ -62,8 +62,6 @@ func newIPRateLimiter(ratePerSecond, burst float64, maxEntries int, now func() t
 	if now == nil {
 		now = time.Now
 	}
-	// Small configurations get fewer shards so the global bound stays exact;
-	// large ones get the full shard count for contention relief.
 	shardCount := rateLimiterShards
 	if maxEntries < shardCount {
 		shardCount = maxEntries
@@ -90,15 +88,21 @@ func newIPRateLimiter(ratePerSecond, burst float64, maxEntries int, now func() t
 	return l
 }
 
-// Reconfigure updates the rate and burst on a live limiter without clearing
+// Reconfigure updates the rate and burst of a live limiter without clearing
 // existing buckets. Tokens above the new burst are clamped on the next check.
 func (l *IPRateLimiter) Reconfigure(ratePerSecond, burst float64) {
+	if l == nil {
+		return
+	}
 	l.config.Store(&limiterConfig{rate: ratePerSecond, burst: burst})
 }
 
-// Allow consumes one token for ip. Unparseable addresses share a single
-// bucket; clientIP returns a zero Addr for unparseable peers.
+// Allow consumes one token for ip. Unparseable peer addresses share a single
+// zero-address bucket; clientIP returns the zero Addr for them.
 func (l *IPRateLimiter) Allow(ip netip.Addr) bool {
+	if l == nil {
+		return true
+	}
 	cfg := l.config.Load()
 	if cfg == nil || cfg.rate <= 0 {
 		return true
@@ -123,12 +127,11 @@ func (l *IPRateLimiter) Allow(ip netip.Addr) bool {
 		b = &tokenBucket{tokens: cfg.burst, last: now}
 		shard.entries[ip] = b
 	}
-
 	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
 		b.tokens += elapsed * cfg.rate
-		if b.tokens > cfg.burst {
-			b.tokens = cfg.burst
-		}
+	}
+	if b.tokens > cfg.burst {
+		b.tokens = cfg.burst
 	}
 	b.last = now
 	b.lastSeen = now
@@ -140,7 +143,7 @@ func (l *IPRateLimiter) Allow(ip netip.Addr) bool {
 }
 
 // allow is a convenience wrapper for tests that use string addresses. The
-// request path uses Allow with a netip.Addr to avoid a per-request allocation.
+// request path uses Allow with a netip.Addr to avoid per-request string work.
 func (l *IPRateLimiter) allow(ip string) bool {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -149,10 +152,25 @@ func (l *IPRateLimiter) allow(ip string) bool {
 	return l.Allow(addr)
 }
 
+// shardIndex hashes the binary address with FNV-1a without allocating.
 func shardIndex(ip netip.Addr, shards int) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write(ip.AsSlice())
-	return h.Sum32() % uint32(shards)
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	if ip.Is4() {
+		b := ip.As4()
+		for _, c := range b[:] {
+			h = (h ^ uint32(c)) * prime32
+		}
+	} else {
+		b := ip.As16()
+		for _, c := range b[:] {
+			h = (h ^ uint32(c)) * prime32
+		}
+	}
+	return h % uint32(shards)
 }
 
 func (s *limiterShard) sweepLocked(now time.Time, idleTTL time.Duration) {
@@ -164,9 +182,9 @@ func (s *limiterShard) sweepLocked(now time.Time, idleTTL time.Duration) {
 	}
 }
 
-// evictSampleLocked evicts the oldest of a small random sample rather than
-// scanning the whole shard. Go randomizes map iteration order, so repeatedly
-// sampling a few entries approximates LRU without an O(N) cost per insertion.
+// evictSampleLocked evicts the oldest entry among a small random sample rather
+// than scanning the whole shard. Go randomizes map iteration order, so sampling
+// a few entries approximates oldest-first eviction at bounded O(1) cost.
 func (s *limiterShard) evictSampleLocked() {
 	var victim netip.Addr
 	var oldest time.Time
@@ -176,7 +194,7 @@ func (s *limiterShard) evictSampleLocked() {
 			victim, oldest = ip, b.lastSeen
 		}
 		n++
-		if n >= evictionSampleSize {
+		if n >= rateLimiterEvictionSample {
 			break
 		}
 	}
@@ -185,7 +203,7 @@ func (s *limiterShard) evictSampleLocked() {
 	}
 }
 
-// bucket returns the bucket for ip, if one exists (tests).
+// bucket returns the bucket for ip, if one exists (used by tests).
 func (l *IPRateLimiter) bucket(ip netip.Addr) (*tokenBucket, bool) {
 	shard := &l.shards[shardIndex(ip, len(l.shards))]
 	shard.mu.Lock()
@@ -194,7 +212,7 @@ func (l *IPRateLimiter) bucket(ip netip.Addr) (*tokenBucket, bool) {
 	return b, ok
 }
 
-// entryCount reports the number of live buckets across all shards (tests).
+// entryCount reports the number of live buckets across all shards (used by tests).
 func (l *IPRateLimiter) entryCount() int {
 	total := 0
 	for i := range l.shards {

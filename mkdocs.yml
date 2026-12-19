@@ -56,6 +56,7 @@ nav:
   - Operations: operations.md
   - Kubernetes: kubernetes.md
   - Performance and sizing: performance.md
+  - Verified-token cache evaluation: verified-token-cache-evaluation.md
   - Troubleshooting: troubleshooting.md
   - Enterprise recipes:
       - Overview: enterprise-recipes.md

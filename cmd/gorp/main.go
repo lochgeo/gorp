@@ -7,11 +7,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,13 +30,21 @@ var (
 	buildDate = "unknown"
 )
 
+// serverErrorLog routes net/http's internal server logging (accept/read/write
+// errors and panic stack traces) through the structured slog logger at WARN
+// level instead of the standard library's stderr logger.
+func serverErrorLog(logger *slog.Logger) *log.Logger {
+	return slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
+}
+
 // proxyHTTPServer builds the public proxy listener server. ReadTimeout and
 // WriteTimeout stay disabled (0) unless configured via
 // server.read_timeout / server.write_timeout, preserving long-lived
 // streaming semantics by default.
-func proxyHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+func proxyHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          serverErrorLog(logger),
 		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
 		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
 		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
@@ -43,9 +55,10 @@ func proxyHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
 
 // adminHTTPServer builds the admin listener server with the configured
 // header/idle timeouts.
-func adminHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+func adminHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          serverErrorLog(logger),
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 	}
@@ -53,12 +66,48 @@ func adminHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
 
 // metricsHTTPServer builds the metrics listener server with the configured
 // header/idle timeouts.
-func metricsHTTPServer(cfg *config.Config, handler http.Handler) *http.Server {
+func metricsHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          serverErrorLog(logger),
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 	}
+}
+
+// namedServer pairs an http.Server with its role for shutdown error messages.
+type namedServer struct {
+	name   string
+	server *http.Server
+}
+
+// shutdownServers drains all non-nil servers concurrently under a single
+// overall deadline. Running the Shutdown calls in parallel keeps a slow proxy
+// drain from consuming the time budget of the metrics and admin servers, while
+// the combined shutdown still respects the shared deadline. It returns the
+// first error in server order, if any.
+func shutdownServers(ctx context.Context, servers ...namedServer) error {
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, ns := range servers {
+		if ns.server == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, ns namedServer) {
+			defer wg.Done()
+			if err := ns.server.Shutdown(ctx); err != nil {
+				errs[i] = fmt.Errorf("shutdown %s server: %w", ns.name, err)
+			}
+		}(i, ns)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -71,6 +120,7 @@ func main() {
 func run() error {
 	configPath := flag.String("config", "", "path to YAML configuration file")
 	checkConfig := flag.Bool("check-config", false, "validate configuration and exit")
+	checkConfigDeep := flag.Bool("check-config-deep", false, "deep-validate configuration: fetch JWKS, validate keys, build runtime state, and exit without binding listeners")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -81,21 +131,30 @@ func run() error {
 	if *configPath == "" {
 		return fmt.Errorf("--config is required")
 	}
-	if *checkConfig {
-		if _, err := config.Load(*configPath); err != nil {
-			return err
-		}
-		fmt.Printf("configuration OK: %s\n", *configPath)
-		return nil
+	if *checkConfig && *checkConfigDeep {
+		return fmt.Errorf("use either --check-config or --check-config-deep, not both")
 	}
-
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	m := metrics.New(version)
-	runtimeApp, err := app.New(*configPath, version, commit, buildDate, logger, m)
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
 	}
-	cfg := runtimeApp.State().Config
+	if *checkConfig {
+		fmt.Printf("configuration OK: %s\n", *configPath)
+		return nil
+	}
+	if *checkConfigDeep {
+		return deepCheckConfig(os.Stdout, *configPath, cfg)
+	}
+
+	logger, err := newLogger(os.Stdout, cfg.Logging.Level)
+	if err != nil {
+		return err
+	}
+	m := metrics.New(version)
+	runtimeApp, err := app.NewWithConfig(cfg, *configPath, version, commit, buildDate, logger, m)
+	if err != nil {
+		return err
+	}
 
 	liveHandler := healthHandler(func() (int, map[string]string) {
 		return http.StatusOK, map[string]string{"status": "ok"}
@@ -144,15 +203,15 @@ func run() error {
 		adminMux := runtimeApp.AdminMux()
 		adminMux.HandleFunc("/health/live", liveHandler)
 		adminMux.HandleFunc("/health/ready", readyHandler)
-		adminServer = adminHTTPServer(cfg, adminMux)
+		adminServer = adminHTTPServer(cfg, adminMux, logger)
 	} else if cfg.Admin.PprofEnabled {
 		_ = proxyLn.Close()
 		_ = metricsLn.Close()
 		return fmt.Errorf("admin.pprof_enabled requires admin.listen")
 	}
 
-	proxyServer := proxyHTTPServer(cfg, proxyMux)
-	metricsServer := metricsHTTPServer(cfg, metricsMux)
+	proxyServer := proxyHTTPServer(cfg, proxyMux, logger)
+	metricsServer := metricsHTTPServer(cfg, metricsMux, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -216,19 +275,51 @@ func run() error {
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
-	if err := proxyServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-		shutdownErr = fmt.Errorf("shutdown proxy server: %w", err)
-	}
-	if err := metricsServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-		shutdownErr = fmt.Errorf("shutdown metrics server: %w", err)
-	}
-	if adminServer != nil {
-		if err := adminServer.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
-			shutdownErr = fmt.Errorf("shutdown admin server: %w", err)
-		}
+	if err := shutdownServers(shutdownCtx,
+		namedServer{name: "proxy", server: proxyServer},
+		namedServer{name: "metrics", server: metricsServer},
+		namedServer{name: "admin", server: adminServer},
+	); err != nil && shutdownErr == nil {
+		shutdownErr = err
 	}
 	logger.Info("gorp stopped")
 	return shutdownErr
+}
+
+// deepCheckConfig runs the deep configuration check, prints per-issuer results
+// to w, and returns an error if any issuer or runtime-state check fails.
+func deepCheckConfig(w io.Writer, configPath string, cfg *config.Config) error {
+	m := metrics.New(version)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	result, err := app.DeepCheck(cfg, version, commit, buildDate, logger, m)
+	if result != nil {
+		for _, ic := range result.Issuers {
+			if ic.OK {
+				fmt.Fprintf(w, "issuer %s: OK (%d usable key(s) of %d", ic.Issuer, ic.UsableKeyCount, ic.KeyCount)
+				if len(ic.UsableKids) > 0 {
+					fmt.Fprintf(w, ": %s", strings.Join(ic.UsableKids, ", "))
+				}
+				fmt.Fprintln(w, ")")
+			} else {
+				fmt.Fprintf(w, "issuer %s: FAILED: %s\n", ic.Issuer, ic.Error)
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "deep configuration OK: %s\n", configPath)
+	return nil
+}
+
+// newLogger builds the structured JSON slog logger at the configured level.
+// The level is fixed for the process lifetime; logging.level is not reloadable.
+func newLogger(w io.Writer, levelName string) (*slog.Logger, error) {
+	level, err := config.ParseLogLevel(levelName)
+	if err != nil {
+		return nil, fmt.Errorf("logging.level: %w", err)
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), nil
 }
 
 func healthHandler(status func() (int, map[string]string)) http.HandlerFunc {

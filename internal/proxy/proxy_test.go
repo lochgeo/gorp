@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -1068,7 +1069,7 @@ func TestUnmatchedRequestsAreRateLimited(t *testing.T) {
 	defer upstream.Close()
 	cfg := &config.Config{
 		Server: config.ServerConfig{RateLimitPerSecond: 1, Burst: 1},
-		Routes: []config.RouteConfig{{Path: "/api", Upstream: upstream.server.URL}},
+		Routes: []config.RouteConfig{{Path: "/api", Upstream: upstream.server.URL, Auth: boolPtr(false)}},
 	}
 	m := metrics.New("test")
 	h, err := New(cfg, &stubVerifier{}, m, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -1090,15 +1091,31 @@ func TestUnmatchedRequestsAreRateLimited(t *testing.T) {
 		if rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("%s status=%d body=%s", path, rec.Code, rec.Body.String())
 		}
-		if decodeJSONMap(t, rec)["reason"] != "rate_limited" {
-			t.Fatalf("%s body=%s", path, rec.Body.String())
+		if rec.Header().Get("Retry-After") != "1" || decodeJSONMap(t, rec)["reason"] != "rate_limited" {
+			t.Fatalf("%s headers=%v body=%s", path, rec.Header(), rec.Body.String())
 		}
+	}
+
+	// The matched route is not affected by another peer's unmatched flood.
+	rec = doProxyRequestFrom(t, h, peer, http.MethodGet, "/api", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("matched path after bucket empty status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doProxyRequestFrom(t, h, "203.0.113.11:40000", http.MethodGet, "/api", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("other peer matched path status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	metricsRec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if !strings.Contains(metricsRec.Body.String(), `gorp_requests_rejected_total{reason="rate_limited",route="unmatched"} 2`) {
-		t.Fatalf("missing unmatched rate_limited metric:\n%s", metricsRec.Body.String())
+	body := metricsRec.Body.String()
+	for _, want := range []string{
+		`gorp_requests_rejected_total{reason="rate_limited",route="unmatched"} 2`,
+		`gorp_http_requests_total{method="GET",route="unmatched",status="429"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing metric %q:\n%s", want, body)
+		}
 	}
 }
 
@@ -1131,9 +1148,9 @@ func TestIPRateLimiterBoundedMapAndSweep(t *testing.T) {
 		t.Fatal("no bucket survived the initial insertions")
 	}
 
-	// After the idle TTL + sweep interval, touching each shard sweeps its
-	// stale buckets. Use a different /24 so the fresh IPs cannot collide with
-	// the originals.
+	// After the idle TTL + sweep interval, touching each shard sweeps its stale
+	// buckets. Use a different /24 so the fresh IPs cannot collide with the
+	// original buckets.
 	now = now.Add(11 * time.Minute)
 	for i := range l.shards {
 		for j := 0; ; j++ {
@@ -1933,6 +1950,90 @@ func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
 	}
 }
 
+func TestWebSocketUpgradePassthrough(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+			http.Error(w, "missing upgrade headers", http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+		if err := rw.Flush(); err != nil {
+			return
+		}
+		// Echo one line of tunneled post-upgrade bytes.
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(rw, "echo:"+line)
+		_ = rw.Flush()
+	}))
+	defer upstream.Close()
+
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path: "/ws", Upstream: upstream.URL, Auth: boolPtr(false),
+	}}, &stubVerifier{})
+	front := httptest.NewServer(h)
+	defer front.Close()
+
+	frontURL, err := url.Parse(front.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", frontURL.Host, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	handshake := "GET /ws/chat HTTP/1.1\r\n" +
+		"Host: " + frontURL.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := io.WriteString(conn, handshake); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status line: %v", err)
+	}
+	if !strings.Contains(statusLine, "101") || !strings.Contains(strings.ToLower(statusLine), "switching protocols") {
+		t.Fatalf("upgrade status line = %q, want 101 Switching Protocols", statusLine)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read upgrade headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if _, err := io.WriteString(conn, "hello-websocket\n"); err != nil {
+		t.Fatalf("write tunneled data: %v", err)
+	}
+	echoed, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read tunneled echo: %v", err)
+	}
+	if echoed != "echo:hello-websocket\n" {
+		t.Fatalf("tunneled echo = %q, want %q", echoed, "echo:hello-websocket\n")
+	}
+}
+
 func TestMatchIndexedEquivalence(t *testing.T) {
 	routes := []config.RouteConfig{}
 	for _, p := range []string{"/", "/api", "/api/v2", "/api/v2/items", "/apiary", "/files"} {
@@ -2268,6 +2369,56 @@ func TestDotSegmentPathsRejected(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("benign target %q status=%d body=%s, want 200", target, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestRouteHealthSnapshot(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	h := newProxyForTest(t, []config.RouteConfig{{
+		Path:             "/api",
+		Upstream:         upstream.server.URL,
+		Auth:             boolPtr(false),
+		UpstreamCooldown: config.Duration{Duration: time.Hour},
+	}}, &stubVerifier{})
+
+	initial := h.RouteHealth()
+	rh, ok := initial["/api"]
+	if !ok || len(rh.Targets) != 1 {
+		t.Fatalf("initial RouteHealth = %+v", initial)
+	}
+	if tgt := rh.Targets[0]; !tgt.Healthy || tgt.URL != upstream.server.URL || tgt.DownUntil != "" || tgt.DownFor != "" {
+		t.Fatalf("initial target health = %+v", tgt)
+	}
+	if rh.ProbeInFlight {
+		t.Fatal("initial ProbeInFlight = true, want false")
+	}
+
+	// Mark the target down and simulate a half-open probe in flight.
+	tr := h.routes[0].transport
+	tr.targets[0].markDown(time.Now(), time.Hour)
+	tr.probeInFlight.Store(true)
+	rh = h.RouteHealth()["/api"]
+	tgt := rh.Targets[0]
+	if tgt.Healthy || tgt.DownUntil == "" || tgt.DownFor == "" || !rh.ProbeInFlight {
+		t.Fatalf("unhealthy snapshot = %+v", rh)
+	}
+	until, err := time.Parse(time.RFC3339Nano, tgt.DownUntil)
+	if err != nil || !until.After(time.Now()) {
+		t.Fatalf("down_until = %q (err=%v), want future RFC3339Nano timestamp", tgt.DownUntil, err)
+	}
+
+	// Recovery clears the cooldown fields.
+	tr.targets[0].markUp()
+	tr.probeInFlight.Store(false)
+	rh = h.RouteHealth()["/api"]
+	if tgt := rh.Targets[0]; !tgt.Healthy || tgt.DownUntil != "" || tgt.DownFor != "" || rh.ProbeInFlight {
+		t.Fatalf("recovered snapshot = %+v", rh)
+	}
+
+	var nilHandler *Handler
+	if got := nilHandler.RouteHealth(); len(got) != 0 {
+		t.Fatalf("nil handler RouteHealth = %+v, want empty", got)
 	}
 }
 

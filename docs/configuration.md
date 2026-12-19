@@ -6,7 +6,15 @@ Gorp reads one YAML file passed with `--config`. The parser is strict: unknown k
 gorp --config /etc/gorp/gorp.yaml --check-config
 ```
 
-`--check-config` performs YAML parsing, defaulting, environment overrides, all semantic validation, and loading/normalization of the header allowlist file. It does not contact issuers, resolve DNS, or bind listeners.
+`--check-config` performs YAML parsing, defaulting, environment overrides, all semantic validation, and loading/normalization of the header allowlist file. It does not contact issuers, resolve DNS, or bind listeners (fast offline check for local edit loops and syntax gates).
+
+For deploy gating where issuer reachability and JWKS usability must be checked too (requires network access to every issuer):
+
+```sh
+gorp --config /etc/gorp/gorp.yaml --check-config-deep
+```
+
+`--check-config-deep` includes the same validation and then performs the startup build without binding listeners or starting background refresh loops: it fetches every issuer's JWKS (per-issuer `refresh_timeout`, overall wall clock capped at 10s), requires at least one usable key per issuer for that issuer's configured `algorithms` under `token.min_rsa_bits`, and constructs the verifier and proxy handler. It prints a per-issuer `OK`/`FAILED` line and exits non-zero naming every failing issuer; `--check-config` and `--check-config-deep` cannot be combined. Use plain `--check-config` for fast offline checks and `--check-config-deep` in CI/deploy gates that can reach your identity providers.
 
 Relative paths (currently `headers.allowlist_file`) are resolved relative to the **directory containing the main configuration file**, not the process working directory.
 
@@ -16,7 +24,7 @@ Relative paths (currently `headers.allowlist_file`) are resolved relative to the
 server:   {...}   # proxy listener, request limits, lifecycle timing
 metrics:  {...}   # Prometheus metrics + health listener
 admin:    {...}   # optional admin/control listener
-logging:  {...}   # optional sampled access logs
+logging:  {...}   # startup log level and optional sampled access logs
 token:    {...}   # global token limits and algorithm allowlist
 headers:  {...}   # allowlist file, identity headers, response headers
 issuers:  [...]   # trusted token issuers and JWKS endpoints
@@ -36,11 +44,11 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | `max_request_body_bytes` | int64 | `10485760` (10 MiB) | Maximum request body forwarded. `0` = unlimited. Larger `Content-Length` gets immediate `413`; chunked/unknown-length bodies are limited while reading (`413`). Must be ≥ 0. |
 | `max_url_length` | int | `8192` | Maximum request-target length (path + query). Exceeding returns `414`. `0` = unlimited. Must be ≥ 0. |
 | `max_in_flight` | int | `0` | Global max concurrent requests inside the proxy handler. Exceeding returns `503` + `Retry-After: 1` (`reason: overloaded`). `0` = unlimited. Must be ≥ 0. |
-| `rate_limit_per_second` | float | `0` (disabled) | Per-client-IP token bucket refill rate, enforced **before authentication** in the proxy handler. Must be finite and ≥ 0. `0` disables. Exceeding returns `429` + `Retry-After: 1` (`reason: rate_limited`) and `gorp_requests_rejected_total{reason="rate_limited"}`. Keyed by the direct TCP peer IP (`RemoteAddr`), never `X-Forwarded-For`. Bucket map is bounded (65,536 entries, 10-minute idle sweep, oldest eviction at cap). |
+| `rate_limit_per_second` | float | `0` (disabled) | Per-client-IP token bucket refill rate, enforced **before route rejection (400/404), request limits, and authentication** in the proxy handler. Must be finite and ≥ 0. `0` disables. Exceeding returns `429` + `Retry-After: 1` (`reason: rate_limited`) and `gorp_requests_rejected_total{reason="rate_limited"}`; unmatched/dot-segment floods are counted under route `unmatched`. Keyed by the direct TCP peer IP (`RemoteAddr`), never `X-Forwarded-For`. Sharded bucket map bounded to 65,536 entries (10-minute per-shard idle sweep, sampled oldest-entry eviction at cap); buckets survive hot reloads while enabled. |
 | `burst` | int | `0` | Token bucket burst size when `rate_limit_per_second` > 0. Must be > 0 when rate limiting is enabled; ignored otherwise. Must be ≥ 0. |
-| `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names, not hop-by-hop/authorization headers, and not start with `X-Gorp-` (case-insensitive). |
+| `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names that do not normalize (case-insensitive with `_` folded to `-`) onto hop-by-hop/authorization headers or `X-Gorp-*`, and must not collide with any configured identity header under the same normalization. |
 | `drain_delay` | duration | `0s` | On shutdown signal, readiness flips to `503 draining`, then Gorp waits this long before starting graceful shutdown. Must be ≥ 0. |
-| `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for listeners/connections. Must be > 0. |
+| `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for all listeners/connections; proxy, metrics, and admin servers drain concurrently under this single deadline. Must be > 0. |
 | `read_header_timeout` | duration | `10s` | `http.Server.ReadHeaderTimeout` for the proxy, admin, and metrics listeners. Must be > 0. |
 | `idle_timeout` | duration | `120s` | Keep-alive idle timeout (`http.Server.IdleTimeout`) for the proxy, admin, and metrics listeners. Must be ≥ 0 (`0` disables timeout). |
 | `read_timeout` | duration | `0s` (disabled) | `http.Server.ReadTimeout` for the proxy listener: maximum duration for reading the entire request, including the body. Bounds slow-trickle bodies that would otherwise hold in-flight slots indefinitely. Must be ≥ 0. |
@@ -50,7 +58,7 @@ Notes:
 
 - `max_url_length` is checked against the raw request target (`RequestURI`, including query string) before auth.
 - Request paths containing `.` or `..` segments in the decoded path (after one round of percent-decoding, split on `/` or `\`, ignoring any `;` path-parameter suffix) are rejected before route matching with `400 {"error":"bad_request","reason":"dot_segment"}` and never reach an upstream. This covers encoded forms such as `%2e%2e/`, `%2e%2e%2f`, `..%2f`, `..;/`, and `%5c`; filenames containing dots (for example `/files/report..pdf`) are unaffected.
-- `server.rate_limit_per_second` + `server.burst` add an optional per-IP token bucket **before authentication** (`429`, `Retry-After: 1`, `reason: rate_limited`). It keys on the direct TCP peer IP from `RemoteAddr`, not `X-Forwarded-For`; when Gorp sits behind a load balancer/ingress, all clients may share the ingress IP, so place coarse or per-client limits at the ingress/L4 layer as well and size the Gorp limiter accordingly. The in-memory bucket map is bounded to 65,536 entries with a 10-minute idle sweep and oldest-entry eviction.
+- `server.rate_limit_per_second` + `server.burst` add an optional per-IP token bucket **before route rejection, request limits, and authentication** (`429`, `Retry-After: 1`, `reason: rate_limited`). It keys on the direct TCP peer IP from `RemoteAddr`, not `X-Forwarded-For`; when Gorp sits behind a load balancer/ingress, all clients may share the ingress IP, so place coarse or per-client limits at the ingress/L4 layer as well and size the Gorp limiter accordingly. The sharded in-memory bucket map is bounded to 65,536 entries with a 10-minute per-shard idle sweep and sampled oldest-entry eviction, and buckets survive hot reloads while rate limiting remains enabled.
 - URL/body length rejections happen before concurrency slots are taken. `Content-Length` overflow is rejected before auth; chunked body overflow is detected while proxying and mapped to `413`.
 - Global/per-route concurrency limits cover the proxy handler only; `/health/live`, `/health/ready`, metrics, and admin endpoints are separate and stay responsive under load.
 
@@ -104,9 +112,10 @@ The admin listener has no built-in authentication. Bind it to loopback or a dedi
 
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
+| `level` | string | `"info"` | Startup log level for the structured JSON logger: `debug`, `info`, `warn`, or `error` (case-insensitive). Parsed once at startup and **not reloadable** — a reload that changes it is rejected like a listener change; restart to apply. Overridden by `GORP_LOG_LEVEL`. |
 | `access_log_sample_rate` | float | `0` | Sampled access logging for proxy requests. `0` disables. Values `> 0` and `< 1` log every `floor(1/rate)`-th request (deterministic counter, not random); `1` logs every request. Must be `0 <= rate <= 1`. |
 
-Access logs are JSON records (`msg: "access"`) written to stdout with fields: `request_id`, `route`, `method`, `status`, `duration_ms`, `bytes`. Tokens, headers, and query strings are never logged. Startup logs, server errors, and upstream proxy warnings share the same JSON logger.
+Access logs are JSON records (`msg: "access"`) written to stdout with fields: `request_id`, `route`, `method`, `status`, `duration_ms`, `bytes`. Tokens, headers, and query strings are never logged. Startup logs, server errors, and upstream proxy warnings share the same JSON logger. `logging.level` (or `GORP_LOG_LEVEL`) filters all records emitted through that logger, for example `warn` suppresses info startup and access lines and `error` emits only errors. Invalid levels are rejected by `--check-config` and startup.
 
 - `0.01` ≈ every 100th proxy request (~1%)
 - `0.1` ≈ every 10th request (~10%)
@@ -158,9 +167,9 @@ When `headers.allowlist_file` is not configured (and `GORP_HEADERS_ALLOWLIST_FIL
 | `token_expiry` | `X-Gorp-Token-Expiry` | Token `exp` as RFC 3339 UTC |
 | `extra_claims` | `{}` | Map of `Header-Name: claim_name`. Present claims are converted to strings and injected; missing/empty/null claims are omitted. |
 
-All seven identity header names must be non-empty valid HTTP header names, must not be hop-by-hop/authorization headers, and must be unique. Header names are canonicalized (e.g. `x-gorp-subject` → `X-Gorp-Subject`). `X-Gorp-*` headers are always stripped from inbound requests as legacy identity headers even if you rename your identity headers.
+All seven identity header names must be non-empty valid HTTP header names, must not be hop-by-hop/authorization headers (also after dash/underscore normalization), and must be unique. Uniqueness is checked after normalizing names to lowercase with `_` folded to `-`, matching the proxy's CGI-collision defense; for example `X-Custom-Subject` and `X_Custom_Subject` are rejected as duplicates. Header names are canonicalized (e.g. `x-gorp-subject` → `X-Gorp-Subject`). `X-Gorp-*` headers are always stripped from inbound requests as legacy identity headers even if you rename your identity headers.
 
-`extra_claims` headers follow the same name rules and may not collide with identity headers. Claim names must be non-empty without whitespace. Value conversion rules are in [Headers](headers.md#extra-claims).
+`extra_claims` headers follow the same name rules and may not collide with identity headers or each other, including under dash/underscore normalization. Claim names must be non-empty without whitespace. Value conversion rules are in [Headers](headers.md#extra-claims).
 
 ### `headers.response_headers`
 
@@ -196,7 +205,7 @@ JSON:
 {"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
 ```
 
-Rules: entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected. An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
+Rules: the file must contain exactly one YAML/JSON document (trailing documents after `---` are rejected); entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected, including underscore/case variants that normalize to them (for example `X_Gorp_Subject`). An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
 
 ---
 
@@ -306,14 +315,14 @@ routes:
 
 Any violation fails `--check-config` and startup:
 
-- **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`.
+- **YAML:** unknown fields anywhere are errors; durations must be strings parseable by Go `time.ParseDuration`; files must contain exactly one YAML document (a second document after `---` is rejected).
 - **Server:** non-empty listener; non-negative limits/durations; `shutdown_timeout > 0`, `read_header_timeout > 0`; request ID header rules.
 - **Admin:** listener must parse as `host:port`; `pprof_enabled` requires a non-empty listener.
-- **Logging:** sample rate in `[0,1]`.
+- **Logging:** `level` is `debug`, `info`, `warn`, or `error`; sample rate in `[0,1]`.
 - **Token:** `max_size_bytes > 0`, `min_rsa_bits` is `0` or ≥ 2048, `clock_skew >= 0`, algorithm list non-empty/unique/supported.
 - **Issuers:** at least one; unique non-empty `issuer`; absolute http(s) `jwks_url`; non-empty unique audiences; algorithms non-empty, unique, supported, subset of `token.algorithms`; non-negative refresh fields.
-- **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; response strip names valid; response set names valid non-hop-by-hop with control-free values.
-- **Allowlist files and route `header_allowlist`:** valid header names; no `Authorization`, `Proxy-Authorization`, hop-by-hop, or `X-Gorp-*`; duplicates collapse.
+- **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; identity/extra-claim/`server.request_id_header` names must be pairwise non-colliding and non-reserved after case/dash/underscore normalization; response strip names valid; response set names valid non-hop-by-hop with control-free values.
+- **Allowlist files and route `header_allowlist`:** valid header names; no `Authorization`, `Proxy-Authorization`, hop-by-hop, or `X-Gorp-*` (including underscore/case variants after normalization); duplicates collapse.
 - **Routes:** at least one; path rules; unique paths; `upstream` xor `upstreams`; valid absolute http(s) URLs with no duplicate upstreams per route; `auth: false` forbids `required_scopes`, `allowed_issuers`, and `allowed_audiences`; `allowed_issuers` must reference configured issuers; non-blank scopes/audiences; `retries` 0–3; non-negative durations/limits/pool sizes.
 
 ## Environment overrides
@@ -325,6 +334,7 @@ Applied after YAML decode and before validation. They are re-read on every reloa
 | `GORP_SERVER_LISTEN` | `server.listen` |
 | `GORP_METRICS_LISTEN` | `metrics.listen` |
 | `GORP_ADMIN_LISTEN` | `admin.listen` |
+| `GORP_LOG_LEVEL` | `logging.level` (`debug`, `info`, `warn`, or `error`) |
 | `GORP_HEADERS_ALLOWLIST_FILE` | `headers.allowlist_file` |
 | `GORP_TOKEN_CLOCK_SKEW` | `token.clock_skew` (Go duration string) |
 | `GORP_TOKEN_MAX_SIZE_BYTES` | `token.max_size_bytes` (positive integer) |
@@ -338,9 +348,9 @@ Reload is triggered by file-watch (about every 2s) or `SIGHUP` on Unix. See [Ope
 
 | Setting | Reloadable? |
 |---|---|
-| `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled` | **No** — reload rejected, old config stays active |
+| `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`, `logging.level` | **No** — reload rejected, old config stays active |
 | Everything else in `server` (limits, timeouts, drain delay, request ID header) | Yes |
-| `logging`, `token`, `headers`, `issuers`, `routes`, allowlist file | Yes |
+| `logging.access_log_sample_rate`, `token`, `headers`, `issuers`, `routes`, allowlist file | Yes |
 | Changing the allowlist file alone | Yes (watcher hashes its content too) |
 
 A reload requires strict config validation **and** a successful initial JWKS fetch for every configured issuer. If either fails, the previous state remains active and the error is exposed in logs, `gorp_config_reloads_total{result="error"}`, and `/admin/status`.
@@ -370,6 +380,7 @@ admin:
   pprof_enabled: false
 
 logging:
+  level: info
   access_log_sample_rate: 0.01
 
 token:

@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -485,6 +487,121 @@ func TestKeyValidation(t *testing.T) {
 		_, err := verifier.Verify(context.Background(), token)
 		requireAuthError(t, err, ReasonInvalidToken)
 	})
+}
+
+// manualES256Token builds a compact JWS by hand (bypassing go-jose's
+// signer) so tests can emit headers a JOSE signer would not produce
+// (crit/b64 variants). When signingInput is non-empty it is signed
+// instead of the canonical header.payload input; the returned token
+// still uses the canonical segments.
+func manualES256Token(t *testing.T, h *testHarness, header map[string]any, claims map[string]any, signingInput string) string {
+	t.Helper()
+	k := h.keys["ES256"]
+	priv, ok := k.signerKey.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("ES256 signer key type %T, want *ecdsa.PrivateKey", k.signerKey)
+	}
+	headerBytes, err := json.Marshal(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadBytes, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	headSeg, payloadSeg := enc(headerBytes), enc(payloadBytes)
+	input := headSeg + "." + payloadSeg
+	if signingInput != "" {
+		input = signingInput
+	}
+	sum := sha256.Sum256([]byte(input))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return input + "." + enc(sig)
+}
+
+func TestVerifyRejectsCritAndB64Headers(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	k := h.keys["ES256"]
+	claims := baseClaims(h.issuer())
+
+	t.Run("unsupported crit extension", func(t *testing.T) {
+		header := map[string]any{
+			"alg": "ES256", "kid": k.kid, "typ": "JWT",
+			"crit": []string{"exp"}, "exp": 123,
+		}
+		token := manualES256Token(t, h, header, claims, "")
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+
+	t.Run("crit b64 false signed over segment text", func(t *testing.T) {
+		// An RFC 7797-style signer signs headerB64 + "." + payloadSegment
+		// (treating the segment text as the unencoded payload). Gorp does
+		// not support crit/b64 and must fail closed.
+		header := map[string]any{
+			"alg": "ES256", "kid": k.kid, "typ": "JWT",
+			"crit": []string{"b64"}, "b64": false,
+		}
+		headerBytes, _ := json.Marshal(header)
+		payloadBytes, _ := json.Marshal(claims)
+		enc := base64.RawURLEncoding.EncodeToString
+		signingInput := enc(headerBytes) + "." + enc(payloadBytes)
+		token := manualES256Token(t, h, header, claims, signingInput)
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+
+	t.Run("explicit b64 true", func(t *testing.T) {
+		header := map[string]any{
+			"alg": "ES256", "kid": k.kid, "typ": "JWT", "b64": true,
+		}
+		token := manualES256Token(t, h, header, claims, "")
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonInvalidToken)
+	})
+}
+
+func TestVerifyRejectsNonCanonicalSegmentEncoding(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	token := signToken(t, h.keys["ES256"], baseClaims(h.issuer()))
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token has %d parts, want 3", len(parts))
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	mutate := func(seg string) (string, bool) {
+		if len(seg)%4 == 0 {
+			return "", false
+		}
+		last := seg[len(seg)-1]
+		idx := strings.IndexByte(alphabet, last)
+		if idx < 0 {
+			return "", false
+		}
+		mutated := seg[:len(seg)-1] + string(alphabet[idx^1])
+		orig, err1 := base64.RawURLEncoding.DecodeString(seg)
+		mut, err2 := base64.RawURLEncoding.DecodeString(mutated)
+		if err1 != nil || err2 != nil || string(orig) != string(mut) {
+			return "", false
+		}
+		return mutated, true
+	}
+	for segIdx := range 2 { // try header, then payload segment
+		if mutated, ok := mutate(parts[segIdx]); ok {
+			parts[segIdx] = mutated
+			_, err := h.verifier.Verify(context.Background(), strings.Join(parts, "."))
+			requireAuthError(t, err, ReasonInvalidToken)
+			return
+		}
+	}
+	t.Fatal("neither header nor payload segment allowed trailing-bits mutation")
 }
 
 // verifierIssuer extracts the configured issuer from a verifier's JWKS manager.
