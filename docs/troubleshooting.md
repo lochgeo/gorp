@@ -78,7 +78,7 @@ Each response includes `reason`. Match it here, then check `gorp_auth_failures_t
 Notes:
 
 - `401` responses include `WWW-Authenticate: Bearer error="invalid_token"`; `403` responses do not.
-- All authenticated failures are visible in `gorp_auth_failures_total{issuer,alg,reason}`; empty `issuer`/`alg` labels mean failure happened before those were known (e.g. missing/malformed token).
+- All authenticated failures are visible in `gorp_auth_failures_total{issuer,alg,reason}`; an empty `issuer` label means failure happened before the issuer was known (e.g. missing/malformed token), and unsupported/missing algorithms are reported as `alg="unknown"`.
 
 ## JWKS and readiness problems
 

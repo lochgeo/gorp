@@ -198,6 +198,8 @@ Route matching is longest prefix. Multiple upstreams are selected round-robin, s
 - `gorp_config_reloads_total{result}`, `gorp_config_last_reload_success_timestamp_seconds`, `gorp_config_generation`
 - `gorp_build_info{version}`
 
+Label cardinality is bounded: `method` is one of the eight standard methods or `OTHER`; auth failure `alg` is a supported algorithm or `unknown`; `route` is a configured route path or `unmatched` (never raw client input).
+
 ## Kubernetes
 
 See [`deployments/kubernetes/README.md`](deployments/kubernetes/README.md) and [`deployments/kubernetes/gorp.yaml`](deployments/kubernetes/gorp.yaml) for a reference Deployment with startup/readiness probes, drain handling, resource requests/limits, PDB, and spread/anti-affinity.

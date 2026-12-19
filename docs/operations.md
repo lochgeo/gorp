@@ -193,12 +193,12 @@ Metrics are exposed at `/metrics` on the metrics listener. Before scraping, Gorp
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `gorp_http_requests_total` | counter | `route`, `method`, `status` | Proxy requests handled, including auth/limit responses and unmatched routes (`route="unmatched"`) |
+| `gorp_http_requests_total` | counter | `route`, `method`, `status` | Proxy requests handled, including auth/limit responses and unmatched routes (`route="unmatched"`). `method` is normalized to `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`/`TRACE` or `OTHER`. |
 | `gorp_http_request_duration_seconds` | histogram | `route` | End-to-end proxy handler duration |
 | `gorp_http_response_bytes_total` | counter | `route` | Response body bytes written (proxy handler) |
 | `gorp_inflight_requests` | gauge | `route` | Current in-flight proxy requests per route |
 | `gorp_inflight_requests_global` | gauge | — | Current in-flight proxy requests globally |
-| `gorp_auth_failures_total` | counter | `issuer`, `alg`, `reason` | Authentication/authorization failures (issuer/alg may be empty when unknown yet) |
+| `gorp_auth_failures_total` | counter | `issuer`, `alg`, `reason` | Authentication/authorization failures. `alg` is normalized to a supported algorithm or `unknown`; `issuer` may be empty when not yet known. |
 | `gorp_requests_rejected_total` | counter | `route`, `reason` | Pre-proxy rejections: `overloaded`, `rate_limited`, `body_too_large`, `uri_too_long` |
 | `gorp_jwks_refreshes_total` | counter | `issuer`, `result` | JWKS refresh attempts: `success`, `not_modified`, `error` |
 | `gorp_jwks_cached_keys` | gauge | `issuer` | Public keys currently cached for an issuer |
@@ -215,7 +215,7 @@ Notes:
 
 - Vector metrics (`*_Vec`) do not emit a series until at least one relevant observation occurs. For example, `gorp_auth_failures_total` appears after the first failure, and `gorp_http_response_bytes_total` appears after the first proxy response. Build dashboards/alerts with absent-series tolerance (for example `sum(rate(...)) or vector(0)`).
 - `route` is the configured route path (low cardinality) or `unmatched`, never the raw request path.
-- `issuer` and `alg` in auth failure metrics are bounded by configured issuers and supported algorithms; an unknown issuer failure uses an empty issuer label.
+- Attacker-controlled labels are bounded inside the metrics package: `method` maps any non-standard HTTP method to `OTHER`, and `alg` maps any unsupported or missing JWS algorithm (including pre-policy header values) to `unknown`. `issuer` is a configured issuer name or empty when unknown.
 
 ### Useful PromQL
 

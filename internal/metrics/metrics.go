@@ -8,6 +8,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/lochgeo/gorp/internal/algset"
 )
 
 // Metrics holds Gorp's Prometheus collectors. A nil *Metrics is safe to use.
@@ -179,7 +181,7 @@ func (r *RouteMetrics) ObserveRequest(method string, status int, d time.Duration
 	if r == nil || r.metrics == nil {
 		return
 	}
-	r.metrics.requests.WithLabelValues(r.route, method, statusLabel(status)).Inc()
+	r.metrics.requests.WithLabelValues(r.route, methodLabel(method), statusLabel(status)).Inc()
 	r.requestDuration.Observe(d.Seconds())
 }
 
@@ -236,8 +238,20 @@ func (m *Metrics) ObserveRequest(route, method string, status int, d time.Durati
 	if m == nil {
 		return
 	}
-	m.requests.WithLabelValues(route, method, statusLabel(status)).Inc()
+	m.requests.WithLabelValues(route, methodLabel(method), statusLabel(status)).Inc()
 	m.requestDuration.WithLabelValues(route).Observe(d.Seconds())
+}
+
+// methodLabel bounds the attacker-controlled HTTP method label to a known set
+// of methods and "OTHER".
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
+	}
 }
 
 var statusLabels = func() [600]string {
@@ -303,7 +317,16 @@ func (m *Metrics) IncAuthFailure(issuer, alg, reason string) {
 	if m == nil {
 		return
 	}
-	m.authFailures.WithLabelValues(issuer, alg, reason).Inc()
+	m.authFailures.WithLabelValues(issuer, algLabel(alg), reason).Inc()
+}
+
+// algLabel bounds the attacker-controlled pre-policy JWS alg label to known
+// supported algorithms and "unknown".
+func algLabel(alg string) string {
+	if algset.IsSupported(alg) {
+		return alg
+	}
+	return "unknown"
 }
 
 // IncRejected records a request rejected before proxying (overload or limits).

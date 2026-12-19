@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -347,6 +348,41 @@ func TestTokenStructureAndSignatureFailures(t *testing.T) {
 		_, err := h.verifier.Verify(context.Background(), "")
 		requireAuthError(t, err, ReasonInvalidToken)
 	})
+}
+
+func TestAuthFailureMetricBoundsUnknownAlg(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	randomAlgs := []string{"EVIL-ALG-1", "EVIL-ALG-2", "RANDOM", "HS256", "none", "PS512"}
+	for _, alg := range randomAlgs {
+		token := rawToken(t, map[string]any{"alg": alg, "kid": h.keys["PS256"].kid}, baseClaims(h.issuer()))
+		_, err := h.verifier.Verify(context.Background(), token)
+		requireAuthError(t, err, ReasonUnsupportedAlg)
+	}
+	// Malformed payload path also uses the raw pre-policy header alg.
+	headerBytes, err := json.Marshal(map[string]any{"alg": "EVIL-MALFORMED", "kid": "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed := base64.RawURLEncoding.EncodeToString(headerBytes) + ".@@@.c2ln"
+	_, err = h.verifier.Verify(context.Background(), malformed)
+	requireAuthError(t, err, ReasonInvalidToken)
+
+	rec := httptest.NewRecorder()
+	h.metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	wantUnsupported := `gorp_auth_failures_total{alg="unknown",issuer="` + h.issuer() + `",reason="unsupported_alg"} ` + strconv.Itoa(len(randomAlgs))
+	if !strings.Contains(body, wantUnsupported) {
+		t.Fatalf("missing bounded unknown-alg metric %q\n%s", wantUnsupported, body)
+	}
+	wantMalformed := `gorp_auth_failures_total{alg="unknown",issuer="",reason="invalid_token"} 1`
+	if !strings.Contains(body, wantMalformed) {
+		t.Fatalf("missing bounded malformed-payload metric %q\n%s", wantMalformed, body)
+	}
+	for _, alg := range append(append([]string{}, randomAlgs...), "EVIL-MALFORMED") {
+		if strings.Contains(body, `alg="`+alg+`"`) {
+			t.Fatalf("metrics output contains unbounded attacker alg label %q:\n%s", alg, body)
+		}
+	}
 }
 
 func rawToken(t *testing.T, header, claims map[string]any) string {
