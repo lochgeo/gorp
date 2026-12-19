@@ -391,6 +391,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var identity *auth.Identity
 	if route.requiresAuth {
+		if len(r.Header.Values("Authorization")) > 1 {
+			dupErr := &auth.AuthError{
+				Status:  http.StatusUnauthorized,
+				Reason:  auth.ReasonInvalidToken,
+				Message: "multiple Authorization headers are not allowed",
+			}
+			h.metrics.IncAuthFailure("", "", dupErr.Reason)
+			writeAuthError(rec, dupErr)
+			return
+		}
 		token, bearerErr := extractBearer(r.Header.Get("Authorization"))
 		if bearerErr != nil {
 			h.metrics.IncAuthFailure("", "", bearerErr.Reason)
@@ -434,11 +444,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Preserve the client's Authorization header only when this route opts in.
+	// Preserve only the first Authorization value when this route opts in.
+	// Authenticated routes have already rejected duplicate values above.
 	var forwardedAuthorization []string
 	if route.forwardAuthorization {
 		if values := r.Header.Values("Authorization"); len(values) > 0 {
-			forwardedAuthorization = append([]string(nil), values...)
+			forwardedAuthorization = []string{values[0]}
 		}
 	}
 

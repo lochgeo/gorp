@@ -153,6 +153,7 @@ Details:
 - Identity spoofing protections are unaffected: inbound `X-Gorp-*`/configured identity headers are stripped and replaced with verified headers on authenticated routes.
 - On `auth: true` routes the token is verified first; an invalid token receives `401` and is never forwarded. On `auth: false` routes the header is forwarded as-is and the upstream owns all validation.
 - Per-route opt-in limits exposure: keep forwarding off for routes that don't need the raw token. For routes that opt in, make sure upstream access logs/tracing and any proxies in between are configured not to record `Authorization` headers.
+- **Duplicate `Authorization` headers:** authenticated routes reject requests with more than one `Authorization` header value (`401 invalid_token`) before verification, so ambiguous credentials never reach verification or the upstream. On `auth: false` routes with `forward_authorization: true`, only the first `Authorization` value is forwarded.
 - If you rotate identity header names to a custom namespace, forwarding the original token still works the same way; the upstream can choose to trust the token directly or the identity headers.
 
 ## Identity headers

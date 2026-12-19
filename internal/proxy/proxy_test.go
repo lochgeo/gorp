@@ -763,6 +763,69 @@ func TestIdentityHeaderCustomizationAndExtraClaims(t *testing.T) {
 	}
 }
 
+func TestDuplicateAuthorizationHeaders(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	verifier := &stubVerifier{identities: map[string]*auth.Identity{
+		"valid-token": {
+			Subject: "lochan", Issuer: "http://localhost:9001",
+			Audiences: []string{"resource-api"}, Scopes: []string{"read"},
+			TokenExpiry: time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC), Algorithm: "PS256",
+		},
+	}}
+	cfg := &config.Config{
+		Routes: []config.RouteConfig{
+			{Path: "/forward", Upstream: upstream.server.URL, ForwardAuthorization: true},
+			{Path: "/public", Upstream: upstream.server.URL, Auth: boolPtr(false), ForwardAuthorization: true},
+		},
+	}
+	h := newProxyForConfig(t, cfg, verifier)
+
+	// Authenticated forward_authorization route rejects duplicates before
+	// verification and never reaches the upstream.
+	req := httptest.NewRequest(http.MethodGet, "/forward", nil)
+	req.Header.Add("Authorization", "Bearer valid-token")
+	req.Header.Add("Authorization", "Bearer attacker-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate auth status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if decodeJSONMap(t, rec)["reason"] != auth.ReasonInvalidToken {
+		t.Fatalf("duplicate auth body=%s", rec.Body.String())
+	}
+	if upstream.calls.Load() != 0 {
+		t.Fatalf("upstream called %d times for duplicate Authorization", upstream.calls.Load())
+	}
+
+	// Public forwarding route collapses to exactly the first Authorization value.
+	req = httptest.NewRequest(http.MethodGet, "/public", nil)
+	req.Header.Add("Authorization", "Basic first")
+	req.Header.Add("Authorization", "Basic second")
+	req.Header.Add("Proxy-Authorization", "Basic should-strip")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public duplicate status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	values := echo.Headers["Authorization"]
+	if len(values) != 1 || values[0] != "Basic first" {
+		t.Fatalf("forwarded Authorization values = %#v, want [Basic first]", values)
+	}
+	if echo.Headers.Get("Proxy-Authorization") != "" {
+		t.Fatalf("Proxy-Authorization leaked upstream")
+	}
+	for k := range echo.Headers {
+		if strings.HasPrefix(strings.ToLower(k), "x-gorp-") {
+			t.Fatalf("public route should not inject identity header %s", k)
+		}
+	}
+}
+
 func TestForwardAuthorizationOption(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()
