@@ -19,7 +19,7 @@ Gorp is a lightweight Go reverse proxy that verifies compact JWS access tokens b
 - Atomic hot reload via `SIGHUP` (Unix) or config file watcher (~2s), with last-good config retained on errors
 - Graceful drain: readiness flips to `503` on shutdown, optional `drain_delay` before shutdown
 - Prometheus metrics, optional admin/control listener, opt-in pprof, sampled access logs
-- YAML configuration with `GORP_*` environment overrides, static (`CGO_ENABLED=0`) builds
+- YAML configuration with `GORP_*` environment overrides; static (`CGO_ENABLED=0`) builds for Linux, macOS, and Windows on `amd64`/`arm64`; Go 1.27.5+ toolchain required
 
 > **FIPS note:** ML-DSA support implements the FIPS 204 algorithm; Gorp itself is not a FIPS 140-3 validated cryptographic module.
 
