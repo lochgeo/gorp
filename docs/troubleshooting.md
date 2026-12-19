@@ -152,6 +152,7 @@ On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, sav
 | `502 bad_gateway` | `gorp_upstream_errors_total` rising | Upstream connection refused/reset/DNS failure, all upstreams down, wrong port/URL | Check logs `upstream proxy error`; verify upstream DNS/Service/port from pod; check `/admin/status` route upstreams |
 | High latency only under concurrency, low errors | p95/p99 rising with `gorp_inflight_requests` near limit | CPU quota throttling (Kubernetes), upstream saturation, or too many retries | Compare container CPU usage/throttling; raise CPU limit or replicas; lower retries/concurrency; load test from separate node |
 | Many 401 spikes | `gorp_auth_failures_total` reason label | Client misconfiguration, IdP/audience/issuer issue, key rotation, clock skew | Use reason table above; inspect top reasons in PromQL |
+| Fast `429 {"reason":"rate_limited"}` with `Retry-After: 1` | `gorp_requests_rejected_total{reason="rate_limited"}` rising | Per-IP limiter (`server.rate_limit_per_second`/`burst`) reached; behind an ingress all clients may share one peer IP | Raise limiter/burst, put per-client limits at ingress, or disable with `rate_limit_per_second: 0`; verify traffic pattern by client IP |
 
 Remember: a `503 overloaded` means Gorp refused the request before auth and upstream; a `502`/`504` means it tried upstream and failed; `401`/`403` mean authentication/authorization policy enforced. Each maps to distinct metrics.
 
