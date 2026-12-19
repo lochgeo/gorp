@@ -86,6 +86,10 @@ func DeepCheck(cfg *config.Config, version, commit, buildDate string, logger *sl
 
 			reasons := make(map[string]struct{})
 			for _, key := range cache.PreparedKeys() {
+				if key.JWK.Use != "" && key.JWK.Use != "sig" {
+					reasons["key_use_not_sig (key "+key.JWK.KeyID+" has use="+key.JWK.Use+")"] = struct{}{}
+					continue
+				}
 				usable := false
 				for _, alg := range iss.Algorithms {
 					if key.JWK.Algorithm != "" && key.JWK.Algorithm != alg {

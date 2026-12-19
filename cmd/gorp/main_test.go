@@ -531,6 +531,31 @@ func TestDeepCheckConfig(t *testing.T) {
 			t.Fatalf("deep check output = %q, want failed issuer line", text)
 		}
 	})
+
+	t.Run("key use is not sig", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Publish an ES256 key for encryption use while the issuer only
+		// allows ES256 signing; verification would reject it as not a
+		// signing key, so the deep check must fail too.
+		jwks := jwksServerFor(t, jose.JSONWebKey{Key: &priv.PublicKey, KeyID: "enc-es256", Algorithm: "ES256", Use: "enc"})
+		issuer := "https://enc-jwks.example"
+		path := writeConfig("enc.yaml", deepCheckConfigYAML(proxyListen, metricsListen, issuer, jwks.URL, "ES256"))
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		var out bytes.Buffer
+		err = deepCheckConfig(&out, path, cfg)
+		if err == nil || !strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "key_use_not_sig") {
+			t.Fatalf("error = %v, want key_use_not_sig failure naming issuer", err)
+		}
+		if text := out.String(); !strings.Contains(text, "FAILED") {
+			t.Fatalf("deep check output = %q, want failed issuer line", text)
+		}
+	})
 }
 
 func TestNewLoggerRespectsConfiguredLevel(t *testing.T) {
