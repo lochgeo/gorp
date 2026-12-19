@@ -38,7 +38,7 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | `max_in_flight` | int | `0` | Global max concurrent requests inside the proxy handler. Exceeding returns `503` + `Retry-After: 1` (`reason: overloaded`). `0` = unlimited. Must be ≥ 0. |
 | `rate_limit_per_second` | float | `0` (disabled) | Per-client-IP token bucket refill rate, enforced **before authentication** in the proxy handler. Must be finite and ≥ 0. `0` disables. Exceeding returns `429` + `Retry-After: 1` (`reason: rate_limited`) and `gorp_requests_rejected_total{reason="rate_limited"}`. Keyed by the direct TCP peer IP (`RemoteAddr`), never `X-Forwarded-For`. Bucket map is bounded (65,536 entries, 10-minute idle sweep, oldest eviction at cap). |
 | `burst` | int | `0` | Token bucket burst size when `rate_limit_per_second` > 0. Must be > 0 when rate limiting is enabled; ignored otherwise. Must be ≥ 0. |
-| `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names, not hop-by-hop/authorization headers, and not start with `X-Gorp-` (case-insensitive). |
+| `request_id_header` | string | `"X-Request-Id"` | Header used to reuse/generate/forward/echo a request ID. `""` disables request ID handling completely. Non-empty values must be valid header names that do not normalize (case-insensitive with `_` folded to `-`) onto hop-by-hop/authorization headers or `X-Gorp-*`, and must not collide with any configured identity header under the same normalization. |
 | `drain_delay` | duration | `0s` | On shutdown signal, readiness flips to `503 draining`, then Gorp waits this long before starting graceful shutdown. Must be ≥ 0. |
 | `shutdown_timeout` | duration | `10s` | Maximum graceful shutdown wait for all listeners/connections; proxy, metrics, and admin servers drain concurrently under this single deadline. Must be > 0. |
 | `read_header_timeout` | duration | `10s` | `http.Server.ReadHeaderTimeout` for the proxy, admin, and metrics listeners. Must be > 0. |
@@ -159,9 +159,9 @@ When `headers.allowlist_file` is not configured (and `GORP_HEADERS_ALLOWLIST_FIL
 | `token_expiry` | `X-Gorp-Token-Expiry` | Token `exp` as RFC 3339 UTC |
 | `extra_claims` | `{}` | Map of `Header-Name: claim_name`. Present claims are converted to strings and injected; missing/empty/null claims are omitted. |
 
-All seven identity header names must be non-empty valid HTTP header names, must not be hop-by-hop/authorization headers, and must be unique. Header names are canonicalized (e.g. `x-gorp-subject` → `X-Gorp-Subject`). `X-Gorp-*` headers are always stripped from inbound requests as legacy identity headers even if you rename your identity headers.
+All seven identity header names must be non-empty valid HTTP header names, must not be hop-by-hop/authorization headers (also after dash/underscore normalization), and must be unique. Uniqueness is checked after normalizing names to lowercase with `_` folded to `-`, matching the proxy's CGI-collision defense; for example `X-Custom-Subject` and `X_Custom_Subject` are rejected as duplicates. Header names are canonicalized (e.g. `x-gorp-subject` → `X-Gorp-Subject`). `X-Gorp-*` headers are always stripped from inbound requests as legacy identity headers even if you rename your identity headers.
 
-`extra_claims` headers follow the same name rules and may not collide with identity headers. Claim names must be non-empty without whitespace. Value conversion rules are in [Headers](headers.md#extra-claims).
+`extra_claims` headers follow the same name rules and may not collide with identity headers or each other, including under dash/underscore normalization. Claim names must be non-empty without whitespace. Value conversion rules are in [Headers](headers.md#extra-claims).
 
 ### `headers.response_headers`
 
@@ -197,7 +197,7 @@ JSON:
 {"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
 ```
 
-Rules: the file must contain exactly one YAML/JSON document (trailing documents after `---` are rejected); entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected. An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
+Rules: the file must contain exactly one YAML/JSON document (trailing documents after `---` are rejected); entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected, including underscore/case variants that normalize to them (for example `X_Gorp_Subject`). An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
 
 ---
 
@@ -313,8 +313,8 @@ Any violation fails `--check-config` and startup:
 - **Logging:** `level` is `debug`, `info`, `warn`, or `error`; sample rate in `[0,1]`.
 - **Token:** `max_size_bytes > 0`, `min_rsa_bits` is `0` or ≥ 2048, `clock_skew >= 0`, algorithm list non-empty/unique/supported.
 - **Issuers:** at least one; unique non-empty `issuer`; absolute http(s) `jwks_url`; non-empty unique audiences; algorithms non-empty, unique, supported, subset of `token.algorithms`; non-negative refresh fields.
-- **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; response strip names valid; response set names valid non-hop-by-hop with control-free values.
-- **Allowlist files and route `header_allowlist`:** valid header names; no `Authorization`, `Proxy-Authorization`, hop-by-hop, or `X-Gorp-*`; duplicates collapse.
+- **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; identity/extra-claim/`server.request_id_header` names must be pairwise non-colliding and non-reserved after case/dash/underscore normalization; response strip names valid; response set names valid non-hop-by-hop with control-free values.
+- **Allowlist files and route `header_allowlist`:** valid header names; no `Authorization`, `Proxy-Authorization`, hop-by-hop, or `X-Gorp-*` (including underscore/case variants after normalization); duplicates collapse.
 - **Routes:** at least one; path rules; unique paths; `upstream` xor `upstreams`; valid absolute http(s) URLs with no duplicate upstreams per route; `auth: false` forbids `required_scopes`, `allowed_issuers`, and `allowed_audiences`; `allowed_issuers` must reference configured issuers; non-blank scopes/audiences; `retries` 0–3; non-negative durations/limits/pool sizes.
 
 ## Environment overrides

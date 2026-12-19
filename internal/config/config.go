@@ -377,6 +377,21 @@ var hopByHopHeaders = map[string]struct{}{
 	"upgrade":             {},
 }
 
+// normalizeHeaderCollisionName lowercases s and folds '_' to '-', mirroring
+// the proxy's runtime dash/underscore collision normalization.
+func normalizeHeaderCollisionName(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "_", "-")
+}
+
+func isGorpReservedHeaderName(name string) bool {
+	return strings.HasPrefix(normalizeHeaderCollisionName(name), "x-gorp-")
+}
+
+func isNonAllowlistableHeaderName(name string) bool {
+	_, reserved := nonAllowlistableHeaders[normalizeHeaderCollisionName(name)]
+	return reserved
+}
+
 func normalizeAllowlist(names []string) ([]string, error) {
 	out := make([]string, 0, len(names))
 	seen := make(map[string]struct{}, len(names))
@@ -389,11 +404,10 @@ func normalizeAllowlist(names []string) ([]string, error) {
 			return nil, fmt.Errorf("entry %d %q is not a valid HTTP header name", i, raw)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(name)
-		lower := strings.ToLower(canonical)
-		if strings.HasPrefix(lower, "x-gorp-") {
+		if isGorpReservedHeaderName(canonical) {
 			return nil, fmt.Errorf("entry %q is reserved for Gorp identity headers", raw)
 		}
-		if _, reserved := nonAllowlistableHeaders[lower]; reserved {
+		if isNonAllowlistableHeaderName(canonical) {
 			return nil, fmt.Errorf("entry %q is an authorization or hop-by-hop header and cannot be allowlisted", raw)
 		}
 		if _, dup := seen[canonical]; dup {
@@ -509,8 +523,7 @@ func (c *Config) Validate() error {
 		if !validHeaderFieldName(name) {
 			return fmt.Errorf("server.request_id_header %q is not a valid HTTP header name", c.Server.RequestIDHeader)
 		}
-		lower := strings.ToLower(textproto.CanonicalMIMEHeaderKey(name))
-		if _, hop := nonAllowlistableHeaders[lower]; hop || strings.HasPrefix(lower, "x-gorp-") {
+		if isGorpReservedHeaderName(name) || isNonAllowlistableHeaderName(name) {
 			return fmt.Errorf("server.request_id_header %q is reserved", c.Server.RequestIDHeader)
 		}
 		c.Server.RequestIDHeader = textproto.CanonicalMIMEHeaderKey(name)
@@ -729,13 +742,14 @@ func (c *Config) validateHeaders() error {
 			return fmt.Errorf("headers.identity.%s %q is not a valid HTTP header name", f.name, name)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(name)
-		if _, reserved := nonAllowlistableHeaders[strings.ToLower(canonical)]; reserved {
+		if isNonAllowlistableHeaderName(canonical) {
 			return fmt.Errorf("headers.identity.%s %q is reserved", f.name, name)
 		}
-		if _, dup := identityNames[canonical]; dup {
-			return fmt.Errorf("headers.identity header %q is duplicated", canonical)
+		normalized := normalizeHeaderCollisionName(canonical)
+		if _, dup := identityNames[normalized]; dup {
+			return fmt.Errorf("headers.identity header %q is duplicated after dash/underscore normalization", canonical)
 		}
-		identityNames[canonical] = struct{}{}
+		identityNames[normalized] = struct{}{}
 		*f.value = canonical
 	}
 	extra := make(map[string]string, len(id.ExtraClaims))
@@ -745,20 +759,27 @@ func (c *Config) validateHeaders() error {
 			return fmt.Errorf("headers.identity.extra_claims %q is not a valid HTTP header name", rawHeader)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(header)
-		if _, reserved := nonAllowlistableHeaders[strings.ToLower(canonical)]; reserved {
+		if isNonAllowlistableHeaderName(canonical) {
 			return fmt.Errorf("headers.identity.extra_claims %q is reserved", rawHeader)
 		}
-		if _, dup := identityNames[canonical]; dup {
-			return fmt.Errorf("headers.identity.extra_claims header %q collides with another identity header", canonical)
+		normalized := normalizeHeaderCollisionName(canonical)
+		if _, dup := identityNames[normalized]; dup {
+			return fmt.Errorf("headers.identity.extra_claims header %q collides with another identity header after dash/underscore normalization", canonical)
 		}
 		claim = strings.TrimSpace(claim)
 		if claim == "" || strings.ContainsAny(claim, " \t\r\n") {
 			return fmt.Errorf("headers.identity.extra_claims[%q] has an invalid claim name", rawHeader)
 		}
-		identityNames[canonical] = struct{}{}
+		identityNames[normalized] = struct{}{}
 		extra[canonical] = claim
 	}
 	id.ExtraClaims = extra
+
+	if c.Server.RequestIDHeader != "" {
+		if _, collision := identityNames[normalizeHeaderCollisionName(c.Server.RequestIDHeader)]; collision {
+			return fmt.Errorf("server.request_id_header %q collides with a headers.identity header after dash/underscore normalization", c.Server.RequestIDHeader)
+		}
+	}
 
 	stripSet := make(map[string]struct{}, len(c.Headers.ResponseHeaders.Strip))
 	strip := make([]string, 0, len(c.Headers.ResponseHeaders.Strip))
