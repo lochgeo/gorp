@@ -498,6 +498,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route.allowedHeaders != nil {
 		pruneHeaders(r.Header, route.allowedHeaders)
 	}
+	if r.Trailer != nil {
+		h.stripTrustedHeaders(r.Trailer)
+		if route.allowedHeaders != nil {
+			pruneHeaders(r.Trailer, route.allowedHeaders)
+		}
+	}
 	if len(forwardedAuthorization) > 0 {
 		r.Header["Authorization"] = forwardedAuthorization
 	}

@@ -1732,6 +1732,84 @@ func TestStreamingResponseFlushesWithBufferPool(t *testing.T) {
 	}
 }
 
+func TestTrailersStrippedBeforeUpstream(t *testing.T) {
+	type capture struct {
+		trailer http.Header
+		header  http.Header
+		body    string
+	}
+	capCh := make(chan capture, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		capCh <- capture{trailer: r.Trailer.Clone(), header: r.Header.Clone(), body: string(body)}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	send := func(t *testing.T, h *Handler) capture {
+		t.Helper()
+		// Handler-level request with trailers preset (the embedder/test
+		// shape): values are present in r.Trailer before proxying, and the
+		// chunked (-1) length makes the transport actually send them.
+		req := httptest.NewRequest(http.MethodPost, "/submit", strings.NewReader("hello"))
+		req.ContentLength = -1
+		req.Trailer = http.Header{
+			"X-Gorp-Subject":   {"evil-trailer"},
+			"Authorization":    {"Bearer evil-trailer"},
+			"X-Custom-Trailer": {"keep-trailer"},
+			"X-Other-Trailer":  {"other-trailer"},
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		select {
+		case got := <-capCh:
+			return got
+		default:
+			t.Fatal("upstream did not capture request")
+			return capture{}
+		}
+	}
+
+	// Pass-through mode: identity/credential trailers stripped, legitimate
+	// non-reserved trailers still reach the upstream.
+	h := newProxyForTest(t, []config.RouteConfig{
+		{Path: "/", Upstream: upstream.URL, Auth: boolPtr(false)},
+	}, &stubVerifier{})
+	got := send(t, h)
+	if got.body != "hello" {
+		t.Fatalf("upstream body=%q", got.body)
+	}
+	if v := got.trailer.Get("X-Gorp-Subject"); v != "" {
+		t.Fatalf("spoofed identity trailer reached upstream: %q (%v)", v, got.trailer)
+	}
+	if v := got.trailer.Get("Authorization"); v != "" {
+		t.Fatalf("credential trailer reached upstream: %q (%v)", v, got.trailer)
+	}
+	if v := got.header.Get("X-Gorp-Subject"); v != "" {
+		t.Fatalf("spoofed identity header reached upstream: %q", v)
+	}
+	if v := got.trailer.Get("X-Custom-Trailer"); v != "keep-trailer" {
+		t.Fatalf("legitimate trailer lost: %q (%v)", v, got.trailer)
+	}
+
+	// Allowlist mode: non-allowlisted trailers are pruned as well.
+	h = newProxyForTest(t, []config.RouteConfig{
+		{Path: "/", Upstream: upstream.URL, Auth: boolPtr(false), HeaderAllowlist: []string{"X-Custom-Trailer"}},
+	}, &stubVerifier{})
+	got = send(t, h)
+	if v := got.trailer.Get("X-Gorp-Subject"); v != "" {
+		t.Fatalf("allowlist mode: spoofed identity trailer reached upstream: %q", v)
+	}
+	if v := got.trailer.Get("X-Other-Trailer"); v != "" {
+		t.Fatalf("allowlist mode: non-allowlisted trailer reached upstream: %q", v)
+	}
+	if v := got.trailer.Get("X-Custom-Trailer"); v != "keep-trailer" {
+		t.Fatalf("allowlist mode: allowed trailer lost: %q (%v)", v, got.trailer)
+	}
+}
 func TestStripTrustedHeadersUnderscoreVariants(t *testing.T) {
 	cfg := &config.Config{
 		Headers: config.HeadersConfig{
