@@ -4,7 +4,7 @@ Headers are where authentication results turn into upstream identity and where e
 
 ## Default behavior (no allowlist configured)
 
-> **Production recommendation:** configure `headers.allowlist_file` (and/or per-route `header_allowlist`) so only expected client headers reach upstreams. When no allowlist file is configured, Gorp logs a `WARN` on startup and on each successful reload reminding you that non-reserved client headers are passed through upstream. Forwarding behavior itself is unchanged in this release. A future major release is intended to require either an allowlist file or an explicit pass-through opt-in (for example `headers.mode: passthrough`) instead of silently enabling pass-through; no such mode field exists today.
+> **Production recommendation:** configure `headers.allowlist` (and/or per-route `header_allowlist`) so only expected client headers reach upstreams. When no allowlist is configured, Gorp logs a `WARN` on startup and on each successful reload reminding you that non-reserved client headers are passed through upstream. Forwarding behavior itself is unchanged in this release. A future major release is intended to require either an allowlist or an explicit pass-through opt-in (for example `headers.mode: passthrough`) instead of silently enabling pass-through; no such mode field exists today.
 
 For every request handled by a proxy route, Gorp:
 
@@ -51,38 +51,17 @@ Consequences worth knowing:
 
 ## Inbound header allowlist
 
-Enable globally with:
+Enable globally, inline in the main config file:
 
 ```yaml
 headers:
-  allowlist_file: "headers.allowlist.yaml"
-```
-
-The file is resolved relative to the main config file. It can be YAML or JSON, in list or object form:
-
-```yaml
-# List form
-- Accept
-- Accept-Encoding
-- Accept-Language
-- Content-Type
-- User-Agent
-- X-Request-Id
-```
-
-```yaml
-# Object form
-allowed_headers:
-  - Accept
-  - Accept-Encoding
-  - Accept-Language
-  - Content-Type
-  - User-Agent
-  - X-Request-Id
-```
-
-```json
-{"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
+  allowlist:
+    - Accept
+    - Accept-Encoding
+    - Accept-Language
+    - Content-Type
+    - User-Agent
+    - X-Request-Id
 ```
 
 Rules:
@@ -90,9 +69,8 @@ Rules:
 - Every entry must be a valid HTTP header name.
 - Names are canonicalized and duplicates collapse.
 - Rejected at config load: `X-Gorp-*`, `Authorization`, `Proxy-Authorization`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`.
-- An empty file is invalid. Use `[]` (or `allowed_headers: []`) to configure an allowlist that drops all client headers.
-- Changes to the allowlist file trigger hot reload (the watcher hashes its content along with the main config).
-- `GORP_HEADERS_ALLOWLIST_FILE` overrides the path (still resolved relative to the config directory if relative).
+- Omit `headers.allowlist` entirely for pass-through mode, or set `allowlist: []` to configure an allowlist that drops all client headers.
+- Changes to the inline list trigger hot reload (it is part of the main config file the watcher hashes).
 
 ### Route-level overrides
 
@@ -108,7 +86,7 @@ Example: global list allows typical web headers, while `/api/payments` uses a st
 
 ```yaml
 headers:
-  allowlist_file: "headers.allowlist.yaml"
+  allowlist: [Accept, Content-Type, X-Request-Id]
 
 routes:
   - path: "/api/payments"
@@ -153,7 +131,7 @@ Behavior:
 Details:
 
 - The forwarded value is the **incoming header value(s) unchanged**; Gorp does not re-serialize or strip the `Bearer ` prefix.
-- `Authorization` is restored after allowlist pruning, so it does not need to be (and cannot be) listed in `headers.allowlist_file` or `header_allowlist`. All other allowlist rules still apply: non-allowlisted headers are dropped.
+- `Authorization` is restored after allowlist pruning, so it does not need to be (and cannot be) listed in `headers.allowlist` or `header_allowlist`. All other allowlist rules still apply: non-allowlisted headers are dropped.
 - `Proxy-Authorization` is **always** stripped, even with `forward_authorization: true`.
 - Identity spoofing protections are unaffected: inbound `X-Gorp-*`/configured identity headers are stripped and replaced with verified headers on authenticated routes.
 - On `auth: true` routes the token is verified first; an invalid token receives `401` and is never forwarded. On `auth: false` routes the header is forwarded as-is and the upstream owns all validation.

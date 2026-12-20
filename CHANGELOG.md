@@ -8,6 +8,14 @@ with pre-1.0 (`0.x`) semantics: minor releases may include breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in verified-token cache (`token.verified_cache`, default off): caches successful verifications keyed by SHA-256(token) scoped by issuer and verification-policy generation, with entry lifetime clamped to `min(ttl, exp + clock_skew − admission)` (no sliding renewal), hard entry/byte caps with LRU eviction, hits gated on issuer keys being within `max_key_age`, counts-only Prometheus metrics (`gorp_verified_token_cache_*`) and `/admin/status` visibility, and an empty cache on hot reload. Trade-off: up to `ttl` of revocation/key-rotation lag for operators who enable it; route authorization still runs per request.
+
+### Changed
+
+- **Breaking:** the global header allowlist is now inline in the main config file as `headers.allowlist` (a list of header names; `[]` drops all client headers, omitting it keeps pass-through mode). The separate `headers.allowlist_file` file, the `GORP_HEADERS_ALLOWLIST_FILE` environment override, and the YAML/JSON `allowed_headers` file formats are removed; `--check-config` rejects the old field as unknown. All shipped examples and the Kubernetes manifest now use the single-file form. There are no other configuration files.
+
 ## [v0.1.0] - 2026-12-19
 
 ### Added

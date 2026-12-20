@@ -42,22 +42,24 @@ The cache skips cryptographic re-verification for tokens already verified succes
 - **Authorization still per request:** route-level `allowed_issuers` / `allowed_audiences` / `required_scopes` and header handling are evaluated from the cached identity on every request; only signature/claims verification is skipped.
 - **Bounds:** hard entry cap *and* byte cap with eviction, sized for the worst-case identity (up to `token.max_size_bytes`), with a valid-token flood benchmark proving memory stays bounded and eviction churn does not become a DoS amplifier.
 
-Illustrative shape only (final field names TBD):
+Implemented as an opt-in, default-off option (the snippets above describe the shipped behaviour):
 
 ```yaml
 token:
-  verified_cache:        # illustrative — not valid in v0.1
-    enabled: false
-    max_entries: 10000
-    max_bytes: 16777216
-    ttl: 30s             # cap; clamped to remaining token validity
+  verified_cache:
+    enabled: false       # default off; strict --check-config accepts these fields
+    max_entries: 10000   # 0 = default
+    max_bytes: 16777216  # 0 = default
+    ttl: 30s             # cap; each entry is clamped to min(ttl, exp + clock_skew − admission)
 ```
+
+Cache hits additionally require the issuer's keys to be usable at lookup time (within `max_key_age` when configured), entries are scoped by SHA-256(token) + issuer + a verification-policy fingerprint, a hot reload starts from an empty cache, and `/admin/status` plus `gorp_verified_token_cache_*` metrics expose counts only.
 
 ## Breaking change: explicit header forwarding intent
 
 v0.1 warns at startup/reload when no allowlist is configured but forwards non-reserved client headers anyway. In v0.2 (breaking changes are permitted in `0.x`), a configuration must state its intent one way or another:
 
-- configure `headers.allowlist_file` (and/or route-level allowlists), or
+- configure `headers.allowlist` (and/or route-level allowlists), or
 - explicitly opt in to pass-through (the documented example name is `headers.mode: passthrough`).
 
 `--check-config` and `--check-config-deep` will reject configs that declare neither, so the failure happens at deploy-gating time, not at 3 a.m. Migration notes, updated examples, and the strict-PCI recipes will be adjusted in the same release. WebSocket upgrades in pass-through mode are unaffected.

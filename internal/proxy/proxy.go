@@ -204,8 +204,8 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 		logger = slog.Default()
 	}
 	var globalAllowed map[string]struct{}
-	if cfg.HeaderAllowlistConfigured {
-		globalAllowed = compileAllowlist(cfg.HeaderAllowlist)
+	if allowlist, configured := cfg.EffectiveHeaderAllowlist(); configured {
+		globalAllowed = compileAllowlist(allowlist)
 	}
 
 	identity := resolveIdentityHeaders(cfg.Headers.Identity)

@@ -10,7 +10,7 @@ A read-heavy search and catalog platform expects **1,000+ RPS** with p95 latency
 - Request logging at full volume is unacceptable; metrics drive alerting with occasional sampled access logs if needed.
 - Tokens use ES256/PS256 with ML-DSA-65 supported for clients that request it.
 
-Reference configuration: [`examples/high-volume.yaml`](../examples/high-volume.yaml) and [`examples/high-volume.allowlist.yaml`](../examples/high-volume.allowlist.yaml).
+Reference configuration: [`examples/high-volume.yaml`](../examples/high-volume.yaml).
 
 ## Design decisions
 

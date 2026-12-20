@@ -14,7 +14,6 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -54,14 +53,14 @@ type Config struct {
 	Issuers []IssuerConfig `yaml:"issuers"`
 	Routes  []RouteConfig  `yaml:"routes"`
 
-	// HeaderAllowlist is loaded from Headers.AllowlistFile. When
+	// HeaderAllowlist is the normalized inline Headers.Allowlist. When
 	// HeaderAllowlistConfigured is true, only these inbound client headers
 	// (plus Gorp-injected identity headers) are forwarded upstream.
 	HeaderAllowlist           []string `yaml:"-"`
 	HeaderAllowlistConfigured bool     `yaml:"-"`
-	// LoadSignature is the SHA-256 hex digest over the exact config and
-	// allowlist file bytes read while loading. It is set by Load and
-	// LoadWithFiles for hot-reload change detection.
+	// LoadSignature is the SHA-256 hex digest over the exact config file
+	// bytes read while loading. It is set by Load and LoadWithFiles for
+	// hot-reload change detection.
 	LoadSignature string `yaml:"-"`
 }
 
@@ -122,13 +121,57 @@ const DefaultMinRSABits = 2048
 // MinimumAllowedRSABits is the lowest explicit RSA key size that may be configured.
 const MinimumAllowedRSABits = 2048
 
+// Defaults for the opt-in verified-token cache. A zero field in
+// VerifiedCacheConfig means "use the default" (see Effective* methods).
+const (
+	DefaultVerifiedCacheMaxEntries = 10000
+	DefaultVerifiedCacheMaxBytes   = 16 << 20 // 16777216
+	DefaultVerifiedCacheTTL        = 30 * time.Second
+)
+
+// VerifiedCacheConfig configures the opt-in cache of successful token
+// verifications. It is disabled by default; enabling it bounds a key-rotation
+// /revocation lag to the configured TTL (clamped to token expiry) in exchange
+// for skipping signature re-verification of token-reusing workloads.
+type VerifiedCacheConfig struct {
+	Enabled    bool     `yaml:"enabled"`
+	MaxEntries int      `yaml:"max_entries"`
+	MaxBytes   int64    `yaml:"max_bytes"`
+	TTL        Duration `yaml:"ttl"`
+}
+
+// EffectiveMaxEntries returns MaxEntries, or the default when unset (<= 0).
+func (c VerifiedCacheConfig) EffectiveMaxEntries() int {
+	if c.MaxEntries <= 0 {
+		return DefaultVerifiedCacheMaxEntries
+	}
+	return c.MaxEntries
+}
+
+// EffectiveMaxBytes returns MaxBytes, or the default when unset (<= 0).
+func (c VerifiedCacheConfig) EffectiveMaxBytes() int64 {
+	if c.MaxBytes <= 0 {
+		return DefaultVerifiedCacheMaxBytes
+	}
+	return c.MaxBytes
+}
+
+// EffectiveTTL returns the configured TTL cap, or the default when unset (<= 0).
+func (c VerifiedCacheConfig) EffectiveTTL() time.Duration {
+	if c.TTL.Duration <= 0 {
+		return DefaultVerifiedCacheTTL
+	}
+	return c.TTL.Duration
+}
+
 // TokenConfig configures token verification limits and the global algorithm allowlist.
 type TokenConfig struct {
-	ClockSkew    Duration `yaml:"clock_skew"`
-	MaxLifetime  Duration `yaml:"max_lifetime"`
-	MaxSizeBytes int      `yaml:"max_size_bytes"`
-	MinRSABits   int      `yaml:"min_rsa_bits"`
-	Algorithms   []string `yaml:"algorithms"`
+	ClockSkew     Duration            `yaml:"clock_skew"`
+	MaxLifetime   Duration            `yaml:"max_lifetime"`
+	MaxSizeBytes  int                 `yaml:"max_size_bytes"`
+	MinRSABits    int                 `yaml:"min_rsa_bits"`
+	Algorithms    []string            `yaml:"algorithms"`
+	VerifiedCache VerifiedCacheConfig `yaml:"verified_cache"`
 }
 
 // EffectiveMinRSABits returns the configured RSA floor, or the default when unset.
@@ -174,7 +217,10 @@ type RouteConfig struct {
 
 // HeadersConfig configures inbound header handling, identity headers, and response headers.
 type HeadersConfig struct {
-	AllowlistFile   string                `yaml:"allowlist_file"`
+	// Allowlist is the inline global inbound header allowlist. Nil means
+	// not configured (pass-through); an explicit empty list means
+	// configured with no client headers forwarded.
+	Allowlist       []string              `yaml:"allowlist"`
 	Identity        IdentityHeadersConfig `yaml:"identity"`
 	ResponseHeaders ResponseHeadersConfig `yaml:"response_headers"`
 }
@@ -208,6 +254,24 @@ func (r RouteConfig) PreservesHost() bool {
 	return r.PreserveHost == nil || *r.PreserveHost
 }
 
+// EffectiveHeaderAllowlist returns the global inbound header allowlist and
+// whether one is configured. Loaded configs populate HeaderAllowlist from
+// the inline Headers.Allowlist during Load/Validate; the inline field is
+// also honored directly so hand-built configs behave the same. An explicit
+// empty list counts as configured.
+func (c *Config) EffectiveHeaderAllowlist() ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if c.HeaderAllowlistConfigured {
+		return c.HeaderAllowlist, true
+	}
+	if c.Headers.Allowlist != nil {
+		return c.Headers.Allowlist, true
+	}
+	return nil, false
+}
+
 // EffectiveUpstreams returns the configured upstream URLs for a route.
 func (r RouteConfig) EffectiveUpstreams() []string {
 	if r.Upstream != "" {
@@ -235,6 +299,12 @@ func Default() Config {
 			ClockSkew:    Duration{Duration: 30 * time.Second},
 			MaxSizeBytes: 12288,
 			MinRSABits:   DefaultMinRSABits,
+			VerifiedCache: VerifiedCacheConfig{
+				Enabled:    false,
+				MaxEntries: DefaultVerifiedCacheMaxEntries,
+				MaxBytes:   DefaultVerifiedCacheMaxBytes,
+				TTL:        Duration{Duration: DefaultVerifiedCacheTTL},
+			},
 		},
 		Headers: HeadersConfig{
 			Identity: IdentityHeadersConfig{
@@ -248,17 +318,6 @@ func Default() Config {
 			},
 		},
 	}
-}
-
-// ResolveAllowlistPath resolves an allowlist path relative to the main config file.
-func ResolveAllowlistPath(configPath, allowlistPath string) string {
-	if allowlistPath == "" {
-		return ""
-	}
-	if filepath.IsAbs(allowlistPath) {
-		return allowlistPath
-	}
-	return filepath.Join(filepath.Dir(configPath), allowlistPath)
 }
 
 // File is a watched file path and the exact contents read from it (or the
@@ -295,9 +354,9 @@ func Load(path string) (*Config, error) {
 	return cfg, err
 }
 
-// LoadWithFiles is like Load but also returns the exact config and allowlist
-// files read while loading, so callers can record a change-detection signature
-// for the bytes actually loaded. On error the returned files still include the
+// LoadWithFiles is like Load but also returns the exact config file read
+// while loading, so callers can record a change-detection signature for the
+// bytes actually loaded. On error the returned files still include the
 // config file entry when it was read or attempted.
 func LoadWithFiles(path string) (*Config, []File, error) {
 	data, err := os.ReadFile(path)
@@ -321,16 +380,6 @@ func LoadWithFiles(path string) (*Config, []File, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, files, fmt.Errorf("invalid config %q: %w", path, err)
 	}
-	if cfg.Headers.AllowlistFile != "" {
-		resolved := ResolveAllowlistPath(path, cfg.Headers.AllowlistFile)
-		allowlist, allowlistData, err := loadHeaderAllowlist(path, cfg.Headers.AllowlistFile)
-		if err != nil {
-			return nil, files, fmt.Errorf("invalid config %q: headers.allowlist_file: %w", path, err)
-		}
-		files = append(files, File{Path: resolved, Data: allowlistData})
-		cfg.HeaderAllowlist = allowlist
-		cfg.HeaderAllowlistConfigured = true
-	}
 	cfg.LoadSignature = Signature(files...)
 	return &cfg, files, nil
 }
@@ -351,53 +400,6 @@ func ensureSingleYAMLDocument(dec *yaml.Decoder) error {
 	default:
 		return errMultipleYAMLDocuments
 	}
-}
-
-func loadHeaderAllowlist(configPath, allowlistPath string) ([]string, []byte, error) {
-	resolved := ResolveAllowlistPath(configPath, allowlistPath)
-	data, err := os.ReadFile(resolved)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read allowlist %q: %w", resolved, err)
-	}
-	rootDec := yaml.NewDecoder(bytes.NewReader(data))
-	var root yaml.Node
-	if err := rootDec.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
-		return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
-	}
-	if err := ensureSingleYAMLDocument(rootDec); err != nil {
-		return nil, data, fmt.Errorf("allowlist %q: %w", resolved, err)
-	}
-	if len(root.Content) == 0 {
-		return nil, data, fmt.Errorf("allowlist %q is empty; use [] for an empty allowlist", resolved)
-	}
-	node := root.Content[0]
-	var names []string
-	switch node.Kind {
-	case yaml.SequenceNode:
-		if err := node.Decode(&names); err != nil {
-			return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
-		}
-	case yaml.MappingNode:
-		var doc struct {
-			AllowedHeaders []string `yaml:"allowed_headers"`
-		}
-		dec := yaml.NewDecoder(bytes.NewReader(data))
-		dec.KnownFields(true)
-		if err := dec.Decode(&doc); err != nil {
-			return nil, data, fmt.Errorf("parse allowlist %q: %w", resolved, err)
-		}
-		if doc.AllowedHeaders == nil {
-			return nil, data, fmt.Errorf("allowlist %q must define allowed_headers", resolved)
-		}
-		names = doc.AllowedHeaders
-	default:
-		return nil, data, fmt.Errorf("allowlist %q must be a YAML/JSON list or an object with allowed_headers", resolved)
-	}
-	normalized, err := normalizeAllowlist(names)
-	if err != nil {
-		return nil, data, fmt.Errorf("allowlist %q: %w", resolved, err)
-	}
-	return normalized, data, nil
 }
 
 var nonAllowlistableHeaders = map[string]struct{}{
@@ -510,9 +512,6 @@ func (c *Config) ApplyEnv() error {
 		}
 		c.Logging.Level = v
 	}
-	if v, ok := os.LookupEnv("GORP_HEADERS_ALLOWLIST_FILE"); ok {
-		c.Headers.AllowlistFile = v
-	}
 	if v, ok := os.LookupEnv("GORP_TOKEN_CLOCK_SKEW"); ok {
 		parsed, err := time.ParseDuration(v)
 		if err != nil {
@@ -533,6 +532,34 @@ func (c *Config) ApplyEnv() error {
 			return fmt.Errorf("GORP_TOKEN_MIN_RSA_BITS: must be an integer")
 		}
 		c.Token.MinRSABits = parsed
+	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_VERIFIED_CACHE_ENABLED"); ok {
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("GORP_TOKEN_VERIFIED_CACHE_ENABLED: must be a boolean: %w", err)
+		}
+		c.Token.VerifiedCache.Enabled = parsed
+	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_VERIFIED_CACHE_MAX_ENTRIES"); ok {
+		parsed, err := strconv.Atoi(v)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("GORP_TOKEN_VERIFIED_CACHE_MAX_ENTRIES: must be a positive integer")
+		}
+		c.Token.VerifiedCache.MaxEntries = parsed
+	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_VERIFIED_CACHE_MAX_BYTES"); ok {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("GORP_TOKEN_VERIFIED_CACHE_MAX_BYTES: must be a positive integer")
+		}
+		c.Token.VerifiedCache.MaxBytes = parsed
+	}
+	if v, ok := os.LookupEnv("GORP_TOKEN_VERIFIED_CACHE_TTL"); ok {
+		parsed, err := time.ParseDuration(v)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("GORP_TOKEN_VERIFIED_CACHE_TTL: must be a positive duration")
+		}
+		c.Token.VerifiedCache.TTL = Duration{Duration: parsed}
 	}
 	return nil
 }
@@ -621,6 +648,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Token.MinRSABits < 0 || (c.Token.MinRSABits > 0 && c.Token.MinRSABits < MinimumAllowedRSABits) {
 		return fmt.Errorf("token.min_rsa_bits must be at least %d (or 0 for the default %d)", MinimumAllowedRSABits, DefaultMinRSABits)
+	}
+	if c.Token.VerifiedCache.MaxEntries < 0 {
+		return fmt.Errorf("token.verified_cache.max_entries must not be negative (0 uses the default %d)", DefaultVerifiedCacheMaxEntries)
+	}
+	if c.Token.VerifiedCache.MaxBytes < 0 {
+		return fmt.Errorf("token.verified_cache.max_bytes must not be negative (0 uses the default %d)", DefaultVerifiedCacheMaxBytes)
+	}
+	if c.Token.VerifiedCache.TTL.Duration < 0 {
+		return fmt.Errorf("token.verified_cache.ttl must not be negative (0 uses the default %s)", DefaultVerifiedCacheTTL)
 	}
 	global, err := validateAlgorithmList("token.algorithms", c.Token.Algorithms)
 	if err != nil {
@@ -767,6 +803,15 @@ func (c *Config) Validate() error {
 }
 
 func (c *Config) validateHeaders() error {
+	if c.Headers.Allowlist != nil {
+		normalized, err := normalizeAllowlist(c.Headers.Allowlist)
+		if err != nil {
+			return fmt.Errorf("headers.allowlist: %w", err)
+		}
+		c.Headers.Allowlist = normalized
+		c.HeaderAllowlist = normalized
+		c.HeaderAllowlistConfigured = true
+	}
 	id := &c.Headers.Identity
 	fields := []struct {
 		name  string

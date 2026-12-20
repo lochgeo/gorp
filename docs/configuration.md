@@ -6,7 +6,7 @@ Gorp reads one YAML file passed with `--config`. The parser is strict: unknown k
 gorp --config /etc/gorp/gorp.yaml --check-config
 ```
 
-`--check-config` performs YAML parsing, defaulting, environment overrides, all semantic validation, and loading/normalization of the header allowlist file. It does not contact issuers, resolve DNS, or bind listeners (fast offline check for local edit loops and syntax gates).
+`--check-config` performs YAML parsing, defaulting, environment overrides, all semantic validation, and normalization of the inline header allowlist. It does not contact issuers, resolve DNS, or bind listeners (fast offline check for local edit loops and syntax gates).
 
 For deploy gating where issuer reachability and JWKS usability must be checked too (requires network access to every issuer):
 
@@ -16,7 +16,7 @@ gorp --config /etc/gorp/gorp.yaml --check-config-deep
 
 `--check-config-deep` includes the same validation and then performs the startup build without binding listeners or starting background refresh loops: it fetches every issuer's JWKS (per-issuer `refresh_timeout`, overall wall clock capped at 10s), requires at least one usable key per issuer for that issuer's configured `algorithms` under `token.min_rsa_bits`, and constructs the verifier and proxy handler. It prints a per-issuer `OK`/`FAILED` line and exits non-zero naming every failing issuer; `--check-config` and `--check-config-deep` cannot be combined. Use plain `--check-config` for fast offline checks and `--check-config-deep` in CI/deploy gates that can reach your identity providers.
 
-Relative paths (currently `headers.allowlist_file`) are resolved relative to the **directory containing the main configuration file**, not the process working directory.
+All configuration — including `headers.allowlist` — lives in this single file; there are no include files.
 
 ## Top-level structure
 
@@ -26,7 +26,7 @@ metrics:  {...}   # Prometheus metrics + health listener
 admin:    {...}   # optional admin/control listener
 logging:  {...}   # startup log level and optional sampled access logs
 token:    {...}   # global token limits and algorithm allowlist
-headers:  {...}   # allowlist file, identity headers, response headers
+headers:  {...}   # inline allowlist, identity headers, response headers
 issuers:  [...]   # trusted token issuers and JWKS endpoints
 routes:   [...]   # path routes, upstreams, policies
 ```
@@ -135,6 +135,10 @@ Unmatched-route requests are logged with `"route":"unmatched"` when sampled. Hea
 | `max_size_bytes` | int | `12288` | Maximum accepted compact token length in bytes (the token string, not including the `Bearer ` prefix). Must be > 0. |
 | `min_rsa_bits` | int | `2048` | Minimum accepted RSA modulus size for `PS256`, `PS384`, and `RS256`. `2048` or greater, or `0` to use the default `2048`; values `1`–`2047` and negatives are rejected. Keys below the floor fail verification with `401 weak_key`. Set `3072` explicitly for stricter issuer keys. |
 | `algorithms` | list of strings | (required) | Global supported-algorithm allowlist. Must be non-empty, contain only supported names, without duplicates. Supported: `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`. |
+| `verified_cache.enabled` | bool | `false` | Opt-in cache of successful verifications: a byte-identical token re-presented within its entry lifetime skips JWKS lookup and signature/claims verification. Route authorization (`allowed_issuers`, `allowed_audiences`, `required_scopes`) still runs per request. **Trade-off:** a cached token stays accepted for up to `ttl` after its key is removed from the JWKS (revocation/rotation lag, on top of normal JWKS refresh lag). Overridden by `GORP_TOKEN_VERIFIED_CACHE_ENABLED`. |
+| `verified_cache.max_entries` | int | `10000` | Hard entry cap (LRU eviction). `0` uses the default; negatives are rejected. Overridden by `GORP_TOKEN_VERIFIED_CACHE_MAX_ENTRIES`. |
+| `verified_cache.max_bytes` | int | `16777216` | Hard cap on total estimated cached-identity bytes (LRU eviction); a single identity estimated larger than the cap is never admitted. `0` uses the default; negatives are rejected. Overridden by `GORP_TOKEN_VERIFIED_CACHE_MAX_BYTES`. |
+| `verified_cache.ttl` | duration | `30s` | Entry lifetime cap. Each entry lives at most `min(ttl, exp + clock_skew − admission_time)` — it can never outlive the token's accepted validity window, and hits do not extend it (no sliding renewal). `0` uses the default; negatives are rejected. Overridden by `GORP_TOKEN_VERIFIED_CACHE_TTL`. |
 
 `algorithms` is an outer bound. Each issuer must also declare its own `algorithms`; the effective set for that issuer is the **intersection** of the two lists. Listing an algorithm for an issuer that is not in `token.algorithms` fails validation.
 
@@ -142,17 +146,19 @@ Unmatched-route requests are logged with `"route":"unmatched"` when sampled. Hea
 
 Token size guidance: typical RSA/ECDSA/EdDSA compact tokens are well under 2 KB; ML-DSA-87 signatures are ~4.6 KB raw (~6.2 KB base64url), so leave headroom above 12288 if you use larger claim sets. Requests exceeding `max_size_bytes` fail with `reason: token_too_large`.
 
+Verified-token cache notes (when `verified_cache.enabled` is true): keys are SHA-256 of the compact token scoped by issuer and a verification-policy fingerprint — raw tokens, token hashes, subjects, and identities never appear in logs, metrics labels, or `/admin/status` (hit/miss/eviction counters and entry/byte gauges only: `gorp_verified_token_cache_*`). Only successful verifications are admitted; invalid, expired, or weak-key tokens always pay full verification and are never cached. A hit is served only while the issuer's keys are usable — within `max_key_age` when configured — so the cache cannot extend trust beyond the existing fail-closed staleness bound, and a hot reload builds a fresh verifier with an empty cache. The cache helps only token-reusing workloads (one-shot and invalid tokens gain nothing); see [Verified-token cache evaluation](verified-token-cache-evaluation.md) and [What's coming in v0.2](roadmap.md#verified-token-cache-opt-in-default-off).
+
 ---
 
 ## `headers`
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `allowlist_file` | string | `""` (allowlist disabled / pass-through) | Path to YAML/JSON inbound header allowlist. Relative to the config file directory. If set, only listed client headers pass upstream. When empty, global pass-through mode is active and Gorp logs a startup/reload warning recommending an allowlist for production. |
+| `allowlist` | list of strings | absent (allowlist disabled / pass-through) | Inline global inbound header allowlist. If present, only listed client headers pass upstream; `allowlist: []` drops all client headers. When absent, global pass-through mode is active and Gorp logs a startup/reload warning recommending an allowlist for production. |
 | `identity` | object | defaults below | Names of injected identity headers and optional extra claim mappings. |
 | `response_headers` | object | empty | Response header strip/set hygiene applied by the proxy handler. |
 
-When `headers.allowlist_file` is not configured (and `GORP_HEADERS_ALLOWLIST_FILE` is unset), non-reserved client headers pass through upstream and Gorp emits one `WARN` log per successful state build (`"headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"`). Forwarding does not change; configure an allowlist for production. A future major release is planned to require either `headers.allowlist_file` or an explicit permissive opt-in (e.g. `headers.mode: passthrough`); see [Headers](headers.md#default-behavior-no-allowlist-configured).
+When `headers.allowlist` is absent, non-reserved client headers pass through upstream and Gorp emits one `WARN` log per successful state build (`"headers.allowlist not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"`). Forwarding does not change; configure an allowlist for production. A future major release is planned to require either `headers.allowlist` or an explicit permissive opt-in (e.g. `headers.mode: passthrough`); see [Headers](headers.md#default-behavior-no-allowlist-configured).
 
 ### `headers.identity`
 
@@ -180,32 +186,19 @@ All seven identity header names must be non-empty valid HTTP header names, must 
 
 Order: strip → set → request ID header. Applies to proxied upstream responses and to error responses produced by the proxy handler (`401`, `403`, `404`, `413`, `414`, `502`, `503`, `504`). It does **not** apply to the separate health/metrics/admin handlers. Avoid setting framing headers (`Content-Length`, `Transfer-Encoding`, `Connection` is rejected, etc.); setting `Content-Type` or body-length-related headers can conflict with response bodies.
 
-### `headers.allowlist_file`
+### `headers.allowlist`
 
-YAML list:
-
-```yaml
-- Accept
-- Content-Type
-- X-Request-Id
-```
-
-YAML object:
+Inline list in the main config file:
 
 ```yaml
-allowed_headers:
-  - Accept
-  - Content-Type
-  - X-Request-Id
+headers:
+  allowlist:
+    - Accept
+    - Content-Type
+    - X-Request-Id
 ```
 
-JSON:
-
-```json
-{"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
-```
-
-Rules: the file must contain exactly one YAML/JSON document (trailing documents after `---` are rejected); entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected, including underscore/case variants that normalize to them (for example `X_Gorp_Subject`). An explicit empty list (`[]` or `allowed_headers: []`) is valid and drops all client headers (Gorp still injects identity headers). A zero-byte file is invalid; write `[]` to mean empty. See [Headers](headers.md) for behavior.
+Rules: entries must be valid HTTP header names; names are canonicalized and deduplicated; `Authorization`, `Proxy-Authorization`, hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`), and any `X-Gorp-*` name are rejected, including underscore/case variants that normalize to them (for example `X_Gorp_Subject`). Omitting `allowlist` enables pass-through mode. An explicit empty list (`allowlist: []`) is valid and drops all client headers (Gorp still injects identity headers). See [Headers](headers.md) for behavior.
 
 ---
 
@@ -319,7 +312,7 @@ Any violation fails `--check-config` and startup:
 - **Server:** non-empty listener; non-negative limits/durations; `shutdown_timeout > 0`, `read_header_timeout > 0`; request ID header rules.
 - **Admin:** listener must parse as `host:port`; `pprof_enabled` requires a non-empty listener.
 - **Logging:** `level` is `debug`, `info`, `warn`, or `error`; sample rate in `[0,1]`.
-- **Token:** `max_size_bytes > 0`, `min_rsa_bits` is `0` or ≥ 2048, `clock_skew >= 0`, algorithm list non-empty/unique/supported.
+- **Token:** `max_size_bytes > 0`, `min_rsa_bits` is `0` or ≥ 2048, `clock_skew >= 0`, algorithm list non-empty/unique/supported, `verified_cache.max_entries` / `max_bytes` / `ttl` non-negative (`0` = default).
 - **Issuers:** at least one; unique non-empty `issuer`; absolute http(s) `jwks_url`; non-empty unique audiences; algorithms non-empty, unique, supported, subset of `token.algorithms`; non-negative refresh fields.
 - **Headers:** identity header names non-empty/valid/non-reserved/unique; extra claim header names valid/non-reserved/non-colliding and claim names non-empty without whitespace; identity/extra-claim/`server.request_id_header` names must be pairwise non-colliding and non-reserved after case/dash/underscore normalization; response strip names valid; response set names valid non-hop-by-hop with control-free values.
 - **Allowlist files and route `header_allowlist`:** valid header names; no `Authorization`, `Proxy-Authorization`, hop-by-hop, or `X-Gorp-*` (including underscore/case variants after normalization); duplicates collapse.
@@ -335,10 +328,13 @@ Applied after YAML decode and before validation. They are re-read on every reloa
 | `GORP_METRICS_LISTEN` | `metrics.listen` |
 | `GORP_ADMIN_LISTEN` | `admin.listen` |
 | `GORP_LOG_LEVEL` | `logging.level` (`debug`, `info`, `warn`, or `error`) |
-| `GORP_HEADERS_ALLOWLIST_FILE` | `headers.allowlist_file` |
 | `GORP_TOKEN_CLOCK_SKEW` | `token.clock_skew` (Go duration string) |
 | `GORP_TOKEN_MAX_SIZE_BYTES` | `token.max_size_bytes` (positive integer) |
 | `GORP_TOKEN_MIN_RSA_BITS` | `token.min_rsa_bits` (integer, `0` or ≥ 2048) |
+| `GORP_TOKEN_VERIFIED_CACHE_ENABLED` | `token.verified_cache.enabled` (boolean) |
+| `GORP_TOKEN_VERIFIED_CACHE_MAX_ENTRIES` | `token.verified_cache.max_entries` (positive integer) |
+| `GORP_TOKEN_VERIFIED_CACHE_MAX_BYTES` | `token.verified_cache.max_bytes` (positive integer) |
+| `GORP_TOKEN_VERIFIED_CACHE_TTL` | `token.verified_cache.ttl` (positive Go duration string) |
 
 Because validation runs after overrides, `GORP_ADMIN_LISTEN=` (empty) disables the admin listener even if the YAML sets one, and `GORP_ADMIN_LISTEN=127.0.0.1:9091` allows enabling it from the environment.
 
@@ -350,8 +346,7 @@ Reload is triggered by file-watch (about every 2s) or `SIGHUP` on Unix. See [Ope
 |---|---|
 | `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`, `logging.level` | **No** — reload rejected, old config stays active |
 | Everything else in `server` (limits, timeouts, drain delay, request ID header) | Yes |
-| `logging.access_log_sample_rate`, `token`, `headers`, `issuers`, `routes`, allowlist file | Yes |
-| Changing the allowlist file alone | Yes (watcher hashes its content too) |
+| `logging.access_log_sample_rate`, `token`, `headers` (including inline `headers.allowlist`), `issuers`, `routes` | Yes |
 
 A reload requires strict config validation **and** a successful initial JWKS fetch for every configured issuer. If either fails, the previous state remains active and the error is exposed in logs, `gorp_config_reloads_total{result="error"}`, and `/admin/status`.
 
@@ -389,7 +384,7 @@ token:
   algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
 
 headers:
-  allowlist_file: "headers.allowlist.yaml"
+  allowlist: [Accept, Accept-Encoding, Accept-Language, Content-Type, User-Agent, X-Request-Id]
   identity:
     authenticated: "X-Gorp-Authenticated"
     subject: "X-Gorp-Subject"
@@ -449,11 +444,11 @@ All files on the [Example configurations](examples.md) page are validated by `go
 | File | Purpose |
 |---|---|
 | [`minimal.yaml`](examples/minimal.yaml) | Smallest production-shaped config with public health + protected root |
-| [`banking-tiered.yaml`](examples/banking-tiered.yaml) + [`banking-tiered.allowlist.yaml`](examples/banking-tiered.allowlist.yaml) | Tiered bank API routes, scopes, strict headers, payments upstreams |
+| [`banking-tiered.yaml`](examples/banking-tiered.yaml) | Tiered bank API routes, scopes, strict headers, payments upstreams |
 | [`multi-issuer.yaml`](examples/multi-issuer.yaml) | Workforce + partner issuers with route-level issuer/audience restrictions |
 | [`pqc-migration.yaml`](examples/pqc-migration.yaml) | Classical + ML-DSA overlap with per-route algorithm guidance |
-| [`strict-pci.yaml`](examples/strict-pci.yaml) + [`strict-pci.allowlist.yaml`](examples/strict-pci.allowlist.yaml) | Minimal allowlist, custom identity headers, response hygiene |
-| [`high-volume.yaml`](examples/high-volume.yaml) + [`high-volume.allowlist.yaml`](examples/high-volume.allowlist.yaml) | Balanced pools, timeouts, concurrency caps, low-overhead logging |
+| [`strict-pci.yaml`](examples/strict-pci.yaml) | Minimal allowlist, custom identity headers, response hygiene |
+| [`high-volume.yaml`](examples/high-volume.yaml) | Balanced pools, timeouts, concurrency caps, low-overhead logging |
 | [`saas-multi-tenant.yaml`](examples/saas-multi-tenant.yaml) | Tenant/role claims mapped to headers, prefix-isolated upstreams |
 
 The corresponding design notes and operational runbooks are in the [Enterprise recipes](enterprise-recipes.md).

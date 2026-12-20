@@ -29,7 +29,13 @@ data:
       max_size_bytes: 12288
       algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
     headers:
-      allowlist_file: "headers.allowlist.yaml"
+      allowlist:
+        - Accept
+        - Accept-Encoding
+        - Accept-Language
+        - Content-Type
+        - User-Agent
+        - X-Request-Id
       identity:
         authenticated: "X-Gorp-Authenticated"
         subject: "X-Gorp-Subject"
@@ -58,14 +64,6 @@ data:
         auth: true
         required_scopes: [read]
         max_in_flight: 500
-  headers.allowlist.yaml: |
-    allowed_headers:
-      - Accept
-      - Accept-Encoding
-      - Accept-Language
-      - Content-Type
-      - User-Agent
-      - X-Request-Id
 ---
 apiVersion: apps/v1
 kind: Deployment

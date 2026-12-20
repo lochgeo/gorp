@@ -11,7 +11,7 @@ A retail bank exposes account and payment APIs through one customer identity pro
 - Tokens and Authorization headers must never be forwarded; responses must not advertise server/framework details.
 - Operations need CPU-bounded concurrency, clear overload behavior, and fast key-rotation pickup.
 
-Reference configuration: [`examples/banking-tiered.yaml`](../examples/banking-tiered.yaml) and [`examples/banking-tiered.allowlist.yaml`](../examples/banking-tiered.allowlist.yaml).
+Reference configuration: [`examples/banking-tiered.yaml`](../examples/banking-tiered.yaml).
 
 ## Design
 
@@ -27,7 +27,7 @@ Reference configuration: [`examples/banking-tiered.yaml`](../examples/banking-ti
 | Response strip/set security headers | Hide `Server`, `X-Powered-By`, `X-AspNet-Version`; add baseline browser/API security headers |
 | Admin listener on `127.0.0.1:9091` | Status/JWKS introspection stays off the Service network |
 
-The global allowlist file is a sensible browser/API baseline; routes override it where stricter behavior is needed. `/health` explicitly uses `header_allowlist: []` so probes do not bring arbitrary headers into the health service.
+The global inline allowlist is a sensible browser/API baseline; routes override it where stricter behavior is needed. `/health` explicitly uses `header_allowlist: []` so probes do not bring arbitrary headers into the health service.
 
 ## Key configuration excerpts
 
@@ -40,7 +40,7 @@ token:
   algorithms: [PS256, ES256, ML-DSA-65]
 
 headers:
-  allowlist_file: "banking-tiered.allowlist.yaml"
+  allowlist: [Accept, Accept-Encoding, Accept-Language, Content-Type, User-Agent, X-Request-Id, X-Correlation-Id]
   identity:
     extra_claims:
       X-Gorp-Tenant: tenant_id
@@ -88,19 +88,6 @@ routes:
     upstream_cooldown: 10s
     retries: 0
     max_in_flight: 250
-```
-
-`examples/banking-tiered.allowlist.yaml`:
-
-```yaml
-allowed_headers:
-  - Accept
-  - Accept-Encoding
-  - Accept-Language
-  - Content-Type
-  - User-Agent
-  - X-Request-Id
-  - X-Correlation-Id
 ```
 
 ## Token contract

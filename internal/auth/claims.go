@@ -66,6 +66,12 @@ type Identity struct {
 	Algorithm    string
 	KeyID        string
 	ExtraHeaders map[string]string
+
+	// validFrom is the earliest instant (in verifier time, skew-adjusted)
+	// at which nbf/iat checks pass, or the zero time when neither claim is
+	// present. It is only used by the verified-token cache to re-check the
+	// time window on a hit; it is never exposed.
+	validFrom time.Time
 }
 
 // HasScopes reports whether the identity contains every required scope.
@@ -118,6 +124,7 @@ func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudien
 	if now.After(exp.Add(skew)) {
 		return nil, authError(ReasonExpired, "token is expired")
 	}
+	var validFrom time.Time
 	if raw.NotBefore != nil {
 		nbf, ok := numericDate(*raw.NotBefore)
 		if !ok {
@@ -125,6 +132,9 @@ func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudien
 		}
 		if now.Add(skew).Before(nbf) {
 			return nil, authError(ReasonNotYetValid, "token is not yet valid")
+		}
+		if vf := nbf.Add(-skew); vf.After(validFrom) {
+			validFrom = vf
 		}
 	}
 	var issuedAt time.Time
@@ -138,6 +148,9 @@ func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudien
 			return nil, authError(ReasonNotYetValid, "token issued-at is in the future")
 		}
 		issuedAt = iat
+		if vf := iat.Add(-skew); vf.After(validFrom) {
+			validFrom = vf
+		}
 	}
 	if maxLifetime > 0 {
 		if !hasIssuedAt {
@@ -193,6 +206,7 @@ func parseAndValidateClaims(payload []byte, expectedIssuer string, allowedAudien
 		Audiences:   audiences,
 		Scopes:      scopes,
 		TokenExpiry: exp,
+		validFrom:   validFrom,
 	}
 	if len(extraClaims) > 0 {
 		var all map[string]json.RawMessage

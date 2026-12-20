@@ -189,4 +189,8 @@ func TestNilMetricsSafe(t *testing.T) {
 	r.IncRejected("overloaded")
 	r.IncUpstreamError()
 	r.ObserveUpstream(time.Millisecond)
+	m.IncVerifiedCacheHit("issuer")
+	m.IncVerifiedCacheMiss("issuer")
+	m.IncVerifiedCacheEviction("issuer")
+	m.SetVerifiedCacheSize(3, 1024)
 }

@@ -88,20 +88,6 @@ func TestLoadWithFilesSignature(t *testing.T) {
 		t.Fatalf("Load signature = %q, LoadWithFiles signature = %q", loaded.LoadSignature, cfg.LoadSignature)
 	}
 
-	// Allowlist bytes are part of the loaded files/signature.
-	configPath := writeConfigWithAllowlist(t, "allowlist.yaml", "- Accept\n")
-	cfg, files, err = LoadWithFiles(configPath)
-	if err != nil {
-		t.Fatalf("LoadWithFiles allowlist: %v", err)
-	}
-	allowlistPath := filepath.Join(filepath.Dir(configPath), "allowlist.yaml")
-	if len(files) != 2 || files[1].Path != allowlistPath || string(files[1].Data) != "- Accept\n" {
-		t.Fatalf("unexpected files with allowlist: %+v", files)
-	}
-	if cfg.LoadSignature != Signature(files...) {
-		t.Fatalf("allowlist LoadSignature mismatch")
-	}
-
 	// Failed loads still report the config file bytes that were read.
 	badPath := writeTempConfig(t, "not: [valid")
 	if _, files, err := LoadWithFiles(badPath); err == nil || len(files) != 1 || files[0].Path != badPath || files[0].Err != nil {
@@ -249,120 +235,6 @@ func TestLoadRejectsInvalidConfigs(t *testing.T) {
 	}
 }
 
-func writeConfigWithAllowlist(t *testing.T, allowlistName, allowlistContent string) string {
-	t.Helper()
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "gorp.yaml")
-	content := validYAML + "\nheaders:\n  allowlist_file: " + allowlistName + "\n"
-	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	if allowlistContent != "" {
-		if err := os.WriteFile(filepath.Join(dir, allowlistName), []byte(allowlistContent), 0o600); err != nil {
-			t.Fatalf("write allowlist: %v", err)
-		}
-	}
-	return configPath
-}
-
-func TestHeaderAllowlistYAMLSequence(t *testing.T) {
-	path := writeConfigWithAllowlist(t, "allowlist.yaml", "- content-type\n- Accept\n- X-Request-Id\n- x-request-id\n")
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.HeaderAllowlistConfigured {
-		t.Fatal("allowlist should be configured")
-	}
-	want := []string{"Content-Type", "Accept", "X-Request-Id"}
-	if len(cfg.HeaderAllowlist) != len(want) {
-		t.Fatalf("allowlist = %v, want %v", cfg.HeaderAllowlist, want)
-	}
-	for i := range want {
-		if cfg.HeaderAllowlist[i] != want[i] {
-			t.Fatalf("allowlist = %v, want %v", cfg.HeaderAllowlist, want)
-		}
-	}
-}
-
-func TestHeaderAllowlistJSONObject(t *testing.T) {
-	path := writeConfigWithAllowlist(t, "allowlist.json", `{"allowed_headers": ["Accept", "x-custom-header"]}`)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.HeaderAllowlistConfigured || len(cfg.HeaderAllowlist) != 2 {
-		t.Fatalf("allowlist = %v configured=%v", cfg.HeaderAllowlist, cfg.HeaderAllowlistConfigured)
-	}
-	if cfg.HeaderAllowlist[0] != "Accept" || cfg.HeaderAllowlist[1] != "X-Custom-Header" {
-		t.Fatalf("unexpected normalized allowlist: %v", cfg.HeaderAllowlist)
-	}
-}
-
-func TestHeaderAllowlistEmptyList(t *testing.T) {
-	path := writeConfigWithAllowlist(t, "allowlist.yaml", "[]\n")
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.HeaderAllowlistConfigured || len(cfg.HeaderAllowlist) != 0 {
-		t.Fatalf("empty allowlist should be configured with zero entries: %v configured=%v", cfg.HeaderAllowlist, cfg.HeaderAllowlistConfigured)
-	}
-}
-
-func TestHeaderAllowlistEnvOverride(t *testing.T) {
-	dir := t.TempDir()
-	allowlistPath := filepath.Join(dir, "env-allowlist.yaml")
-	if err := os.WriteFile(allowlistPath, []byte("allowed_headers: [Accept, X-Env-Header]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GORP_HEADERS_ALLOWLIST_FILE", allowlistPath)
-	cfg, err := Load(writeTempConfig(t, validYAML))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.HeaderAllowlistConfigured || len(cfg.HeaderAllowlist) != 2 || cfg.HeaderAllowlist[1] != "X-Env-Header" {
-		t.Fatalf("env allowlist not applied: %v configured=%v", cfg.HeaderAllowlist, cfg.HeaderAllowlistConfigured)
-	}
-}
-
-func TestHeaderAllowlistErrors(t *testing.T) {
-	cases := []struct {
-		name    string
-		file    string
-		content string
-		want    string
-	}{
-		{"missing file", "missing.yaml", "", "read allowlist"},
-		{"invalid yaml", "bad.yaml", "[", "parse allowlist"},
-		{"empty file", "empty.yaml", "\n", "is empty"},
-		{"scalar", "scalar.yaml", "Accept\n", "must be a YAML/JSON list"},
-		{"unknown mapping key", "unknown.json", `{"other": ["Accept"]}`, "not found"},
-		{"missing allowed_headers key", "missing-key.yaml", "other: []\n", "not found"},
-		{"invalid header name", "invalid.yaml", "- Bad Header\n", "not a valid HTTP header name"},
-		{"invalid colon", "colon.yaml", "- \"X-Foo: bar\"\n", "not a valid HTTP header name"},
-		{"reserved identity header", "reserved.yaml", "- X-Gorp-Subject\n", "reserved"},
-		{"reserved identity header underscore", "reserved-underscore.yaml", "- X_Gorp_Subject\n", "reserved"},
-		{"reserved identity header lowercase underscore", "reserved-lower.yaml", "- x_gorp_tenant\n", "reserved"},
-		{"proxy authorization underscore", "proxy-auth.yaml", "- Proxy_Authorization\n", "cannot be allowlisted"},
-		{"authorization", "auth.yaml", "- Authorization\n", "cannot be allowlisted"},
-		{"connection", "connection.yaml", "- Connection\n", "cannot be allowlisted"},
-		{"transfer encoding", "te.yaml", "- Transfer-Encoding\n", "cannot be allowlisted"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			path := writeConfigWithAllowlist(t, tc.file, tc.content)
-			_, err := Load(path)
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.want)
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
-			}
-		})
-	}
-}
-
 func TestLoadRejectsTrailingYAMLDocument(t *testing.T) {
 	path := writeTempConfig(t, validYAML+"\n---\nserver:\n  listen: \":9999\"\n")
 	_, err := Load(path)
@@ -374,32 +246,6 @@ func TestLoadRejectsTrailingYAMLDocument(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), filepath.Base(path)) {
 		t.Fatalf("error = %q, want offending file %q", err.Error(), filepath.Base(path))
-	}
-}
-
-func TestHeaderAllowlistRejectsTrailingYAMLDocument(t *testing.T) {
-	cases := []struct {
-		name    string
-		content string
-	}{
-		{"sequence", "- Accept\n---\n- Content-Type\n"},
-		{"mapping", "allowed_headers: [Accept]\n---\nallowed_headers: [Content-Type]\n"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			configPath := writeConfigWithAllowlist(t, "allowlist.yaml", tc.content)
-			allowlistPath := filepath.Join(filepath.Dir(configPath), "allowlist.yaml")
-			_, err := Load(configPath)
-			if err == nil {
-				t.Fatal("expected error for trailing YAML document in allowlist")
-			}
-			if !strings.Contains(err.Error(), "multiple YAML documents") {
-				t.Fatalf("error = %q, want substring %q", err.Error(), "multiple YAML documents")
-			}
-			if !strings.Contains(err.Error(), filepath.Base(allowlistPath)) {
-				t.Fatalf("error = %q, want offending file %q", err.Error(), filepath.Base(allowlistPath))
-			}
-		})
 	}
 }
 
@@ -901,8 +747,7 @@ func TestHeaderUnderscoreNamesWithoutCollisionAllowed(t *testing.T) {
 		t.Fatalf("extra claim underscore header missing: %v", cfg.Headers.Identity.ExtraClaims)
 	}
 
-	allowlistPath := writeConfigWithAllowlist(t, "allowlist.yaml", "- X_Custom_Header\n")
-	cfg, err = Load(allowlistPath)
+	cfg, err = Load(writeTempConfig(t, validYAML+"\nheaders:\n  allowlist:\n    - X_Custom_Header\n"))
 	if err != nil {
 		t.Fatalf("Load allowlist with underscore header name: %v", err)
 	}

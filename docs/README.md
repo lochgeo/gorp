@@ -74,13 +74,13 @@ Gorp deliberately stays small and keeps the request path predictable:
 - **Listeners:** plain HTTP/1.1 (cleartext). Gorp does not terminate TLS; terminate TLS at the ingress, load balancer, or service mesh.
 - **WebSocket upgrades:** HTTP/1.1 `Upgrade` handshakes are tunneled to upstreams through `httputil.ReverseProxy` (covered by a 101 Switching Protocols echo test through the real proxy handler). Passthrough relies on pass-through header mode (the default when no header allowlist is configured); a configured header allowlist strips the hop-by-hop `Connection`/`Upgrade` headers (they cannot be allowlisted), so WebSocket upgrades are not supported with a header allowlist in v0.1.
 - **No HTTP/2, h2c, or gRPC ingress:** listeners serve HTTP/1.1 only. HTTP/2 (including cleartext h2c) and gRPC are not supported in v0.1; TLS/ALPN termination stays at the ingress or service mesh.
-- **W3C Trace Context:** `traceparent` and `tracestate` are forwarded like ordinary client headers in pass-through header mode. In allowlist mode they are stripped unless explicitly listed in `headers.allowlist_file` or a route `header_allowlist`; add both headers to the allowlist if upstreams need them.
+- **W3C Trace Context:** `traceparent` and `tracestate` are forwarded like ordinary client headers in pass-through header mode. In allowlist mode they are stripped unless explicitly listed in `headers.allowlist` or a route `header_allowlist`; add both headers to the allowlist if upstreams need them.
 
 ## Conventions used in these docs
 
 - YAML snippets show field names exactly as accepted by the strict configuration parser.
 - Placeholder hosts use `.example.com`, `.internal`, or `localhost`. Replace them with values valid in your environment; `--check-config` only validates syntax and consistency, not DNS or reachability. Use `--check-config-deep` to also fetch issuer JWKS documents, validate usable keys against the configured policy, and build the runtime state (without binding listeners).
-- Relative `headers.allowlist_file` paths are resolved relative to the **main configuration file's directory**, not the process working directory.
+- All configuration, including `headers.allowlist`, lives in the single main YAML file; there are no include files.
 - Durations use Go duration syntax: `250ms`, `30s`, `5m`, `1h30m`.
 - Example tokens and curl commands assume bash-style shell variables such as `$TOKEN`.
 - The companion repository [`lochgeo/gorp-lab`](https://github.com/lochgeo/gorp-lab) (not part of this repository) provides a local JWKS server, resource echo server, token generator, load generator, and one-command e2e/benchmark workflow for trying the examples hands-on:

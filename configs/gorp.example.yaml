@@ -42,7 +42,13 @@ token:
     - EdDSA
 
 headers:
-  allowlist_file: "headers.allowlist.example.yaml"
+  allowlist:
+    - Accept
+    - Accept-Encoding
+    - Accept-Language
+    - Content-Type
+    - User-Agent
+    - X-Request-Id
   identity:
     authenticated: "X-Gorp-Authenticated"
     subject: "X-Gorp-Subject"

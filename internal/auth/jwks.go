@@ -384,6 +384,17 @@ func (c *IssuerJWKS) Ready() bool {
 	return c.usableLocked(c.opts.Now())
 }
 
+// Usable reports whether this issuer's cached keys may currently be used:
+// loaded, and (when max_key_age is configured) the last successful refresh
+// is within max_key_age, judged on this cache's own clock — the same check
+// Lookup applies. Used to gate verified-token cache hits so the cache
+// cannot extend trust beyond the existing fail-closed staleness bound.
+func (c *IssuerJWKS) Usable() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.usableLocked(c.opts.Now())
+}
+
 // usableLocked reports whether cached keys may be used at now. A configured
 // maxKeyAge fails closed once the last successful refresh is too old.
 func (c *IssuerJWKS) usableLocked(now time.Time) bool {
@@ -782,6 +793,20 @@ func (m *JWKSManager) Lookup(ctx context.Context, issuer, kid string) (PreparedK
 		return PreparedKey{}, ErrUnknownKey
 	}
 	return cache.Lookup(ctx, kid)
+}
+
+// Usable reports whether the issuer's cached keys may currently be used
+// (loaded and, when configured, within max_key_age on the manager's clock).
+// Unknown issuers and a nil manager are not usable.
+func (m *JWKSManager) Usable(issuer string) bool {
+	if m == nil {
+		return false
+	}
+	cache, ok := m.caches[issuer]
+	if !ok {
+		return false
+	}
+	return cache.Usable()
 }
 
 // Ready reports whether every configured issuer has a loaded JWKS.
