@@ -2,7 +2,7 @@
 
 `vectors.json` contains compact-JWS tokens and a public JWKS generated entirely
 by the independent JavaScript [`jose`](https://github.com/panva/jose) stack
-(not go-jose, which Gorp uses to verify). It covers every supported algorithm:
+(not go-jose; Gorp verifies with stdlib crypto and uses go-jose only to parse JWKS documents). It covers every supported algorithm:
 `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`,
 `ML-DSA-87`, and `EdDSA`.
 

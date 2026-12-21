@@ -180,13 +180,16 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	if len(header.Critical) > 0 || len(header.B64) > 0 {
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "unsupported crit/b64 header extension")
 	}
-	// Reject non-canonical base64url header/payload segments (characters
-	// outside the URL alphabet, or non-zero trailing bits in the final
-	// character). Verification below signs over the exact received
-	// segments, so a malleated segment would fail signature checks
-	// regardless; this keeps the rejection reason stable as
-	// invalid_token instead of bad_signature.
-	if !canonicalBase64URLSegment(token[:dot1]) || !canonicalBase64URLSegment(token[dot1+1:dot2]) {
+	// Reject non-canonical base64url segments (characters outside the URL
+	// alphabet, or non-zero trailing bits in the final character). For
+	// header/payload this keeps the rejection reason stable as
+	// invalid_token instead of bad_signature (verification signs over the
+	// exact received segments). The signature segment is included even
+	// though its bytes are not part of the signing input: the decoder
+	// tolerates newlines and ignores trailing bits there, so without this
+	// check one valid token could be re-encoded into unbounded distinct
+	// strings that each verify and each take a new verified-cache key.
+	if !canonicalBase64URLSegment(token[:dot1]) || !canonicalBase64URLSegment(token[dot1+1:dot2]) || !canonicalBase64URLSegment(token[dot2+1:]) {
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token segments are not canonically encoded")
 	}
 
@@ -310,9 +313,11 @@ func canonicalBase64URLSegment(seg string) bool {
 	}
 }
 
+// RFC 7518 requires the PSS salt length to equal the hash length;
+// enforce it instead of accepting any salt length.
 var (
-	pssOptionsSHA256 = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA256}
-	pssOptionsSHA384 = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA384}
+	pssOptionsSHA256 = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}
+	pssOptionsSHA384 = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA384}
 )
 
 // verifySignature checks signature over the exact received signing input
