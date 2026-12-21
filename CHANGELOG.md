@@ -14,6 +14,7 @@ with pre-1.0 (`0.x`) semantics: minor releases may include breaking changes.
 
 ### Changed
 
+- Token signature verification now uses Go stdlib crypto directly over the received signing input instead of go-jose's `ParseSigned`/`Verify` round-trip (go-jose remains for JWKS document parsing); PSS salt length must equal the hash length per RFC 7518, and non-canonical base64url encodings of any token segment (including the signature) are rejected. This reverses the v0.1.0 decision to remove the hand-rolled verifier, based on measured reductions of roughly 70% in bytes and allocations per verification; all rejection reasons are preserved.
 - **Breaking:** the global header allowlist is now inline in the main config file as `headers.allowlist` (a list of header names; `[]` drops all client headers, omitting it keeps pass-through mode). The separate `headers.allowlist_file` file, the `GORP_HEADERS_ALLOWLIST_FILE` environment override, and the YAML/JSON `allowed_headers` file formats are removed; `--check-config` rejects the old field as unknown. All shipped examples and the Kubernetes manifest now use the single-file form. There are no other configuration files.
 
 ## [v0.1.0] - 2026-12-19

@@ -1,0 +1,132 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/lochgeo/gorp/internal/auth
+cpu: Apple M4
+BenchmarkVerify/PS256-4       	   53274	     22728 ns/op	    2838 B/op	      35 allocs/op
+BenchmarkVerify/PS256-4       	   53026	     22799 ns/op	    2838 B/op	      35 allocs/op
+BenchmarkVerify/PS256-4       	   52573	     22785 ns/op	    2837 B/op	      35 allocs/op
+BenchmarkVerify/PS256-4       	   52567	     22939 ns/op	    2838 B/op	      35 allocs/op
+BenchmarkVerify/PS256-4       	   52326	     22951 ns/op	    2838 B/op	      35 allocs/op
+BenchmarkVerify/PS256-4       	   52510	     22897 ns/op	    2838 B/op	      35 allocs/op
+BenchmarkVerify/PS384-4       	   51411	     23264 ns/op	    2983 B/op	      35 allocs/op
+BenchmarkVerify/PS384-4       	   51181	     23340 ns/op	    2980 B/op	      35 allocs/op
+BenchmarkVerify/PS384-4       	   51507	     23318 ns/op	    2982 B/op	      35 allocs/op
+BenchmarkVerify/PS384-4       	   51134	     23393 ns/op	    2981 B/op	      35 allocs/op
+BenchmarkVerify/PS384-4       	   51333	     23439 ns/op	    2981 B/op	      35 allocs/op
+BenchmarkVerify/PS384-4       	   51069	     23420 ns/op	    2981 B/op	      35 allocs/op
+BenchmarkVerify/RS256-4       	   53026	     22680 ns/op	    2854 B/op	      30 allocs/op
+BenchmarkVerify/RS256-4       	   52731	     22623 ns/op	    2853 B/op	      30 allocs/op
+BenchmarkVerify/RS256-4       	   52702	     22749 ns/op	    2854 B/op	      30 allocs/op
+BenchmarkVerify/RS256-4       	   53058	     22707 ns/op	    2853 B/op	      30 allocs/op
+BenchmarkVerify/RS256-4       	   52940	     22796 ns/op	    2853 B/op	      30 allocs/op
+BenchmarkVerify/RS256-4       	   52945	     22754 ns/op	    2853 B/op	      30 allocs/op
+BenchmarkVerify/ES256-4       	   33338	     35933 ns/op	    2468 B/op	      41 allocs/op
+BenchmarkVerify/ES256-4       	   33304	     36014 ns/op	    2469 B/op	      41 allocs/op
+BenchmarkVerify/ES256-4       	   33042	     36095 ns/op	    2469 B/op	      41 allocs/op
+BenchmarkVerify/ES256-4       	   33271	     36111 ns/op	    2469 B/op	      41 allocs/op
+BenchmarkVerify/ES256-4       	   33462	     36134 ns/op	    2468 B/op	      41 allocs/op
+BenchmarkVerify/ES256-4       	   33304	     36163 ns/op	    2468 B/op	      41 allocs/op
+BenchmarkVerify/ES384-4       	    3834	    321320 ns/op	    2879 B/op	      49 allocs/op
+BenchmarkVerify/ES384-4       	    3759	    321154 ns/op	    2876 B/op	      49 allocs/op
+BenchmarkVerify/ES384-4       	    3723	    319937 ns/op	    2875 B/op	      49 allocs/op
+BenchmarkVerify/ES384-4       	    3793	    321356 ns/op	    2875 B/op	      49 allocs/op
+BenchmarkVerify/ES384-4       	    3674	    320066 ns/op	    2876 B/op	      49 allocs/op
+BenchmarkVerify/ES384-4       	    3776	    320428 ns/op	    2876 B/op	      49 allocs/op
+BenchmarkVerify/ML-DSA-44-4   	   22707	     52630 ns/op	    3928 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-44-4   	   22830	     52392 ns/op	    3928 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-44-4   	   22800	     52447 ns/op	    3927 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-44-4   	   22778	     52712 ns/op	    3928 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-44-4   	   22749	     52665 ns/op	    3925 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-44-4   	   22774	     52710 ns/op	    3928 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-65-4   	   14688	     81525 ns/op	    4696 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-65-4   	   14730	     81490 ns/op	    4695 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-65-4   	   14655	     81771 ns/op	    4695 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-65-4   	   14690	     81556 ns/op	    4697 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-65-4   	   14690	     81713 ns/op	    4695 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-65-4   	   14710	     81631 ns/op	    4696 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-87-4   	    9278	    129953 ns/op	    6104 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-87-4   	    9230	    130344 ns/op	    6105 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-87-4   	    9274	    130172 ns/op	    6105 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-87-4   	    9134	    130170 ns/op	    6103 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-87-4   	    9435	    130477 ns/op	    6102 B/op	      21 allocs/op
+BenchmarkVerify/ML-DSA-87-4   	    9043	    130182 ns/op	    6105 B/op	      21 allocs/op
+BenchmarkVerify/EdDSA-4       	   42100	     28212 ns/op	    1282 B/op	      21 allocs/op
+BenchmarkVerify/EdDSA-4       	   41408	     28883 ns/op	    1282 B/op	      21 allocs/op
+BenchmarkVerify/EdDSA-4       	   42118	     28224 ns/op	    1282 B/op	      21 allocs/op
+BenchmarkVerify/EdDSA-4       	   42264	     28404 ns/op	    1282 B/op	      21 allocs/op
+BenchmarkVerify/EdDSA-4       	   42435	     28416 ns/op	    1282 B/op	      21 allocs/op
+BenchmarkVerify/EdDSA-4       	   42366	     28277 ns/op	    1283 B/op	      21 allocs/op
+BenchmarkVerifyCached-4       	  875017	      1371 ns/op	     945 B/op	       8 allocs/op
+BenchmarkVerifyCached-4       	  882111	      1374 ns/op	     945 B/op	       8 allocs/op
+BenchmarkVerifyCached-4       	  857389	      1371 ns/op	     945 B/op	       8 allocs/op
+BenchmarkVerifyCached-4       	  868309	      1370 ns/op	     945 B/op	       8 allocs/op
+BenchmarkVerifyCached-4       	  877534	      1371 ns/op	     945 B/op	       8 allocs/op
+BenchmarkVerifyCached-4       	  884425	      1375 ns/op	     945 B/op	       8 allocs/op
+BenchmarkVerifyCacheFlood-4   	   32029	     37669 ns/op	    3298 B/op	      48 allocs/op
+BenchmarkVerifyCacheFlood-4   	   32077	     37345 ns/op	    3299 B/op	      48 allocs/op
+BenchmarkVerifyCacheFlood-4   	   32068	     37379 ns/op	    3296 B/op	      48 allocs/op
+BenchmarkVerifyCacheFlood-4   	   31908	     37395 ns/op	    3297 B/op	      48 allocs/op
+BenchmarkVerifyCacheFlood-4   	   31954	     37424 ns/op	    3298 B/op	      48 allocs/op
+BenchmarkVerifyCacheFlood-4   	   32053	     37527 ns/op	    3297 B/op	      48 allocs/op
+PASS
+ok  	github.com/lochgeo/gorp/internal/auth	99.098s
+goos: darwin
+goarch: arm64
+pkg: github.com/lochgeo/gorp/internal/proxy
+cpu: Apple M4
+BenchmarkIPRateLimiter/ParallelDistinctIPs-4         	11253190	       113.4 ns/op	      67 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/ParallelDistinctIPs-4         	12188824	       114.4 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/ParallelDistinctIPs-4         	12307560	       114.2 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/ParallelDistinctIPs-4         	12200323	       114.2 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/ParallelDistinctIPs-4         	12103713	       113.8 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/ParallelDistinctIPs-4         	12004021	       113.9 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/AtCapacityNewIP-4             	12264879	       115.2 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/AtCapacityNewIP-4             	12158680	       114.9 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/AtCapacityNewIP-4             	11905790	       114.3 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/AtCapacityNewIP-4             	11708354	       115.3 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/AtCapacityNewIP-4             	12038930	       115.2 ns/op	      66 B/op	       1 allocs/op
+BenchmarkIPRateLimiter/AtCapacityNewIP-4             	12444942	       114.4 ns/op	      66 B/op	       1 allocs/op
+BenchmarkServeHTTP/NoAuthFastPath-4                  	   38223	     30550 ns/op	   12366 B/op	      90 allocs/op
+BenchmarkServeHTTP/NoAuthFastPath-4                  	   39640	     30570 ns/op	   12369 B/op	      90 allocs/op
+BenchmarkServeHTTP/NoAuthFastPath-4                  	   39500	     30591 ns/op	   12370 B/op	      90 allocs/op
+BenchmarkServeHTTP/NoAuthFastPath-4                  	   39368	     30502 ns/op	   12384 B/op	      90 allocs/op
+BenchmarkServeHTTP/NoAuthFastPath-4                  	   39484	     30585 ns/op	   12378 B/op	      90 allocs/op
+BenchmarkServeHTTP/NoAuthFastPath-4                  	   39406	     30548 ns/op	   12383 B/op	      90 allocs/op
+BenchmarkServeHTTP/AuthenticatedES256-4              	   14997	     79955 ns/op	   16392 B/op	     155 allocs/op
+BenchmarkServeHTTP/AuthenticatedES256-4              	   14979	     80098 ns/op	   16415 B/op	     155 allocs/op
+BenchmarkServeHTTP/AuthenticatedES256-4              	   14990	     80120 ns/op	   16421 B/op	     155 allocs/op
+BenchmarkServeHTTP/AuthenticatedES256-4              	   14986	     80136 ns/op	   16397 B/op	     155 allocs/op
+BenchmarkServeHTTP/AuthenticatedES256-4              	   15085	     80148 ns/op	   16388 B/op	     155 allocs/op
+BenchmarkServeHTTP/AuthenticatedES256-4              	   14974	     79837 ns/op	   16387 B/op	     155 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOffManyHeaders-4   	   25564	     46913 ns/op	   22694 B/op	     227 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOffManyHeaders-4   	   25558	     47111 ns/op	   22671 B/op	     227 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOffManyHeaders-4   	   25524	     47247 ns/op	   22645 B/op	     227 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOffManyHeaders-4   	   25567	     46891 ns/op	   22675 B/op	     227 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOffManyHeaders-4   	   25438	     47197 ns/op	   22645 B/op	     227 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOffManyHeaders-4   	   25543	     47072 ns/op	   22678 B/op	     227 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOnManyHeaders-4    	   27445	     44083 ns/op	   19232 B/op	     195 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOnManyHeaders-4    	   27498	     43698 ns/op	   19255 B/op	     195 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOnManyHeaders-4    	   27440	     43598 ns/op	   19264 B/op	     195 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOnManyHeaders-4    	   27547	     43616 ns/op	   19238 B/op	     195 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOnManyHeaders-4    	   27565	     43653 ns/op	   19257 B/op	     195 allocs/op
+BenchmarkServeHTTP/HeaderAllowlistOnManyHeaders-4    	   27598	     43622 ns/op	   19243 B/op	     195 allocs/op
+BenchmarkServeHTTP/MultiUpstreamRetry-4              	   38971	     30792 ns/op	   12857 B/op	      92 allocs/op
+BenchmarkServeHTTP/MultiUpstreamRetry-4              	   38868	     30694 ns/op	   12844 B/op	      92 allocs/op
+BenchmarkServeHTTP/MultiUpstreamRetry-4              	   39056	     30735 ns/op	   12856 B/op	      92 allocs/op
+BenchmarkServeHTTP/MultiUpstreamRetry-4              	   39030	     30749 ns/op	   12834 B/op	      92 allocs/op
+BenchmarkServeHTTP/MultiUpstreamRetry-4              	   39034	     30688 ns/op	   12840 B/op	      92 allocs/op
+BenchmarkServeHTTP/MultiUpstreamRetry-4              	   39200	     30759 ns/op	   12843 B/op	      92 allocs/op
+BenchmarkServeHTTP/BodyCopyingResponse-4             	   19293	     61585 ns/op	  112598 B/op	     130 allocs/op
+BenchmarkServeHTTP/BodyCopyingResponse-4             	   19504	     61501 ns/op	  112709 B/op	     130 allocs/op
+BenchmarkServeHTTP/BodyCopyingResponse-4             	   19518	     61764 ns/op	  112739 B/op	     130 allocs/op
+BenchmarkServeHTTP/BodyCopyingResponse-4             	   19443	     61951 ns/op	  112685 B/op	     130 allocs/op
+BenchmarkServeHTTP/BodyCopyingResponse-4             	   19533	     61498 ns/op	  112682 B/op	     130 allocs/op
+BenchmarkServeHTTP/BodyCopyingResponse-4             	   19549	     61003 ns/op	  112656 B/op	     130 allocs/op
+BenchmarkMatchManyRoutes-4                           	58394515	        20.66 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMatchManyRoutes-4                           	60429170	        20.50 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMatchManyRoutes-4                           	58348965	        19.09 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMatchManyRoutes-4                           	58110324	        20.14 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMatchManyRoutes-4                           	60048038	        18.86 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMatchManyRoutes-4                           	57917738	        18.74 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/lochgeo/gorp/internal/proxy	86.670s

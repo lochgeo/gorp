@@ -85,11 +85,11 @@ The limiter is owned by `App` and shared across handler generations: buckets sur
 2. **Shape check:** exactly three dot-separated parts. Base64url-decode the protected header and payload; JSON-decode `alg`/`kid` and `iss`. Bad shape/JSON → `invalid_token`.
 3. **Issuer lookup (unverified `iss`):** select the policy by exact issuer string. Missing/unknown → `unknown_issuer`.
 4. **Algorithm policy:** `alg` must be in that issuer's effective list, else `unsupported_alg`.
-5. **JWS parse:** `jose.ParseSigned` with the issuer's allowed algorithm list; must contain exactly one signature. `kid` must be non-empty. Unsupported `crit`/malformed JWS → `invalid_token`.
+5. **Header extensions & canonical encoding:** any `crit`/`b64` member → `invalid_token`. Header/payload segments must be canonical base64url (URL alphabet only, zero trailing bits). `kid` must be non-empty; the signature segment must base64url-decode. Malformed JWS → `invalid_token`.
 6. **Key lookup:** `JWKSManager.Lookup(ctx, issuer, kid)`. A miss triggers one conditional refresh if the cooldown (10s default) has elapsed; still missing → `unknown_kid`.
 7. **Key policy:** if the JWK has `alg`, it must equal the token `alg` (`key_algorithm_mismatch`). If the JWK has `use`, it must be empty or `sig`, else `invalid_token`.
 8. **Prepared key validation:** each JWK was validated during JWKS refresh; the verifier reads the precomputed result for `(kid, alg)` and maps failures to `weak_key` or `invalid_token` (type/curve/params mismatch).
-9. **Signature verification:** `jws.Verify` on the prepared public key; failure → `bad_signature`.
+9. **Signature verification:** stdlib crypto (`rsa.VerifyPKCS1v15`/`VerifyPSS`, `ecdsa.Verify` over the raw R‖S signature, `ed25519.Verify`, `mldsa.Verify`) on the prepared public key over the exact received signing input `header.payload`; failure → `bad_signature`. Token verification no longer round-trips through go-jose (`ParseSigned`/`Verify`), which re-parsed and re-encoded every token; go-jose is still used to parse JWKS documents.
 10. **Claims validation:** decode the verified payload, check issuer, subject, expiry, not-before, issued-at, audience, scope, client ID, and configured extra claims. Failures map to `expired`, `not_yet_valid`, `wrong_audience`, `wrong_issuer`, or `invalid_claims`.
 11. Return `auth.Identity` containing the validated fields, algorithm, key ID, and any configured extra header values.
 

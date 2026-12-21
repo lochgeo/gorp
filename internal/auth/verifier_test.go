@@ -604,6 +604,69 @@ func TestVerifyRejectsNonCanonicalSegmentEncoding(t *testing.T) {
 	t.Fatal("neither header nor payload segment allowed trailing-bits mutation")
 }
 
+func TestVerifyRejectsNonCanonicalSignatureSegment(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	token := signToken(t, h.keys["ES256"], baseClaims(h.issuer()))
+	if _, err := h.verifier.Verify(context.Background(), token); err != nil {
+		t.Fatalf("valid token rejected: %v", err)
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token has %d parts, want 3", len(parts))
+	}
+	sig := parts[2]
+	// ES256 signatures are 64 bytes -> 86 raw-base64url chars (%4==2), so
+	// the final character carries 4 unused trailing bits.
+	if len(sig)%4 != 2 {
+		t.Fatalf("signature segment length %d, want %%4==2 for trailing-bits mutation", len(sig))
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	idx := strings.IndexByte(alphabet, sig[len(sig)-1])
+	if idx < 0 {
+		t.Fatal("last signature character not in base64url alphabet")
+	}
+	mutatedSig := sig[:len(sig)-1] + string(alphabet[idx^1])
+	orig, err1 := base64.RawURLEncoding.DecodeString(sig)
+	mut, err2 := base64.RawURLEncoding.DecodeString(mutatedSig)
+	if err1 != nil || err2 != nil || string(orig) != string(mut) {
+		t.Fatal("trailing-bits mutation did not decode to identical signature bytes")
+	}
+	cases := map[string]string{
+		"trailing bits flip": parts[0] + "." + parts[1] + "." + mutatedSig,
+		"embedded newline":   parts[0] + "." + parts[1] + "." + sig[:4] + "\n" + sig[4:],
+	}
+	for name, mutated := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := h.verifier.Verify(context.Background(), mutated)
+			requireAuthError(t, err, ReasonInvalidToken)
+		})
+	}
+}
+
+func TestCanonicalBase64URLSegment(t *testing.T) {
+	cases := []struct {
+		seg  string
+		want bool
+	}{
+		{"", true},
+		{"QQ", true},      // "A", len%4==2, trailing bits zero
+		{"QUE", true},     // "AA", len%4==3, trailing bits zero
+		{"QUFB", true},    // "AAA", len%4==0
+		{"QR", false},     // len%4==2, non-zero trailing bits
+		{"QUF", false},    // len%4==3, non-zero trailing bits
+		{"QUFBQQ", true},  // len%4==2 canonical
+		{"QUFBQR", false}, // len%4==2 non-canonical
+		{"QU\nFB", false}, // newline tolerated by the decoder, rejected here
+		{"QUFB=", false},  // padding is not raw base64url
+		{"QUFB+", false},  // standard-alphabet char
+	}
+	for _, tc := range cases {
+		if got := canonicalBase64URLSegment(tc.seg); got != tc.want {
+			t.Errorf("canonicalBase64URLSegment(%q) = %v, want %v", tc.seg, got, tc.want)
+		}
+	}
+}
+
 // verifierIssuer extracts the configured issuer from a verifier's JWKS manager.
 func verifierIssuer(v *Verifier) string {
 	if v.jwks != nil && len(v.jwks.order) > 0 {

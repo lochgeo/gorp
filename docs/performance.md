@@ -20,7 +20,7 @@ The measurements on this page were taken on:
 - Windows development laptop, AMD Ryzen 5 4600H (6 cores / 12 logical processors), Go 1.27.5
 - `gorp` proxy + [`gorp-lab`](https://github.com/lochgeo/gorp-lab) resource server + `gorp-lab` load generator on the same machine over loopback
 - Plain HTTP (no TLS), synthetic small claims, pre-generated token pools (tokens are **not** signed per request)
-- Gorp at v0.1.0 (December 2026): go-jose based verifier, sharded per-IP rate limiter, deep `--check-config` — tables below were refreshed with runs against this code
+- Gorp at v0.1.0 (December 2026): go-jose based verifier, sharded per-IP rate limiter, deep `--check-config` — tables below were refreshed with runs against this code. The verifier microbenchmarks therefore predate the direct stdlib verifier (which roughly quarters per-verification bytes/allocations; see the darwin baseline in `benchmarks/`) and will be refreshed on this reference machine in a follow-up.
 
 Because all three processes share CPU, these numbers are conservative relative to a dedicated Gorp pod with remote load generator and upstreams — but they also exclude real network/CNI/TLS costs.
 
@@ -199,6 +199,8 @@ GOMAXPROCS=4 go test -run '^$' -bench . -benchmem -benchtime=1s -count=6 ./inter
 ```
 
 Run the command on the reference laptop described above, or download `current.txt` from a green workflow run on `ubuntu-latest` and commit it as the baseline. Keep `GOMAXPROCS=4`, `-benchtime=1s`, and `-count=6` in sync with the workflow, commit the refreshed file (for example `perf(bench): refresh benchmark baseline`), and explain the reason in the PR description.
+
+Alongside the Windows reference baseline, `benchmarks/baseline-darwin-arm64.txt` holds the same invocation captured on darwin/arm64 (Apple M4) for local comparisons on Apple Silicon — refresh it with the same command, substituting the output path, and keep it in sync when benchmarks or the toolchain change. CI continues to gate against `benchmarks/baseline.txt` only: `sec/op` is not comparable across machines, so compare darwin runs against the darwin baseline (its `B/op` and `allocs/op` columns also remain meaningful against the Windows baseline).
 
 ## Reproducibility notes
 

@@ -26,7 +26,7 @@ Two structural differences matter more than any feature checklist:
 
 Gorp's surface is small in ways an auditor can check rather than take on faith:
 
-- **Three direct Go dependencies** (`go-jose` for JWS, Prometheus client, `yaml.v3` — see `go.mod`), stdlib `net/http` for serving and proxying, and no plugin/extension mechanism that loads third-party code into the process.
+- **Three direct Go dependencies** (`go-jose` for JWKS parsing, Prometheus client, `yaml.v3` — see `go.mod`; token signature verification is direct stdlib crypto), stdlib `net/http` for serving and proxying, and no plugin/extension mechanism that loads third-party code into the process.
 - **One static binary** (`CGO_ENABLED=0`), shipped on a distroless `nonroot` image with no shell or package manager; one YAML config file, strictly validated with unknown fields rejected.
 - **No stateful dependencies:** no database, etcd, Redis, message queue, or control plane; state is config plus in-memory JWKS caches, so replicas are interchangeable and stateless (see [Architecture](architecture.md)).
 - **Predictable failure behaviour:** invalid tokens, untrusted keys, and rejected reloads fail closed — the previous configuration keeps serving rather than a half-applied one (see [Operations](operations.md#hot-reload)).

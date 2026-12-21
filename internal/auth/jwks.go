@@ -292,7 +292,13 @@ func (p *PreparedKey) Validate(alg string) *AuthError {
 	if p.valid == nil {
 		return nil
 	}
-	return p.valid[alg]
+	if err, ok := p.valid[alg]; ok {
+		return err
+	}
+	// prepareKey covers every supported alg (for the JWK's declared alg,
+	// or all of them when the JWK has none), so a missing entry means the
+	// key must not be used for this alg; fail closed rather than open.
+	return authError(ReasonUnsupportedAlg, "key is not usable for this algorithm")
 }
 
 func prepareKey(jwk jose.JSONWebKey, minRSABits int) PreparedKey {
