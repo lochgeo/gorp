@@ -40,7 +40,7 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
 | `listen` | string | `":8080"` | Proxy listener address in Go `host:port` form. Must be non-empty. |
-| `http2_enabled` | bool | `false` | When `true`, the proxy listener also serves HTTP/2 prior knowledge (h2c) alongside HTTP/1.1 on the same cleartext port; the metrics and admin listeners stay HTTP/1.1. TLS still terminates in front of Gorp (HTTP/2 over TLS is not handled by Gorp itself). Startup-only: hot reload cannot change this. Environment override: `GORP_SERVER_HTTP2_ENABLED`. |
+| `http2_enabled` | bool | `false` | When `true`, the proxy listener also serves HTTP/2 prior knowledge (h2c) alongside HTTP/1.1 on the same cleartext port; the metrics and admin listeners stay HTTP/1.1. TLS still terminates in front of Gorp (HTTP/2 over TLS is not handled by Gorp itself). Startup-only: hot reload cannot change this. Environment override: `GORP_SERVER_HTTP2_ENABLED`. Each concurrent stream (up to 100 per connection) can carry up to `max_header_bytes` of headers, so size that limit with per-connection memory in mind. Over HTTP/2, `idle_timeout` — or `read_timeout` when `idle_timeout` is `0` — bounds idle connections, while `read_timeout` and `write_timeout` act as per-stream deadlines; the defaults (`idle_timeout` 120s, read/write disabled) are safe for streaming. |
 | `max_header_bytes` | int | `1048576` (1 MiB) | Maximum incoming request header size passed to `http.Server.MaxHeaderBytes` on the proxy listener. `0` leaves Go's default behavior. Must be ≥ 0. |
 | `max_request_body_bytes` | int64 | `10485760` (10 MiB) | Maximum request body forwarded. `0` = unlimited. Larger `Content-Length` gets immediate `413`; chunked/unknown-length bodies are limited while reading (`413`). Must be ≥ 0. |
 | `max_url_length` | int | `8192` | Maximum request-target length (path + query). Exceeding returns `414`. `0` = unlimited. Must be ≥ 0. |
@@ -359,6 +359,7 @@ This template touches most fields. It is also available in the enterprise recipe
 ```yaml
 server:
   listen: ":8080"
+  http2_enabled: false
   max_header_bytes: 1048576
   max_request_body_bytes: 10485760
   max_url_length: 8192

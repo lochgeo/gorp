@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -129,14 +130,22 @@ func waitArrivals(t *testing.T, g *gatedUpstream, n int) {
 	}
 }
 
-func readBody(t *testing.T, resp *http.Response) string {
-	t.Helper()
+func readBodyErr(resp *http.Response) (string, error) {
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
+	return string(body), err
+}
+
+// readBody is for the test goroutine only: t.FailNow must not run on
+// spawned goroutines. Goroutines use readBodyErr and report errors over
+// their result channels instead.
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, err := readBodyErr(resp)
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	return string(body)
+	return body
 }
 
 func TestHTTP2AuthAllowlistIdentityAndPreserveHost(t *testing.T) {
@@ -290,7 +299,11 @@ func TestHTTP2MultiplexedStreamsCancelOne(t *testing.T) {
 				results <- result{idx: idx, err: err}
 				return
 			}
-			body := readBody(t, resp)
+			body, err := readBodyErr(resp)
+			if err != nil {
+				results <- result{idx: idx, err: err}
+				return
+			}
 			results <- result{idx: idx, status: resp.StatusCode, proto: resp.Proto, body: body}
 		}(i, ctx)
 	}
@@ -342,8 +355,9 @@ func TestHTTP2RouteMaxInFlightPerStream(t *testing.T) {
 		go func(path string) {
 			resp, err := client.Get(base + path)
 			if err == nil {
-				_ = readBody(t, resp)
-				if resp.StatusCode != http.StatusOK {
+				if _, rerr := readBodyErr(resp); rerr != nil {
+					err = rerr
+				} else if resp.StatusCode != http.StatusOK {
 					err = fmt.Errorf("status = %d, want 200", resp.StatusCode)
 				}
 			}
@@ -486,7 +500,10 @@ func TestHTTP2RequestTrailers(t *testing.T) {
 			doneCh <- done{err: err}
 			return
 		}
-		_ = readBody(t, resp)
+		if _, err := readBodyErr(resp); err != nil {
+			doneCh <- done{err: err}
+			return
+		}
 		doneCh <- done{status: resp.StatusCode}
 	}()
 	go func() {
@@ -680,6 +697,10 @@ func TestHTTP2Limits(t *testing.T) {
 	})
 
 	t.Run("headers too large", func(t *testing.T) {
+		// Drive the server's own 431 path with a raw HTTP/2 connection:
+		// a Go h2 client honors the server's
+		// SETTINGS_MAX_HEADER_LIST_SIZE and refuses to send an oversized
+		// header list, never proving the server rejects it itself.
 		upstream := newEchoUpstream("root")
 		defer upstream.Close()
 		h := newProxyForTest(t, []config.RouteConfig{{
@@ -688,23 +709,115 @@ func TestHTTP2Limits(t *testing.T) {
 		base, _ := startH2CServer(t, h, func(srv *http.Server) {
 			srv.MaxHeaderBytes = 1024
 		})
-		client := h2cClient()
+		host := strings.TrimPrefix(base, "http://")
 
-		req, err := http.NewRequest(http.MethodGet, base+"/", nil)
+		conn, err := net.DialTimeout("tcp", host, 2*time.Second)
 		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("X-Big", strings.Repeat("a", 4096))
-		resp, err := client.Do(req)
-		if err == nil {
-			status := resp.StatusCode
-			_ = readBody(t, resp)
-			if status != http.StatusRequestHeaderFieldsTooLarge {
-				t.Fatalf("oversized headers status = %d, want 431 or client error", status)
+		writeFrame := func(frameType, flags byte, streamID uint32, payload []byte) {
+			hdr := []byte{
+				byte(len(payload) >> 16), byte(len(payload) >> 8), byte(len(payload)),
+				frameType, flags,
+				byte(streamID >> 24), byte(streamID >> 16), byte(streamID >> 8), byte(streamID),
+			}
+			if _, err := conn.Write(hdr); err != nil {
+				t.Fatalf("write frame header: %v", err)
+			}
+			if _, err := conn.Write(payload); err != nil {
+				t.Fatalf("write frame payload: %v", err)
 			}
 		}
+		// HPACK integer with the given prefix width, never Huffman-coded.
+		hpackInt := func(n, prefixBits int) []byte {
+			maxPrefix := (1 << prefixBits) - 1
+			if n < maxPrefix {
+				return []byte{byte(n)}
+			}
+			out := []byte{byte(maxPrefix)}
+			n -= maxPrefix
+			for n >= 128 {
+				out = append(out, byte(n%128+128))
+				n /= 128
+			}
+			return append(out, byte(n))
+		}
+		hpackLiteral := func(name, value string) []byte {
+			// Literal without indexing, new name: 0x00 (name index 0),
+			// then name and value as HPACK strings (7-bit-prefix
+			// lengths, never Huffman-coded).
+			out := []byte{0x00}
+			out = append(out, hpackInt(len(name), 7)...)
+			out = append(out, name...)
+			out = append(out, hpackInt(len(value), 7)...)
+			return append(out, value...)
+		}
+
+		if _, err := io.WriteString(conn, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		writeFrame(0x04, 0x00, 0, nil) // SETTINGS, empty
+		// Many medium headers whose cumulative decoded size crosses the
+		// server's header-list budget (MaxHeaderBytes=1024, adjusted to
+		// 1344): a single oversized value would instead trip the HPACK
+		// max-string-length limit and kill the connection. The crossing
+		// field lands in the final fragment, which is what makes the
+		// server truncate the list and answer 431 rather than closing
+		// the connection; fragments stay small for the server's
+		// per-fragment size guard.
+		var first, rest bytes.Buffer
+		first.WriteByte(0x82) // :method: GET (indexed field 2)
+		first.WriteByte(0x86) // :scheme: http (indexed field 6)
+		first.WriteByte(0x84) // :path: / (indexed field 4)
+		first.Write(hpackLiteral(":authority", host))
+		for i := 0; i < 12; i++ {
+			lit := hpackLiteral(fmt.Sprintf("x-big-%02d", i), strings.Repeat("a", 200))
+			if i < 4 {
+				first.Write(lit)
+			} else {
+				rest.Write(lit)
+			}
+		}
+		writeFrame(0x01, 0x01, 1, first.Bytes()) // HEADERS, END_STREAM (no END_HEADERS yet)
+		writeFrame(0x09, 0x04, 1, rest.Bytes())  // CONTINUATION, END_HEADERS
+
+		saw431 := false
+		var frames []string
+		for i := 0; i < 100 && !saw431; i++ {
+			hdr := make([]byte, 9)
+			if _, err := io.ReadFull(conn, hdr); err != nil {
+				break
+			}
+			length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+			frameType := hdr[3]
+			payload := make([]byte, length)
+			if _, err := io.ReadFull(conn, payload); err != nil {
+				break
+			}
+			preview := payload
+			if len(preview) > 80 {
+				preview = preview[:80]
+			}
+			frames = append(frames, fmt.Sprintf("type=%d flags=%x len=%d payload=%q", frameType, hdr[4], length, preview))
+			// The server's 431 handler writes a plain-text body in a
+			// DATA frame; assert on that instead of decoding HPACK.
+			if frameType == 0x00 && bytes.Contains(payload, []byte("<h1>HTTP Error 431</h1>")) {
+				saw431 = true
+			}
+		}
+		if !saw431 {
+			t.Fatalf("server did not answer oversized h2 header list with its 431 response; frames=%v", frames)
+		}
+		if got := upstream.calls.Load(); got != 0 {
+			t.Fatalf("upstream called %d times for oversized headers, want 0", got)
+		}
+
 		// Server must survive and serve a normal request afterwards.
-		resp, err = client.Get(base + "/")
+		resp, err := h2cClient().Get(base + "/")
 		if err != nil {
 			t.Fatalf("server unresponsive after oversized headers: %v", err)
 		}
@@ -736,7 +849,10 @@ func TestHTTP2GracefulShutdownWithInflightStream(t *testing.T) {
 			resCh <- result{err: err}
 			return
 		}
-		_ = readBody(t, resp)
+		if _, err := readBodyErr(resp); err != nil {
+			resCh <- result{err: err}
+			return
+		}
 		resCh <- result{status: resp.StatusCode}
 	}()
 	waitArrivals(t, gated, 1)
@@ -772,7 +888,11 @@ func TestHTTP2GracefulShutdownWithInflightStream(t *testing.T) {
 	}
 }
 
-func TestHTTP2MalformedAndRapidResetSurvived(t *testing.T) {
+// TestHTTP2MalformedAndCancelledStreamsSurvived is a smoke test: garbage
+// on the wire and a burst of client-side cancellations (stream resets)
+// must not wedge the listener. It does not drive crafted RST_STREAM
+// floods or assert the stdlib too_many_early_resets mitigation internals.
+func TestHTTP2MalformedAndCancelledStreamsSurvived(t *testing.T) {
 	gated := newGatedUpstream()
 	defer gated.Close()
 	defer gated.unblock()
@@ -796,8 +916,8 @@ func TestHTTP2MalformedAndRapidResetSurvived(t *testing.T) {
 		_ = conn.Close()
 	}
 
-	// Rapid stream resets: start requests against the gated upstream and
-	// cancel each immediately.
+	// Burst of client-side cancellations: start requests against the
+	// gated upstream and cancel each immediately.
 	for i := 0; i < 20; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/rapid", nil)
@@ -809,7 +929,7 @@ func TestHTTP2MalformedAndRapidResetSurvived(t *testing.T) {
 		go func() {
 			resp, err := client.Do(req)
 			if err == nil {
-				_ = readBody(t, resp)
+				_, err = readBodyErr(resp)
 			}
 			done <- err
 		}()
@@ -824,12 +944,29 @@ func TestHTTP2MalformedAndRapidResetSurvived(t *testing.T) {
 	gated.unblock()
 	resp, err := client.Get(base + "/final")
 	if err != nil {
-		t.Fatalf("server unresponsive after malformed/rapid-reset traffic: %v", err)
+		t.Fatalf("server unresponsive after malformed/cancelled-stream traffic: %v", err)
 	}
 	body := readBody(t, resp)
 	if resp.StatusCode != http.StatusOK || body != "ok:/final" {
 		t.Fatalf("final status = %d body=%q, want 200 ok:/final", resp.StatusCode, body)
 	}
+}
+
+// trustUpstreamCert points the handler's cloned upstream transport at a
+// pool trusting cert for this probe. In-package access is intentional:
+// the transport is built by New before any request is served, and the
+// proxy otherwise verifies upstreams against system roots.
+func trustUpstreamCert(t *testing.T, h *Handler, cert *x509.Certificate) {
+	t.Helper()
+	if cert == nil {
+		t.Fatal("upstream test server has no certificate")
+	}
+	if len(h.routes) == 0 || h.routes[0].transport == nil || h.routes[0].transport.base == nil {
+		t.Fatal("handler has no upstream transport to configure")
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	h.routes[0].transport.base.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 }
 
 // Phase 0 baseline probe: cleartext ingress already translates to HTTP/2
@@ -848,13 +985,7 @@ func TestHTTP2UpstreamHTTPSNegotiates(t *testing.T) {
 	h := newProxyForTest(t, []config.RouteConfig{{
 		Path: "/", Upstream: upstream.URL, Auth: boolPtr(false),
 	}}, &stubVerifier{})
-	// The proxy's cloned default transport verifies against system roots;
-	// trust the httptest certificate directly for this probe.
-	pool := x509.NewCertPool()
-	if cert := upstream.Certificate(); cert != nil {
-		pool.AddCert(cert)
-	}
-	h.routes[0].transport.base.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	trustUpstreamCert(t, h, upstream.Certificate())
 
 	base, _ := startH2CServer(t, h, nil)
 	resp, err := h2cClient().Get(base + "/")

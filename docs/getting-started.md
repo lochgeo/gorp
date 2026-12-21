@@ -237,7 +237,7 @@ The lab's `token-gen` can also produce negative test tokens (`--invalid-signatur
 | Upstream doesn't receive `Content-Type` | An allowlist is configured and omits it | Add it globally or via route `header_allowlist` |
 | Upstream expects the raw `Authorization` header | `Authorization` is stripped by default and cannot be allowlisted | Set `forward_authorization: true` on that route (see [Headers](headers.md#forwarding-authorization)) |
 | `allowed_issuers[0]` validation error | Route references an issuer string not present in `issuers` | Use the exact configured issuer string |
-| Reload did not apply listener change | Listeners and `admin.pprof_enabled` are immutable on reload | Restart the process for listener changes |
+| Reload did not apply listener change | Listeners, `server.http2_enabled`, and `admin.pprof_enabled` are immutable on reload | Restart the process for listener changes |
 
 ## Next steps
 

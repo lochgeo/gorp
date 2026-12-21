@@ -647,6 +647,53 @@ func TestProxyHTTPServerServesH2CAndHTTP1(t *testing.T) {
 	}
 }
 
+// With http2_enabled off (the default), an h2c prior-knowledge client
+// must not get an HTTP/2 response from the proxy listener.
+func TestProxyHTTPServerRejectsH2CWhenDisabled(t *testing.T) {
+	cfg := testTimeoutConfig() // HTTP2Enabled false
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	})
+	srv := proxyHTTPServer(cfg, handler, discardLogger())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+	base := "http://" + ln.Addr().String()
+
+	protocols := &http.Protocols{}
+	protocols.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{
+		Transport: &http.Transport{Protocols: protocols},
+		Timeout:   3 * time.Second,
+	}
+	resp, err := h2cClient.Get(base + "/")
+	if err == nil {
+		body, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr == nil && resp.Proto == "HTTP/2.0" {
+			t.Fatalf("h2c request unexpectedly succeeded with http2_enabled=false: proto=%q body=%q", resp.Proto, body)
+		}
+	}
+
+	// HTTP/1.1 on the same listener still works.
+	h1Client := &http.Client{Timeout: 5 * time.Second}
+	resp, err = h1Client.Get(base + "/")
+	if err != nil {
+		t.Fatalf("http/1.1 request with http2_enabled=false: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Proto != "HTTP/1.1" || string(body) != "HTTP/1.1" {
+		t.Fatalf("http/1.1 response proto = %q body = %q, want HTTP/1.1", resp.Proto, body)
+	}
+}
+
 func TestNewLoggerRespectsConfiguredLevel(t *testing.T) {
 	var buf bytes.Buffer
 	logger, err := newLogger(&buf, "warn")

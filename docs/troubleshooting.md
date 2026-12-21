@@ -137,7 +137,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | Symptom | Cause | Fix |
 |---|---|---|
 | `/admin/status` generation didn't change | File hash unchanged, watcher hasn't polled yet (~2s), or reload rejected | Wait ~2s; inspect `last_reload_error` and logs (`config reload failed`, immutable listeners error) |
-| `last_reload_error`: listener/pprof message | Tried to change `server.listen`, `metrics.listen`, `admin.listen`, or `admin.pprof_enabled` | Restore original values and restart the process to change listeners |
+| `last_reload_error`: listener/pprof message | Tried to change `server.listen`, `server.http2_enabled`, `metrics.listen`, `admin.listen`, or `admin.pprof_enabled` | Restore original values and restart the process to change listeners |
 | `last_reload_error`: initial JWKS fetch failed | New config adds/changes an issuer whose JWKS is unreachable at reload time | Fix issuer reachability/URL; old config stays active until reload succeeds |
 | ConfigMap changed but pods didn't pick it up | Kubelet projected volume update delay (tens of seconds), or Gorp rejected config | Check `/admin/status`; use `kubectl rollout restart` for immediate rollout; inspect error |
 | Allowlist change not applied | Watcher only reloads when the config file content hash changes; if reload failed, the old allowlist stays active | Check `last_reload_error` and that the edited file is the `--config` path being watched |
