@@ -558,6 +558,95 @@ func TestDeepCheckConfig(t *testing.T) {
 	})
 }
 
+func TestProxyHTTPServerHTTP2Protocols(t *testing.T) {
+	cfg := testTimeoutConfig()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	logger := discardLogger()
+
+	// Disabled by default: no explicit protocol selection.
+	srv := proxyHTTPServer(cfg, handler, logger)
+	if srv.Protocols != nil || srv.HTTP2 != nil {
+		t.Fatalf("disabled proxy server protocols = %v http2 = %v, want nil/nil", srv.Protocols, srv.HTTP2)
+	}
+
+	cfg.Server.HTTP2Enabled = true
+	srv = proxyHTTPServer(cfg, handler, logger)
+	if srv.Protocols == nil {
+		t.Fatal("enabled proxy server Protocols is nil")
+	}
+	if !srv.Protocols.HTTP1() {
+		t.Fatal("enabled proxy server should keep HTTP/1.1")
+	}
+	if !srv.Protocols.UnencryptedHTTP2() {
+		t.Fatal("enabled proxy server should accept unencrypted HTTP/2 (h2c)")
+	}
+	if srv.Protocols.HTTP2() {
+		t.Fatal("enabled proxy server should not claim HTTP/2 over TLS on a cleartext listener")
+	}
+	if srv.HTTP2 == nil || srv.HTTP2.MaxConcurrentStreams != defaultHTTP2MaxConcurrentStreams {
+		t.Fatalf("enabled proxy server HTTP2 config = %+v, want MaxConcurrentStreams=%d", srv.HTTP2, defaultHTTP2MaxConcurrentStreams)
+	}
+
+	// Admin and metrics listeners stay HTTP/1.1 regardless.
+	for name, other := range map[string]*http.Server{
+		"admin":   adminHTTPServer(cfg, handler, logger),
+		"metrics": metricsHTTPServer(cfg, handler, logger),
+	} {
+		if other.Protocols != nil || other.HTTP2 != nil {
+			t.Fatalf("%s server protocols = %v http2 = %v, want nil/nil", name, other.Protocols, other.HTTP2)
+		}
+	}
+}
+
+func TestProxyHTTPServerServesH2CAndHTTP1(t *testing.T) {
+	cfg := testTimeoutConfig()
+	cfg.Server.HTTP2Enabled = true
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	})
+	srv := proxyHTTPServer(cfg, handler, discardLogger())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+	base := "http://" + ln.Addr().String()
+
+	protocols := &http.Protocols{}
+	protocols.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{
+		Transport: &http.Transport{Protocols: protocols},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := h2cClient.Get(base + "/")
+	if err != nil {
+		t.Fatalf("h2c request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Proto != "HTTP/2.0" || string(body) != "HTTP/2.0" {
+		t.Fatalf("h2c response proto = %q body = %q, want HTTP/2.0", resp.Proto, body)
+	}
+
+	h1Client := &http.Client{Timeout: 5 * time.Second}
+	resp, err = h1Client.Get(base + "/")
+	if err != nil {
+		t.Fatalf("http/1.1 request on same port: %v", err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Proto != "HTTP/1.1" || string(body) != "HTTP/1.1" {
+		t.Fatalf("http/1.1 response proto = %q body = %q, want HTTP/1.1", resp.Proto, body)
+	}
+}
+
 func TestNewLoggerRespectsConfiguredLevel(t *testing.T) {
 	var buf bytes.Buffer
 	logger, err := newLogger(&buf, "warn")

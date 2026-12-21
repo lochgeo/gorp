@@ -40,6 +40,7 @@ At least one issuer and one route are required. `issuers[].audiences` and `issue
 | Field | Type | Default | Meaning / constraints |
 |---|---|---|---|
 | `listen` | string | `":8080"` | Proxy listener address in Go `host:port` form. Must be non-empty. |
+| `http2_enabled` | bool | `false` | When `true`, the proxy listener also serves HTTP/2 prior knowledge (h2c) alongside HTTP/1.1 on the same cleartext port; the metrics and admin listeners stay HTTP/1.1. TLS still terminates in front of Gorp (HTTP/2 over TLS is not handled by Gorp itself). Startup-only: hot reload cannot change this. Environment override: `GORP_SERVER_HTTP2_ENABLED`. |
 | `max_header_bytes` | int | `1048576` (1 MiB) | Maximum incoming request header size passed to `http.Server.MaxHeaderBytes` on the proxy listener. `0` leaves Go's default behavior. Must be ≥ 0. |
 | `max_request_body_bytes` | int64 | `10485760` (10 MiB) | Maximum request body forwarded. `0` = unlimited. Larger `Content-Length` gets immediate `413`; chunked/unknown-length bodies are limited while reading (`413`). Must be ≥ 0. |
 | `max_url_length` | int | `8192` | Maximum request-target length (path + query). Exceeding returns `414`. `0` = unlimited. Must be ≥ 0. |
@@ -325,6 +326,7 @@ Applied after YAML decode and before validation. They are re-read on every reloa
 | Variable | Overrides |
 |---|---|
 | `GORP_SERVER_LISTEN` | `server.listen` |
+| `GORP_SERVER_HTTP2_ENABLED` | `server.http2_enabled` (boolean) |
 | `GORP_METRICS_LISTEN` | `metrics.listen` |
 | `GORP_ADMIN_LISTEN` | `admin.listen` |
 | `GORP_LOG_LEVEL` | `logging.level` (`debug`, `info`, `warn`, or `error`) |
@@ -344,7 +346,7 @@ Reload is triggered by file-watch (about every 2s) or `SIGHUP` on Unix. See [Ope
 
 | Setting | Reloadable? |
 |---|---|
-| `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`, `logging.level` | **No** — reload rejected, old config stays active |
+| `server.listen`, `server.http2_enabled`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`, `logging.level` | **No** — reload rejected, old config stays active |
 | Everything else in `server` (limits, timeouts, drain delay, request ID header) | Yes |
 | `logging.access_log_sample_rate`, `token`, `headers` (including inline `headers.allowlist`), `issuers`, `routes` | Yes |
 

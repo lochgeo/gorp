@@ -37,12 +37,17 @@ func serverErrorLog(logger *slog.Logger) *log.Logger {
 	return slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
 }
 
+// defaultHTTP2MaxConcurrentStreams bounds the number of concurrent HTTP/2
+// streams a single client connection may open on the proxy listener when
+// server.http2_enabled is set.
+const defaultHTTP2MaxConcurrentStreams = 100
+
 // proxyHTTPServer builds the public proxy listener server. ReadTimeout and
 // WriteTimeout stay disabled (0) unless configured via
 // server.read_timeout / server.write_timeout, preserving long-lived
 // streaming semantics by default.
 func proxyHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logger) *http.Server {
-	return &http.Server{
+	srv := &http.Server{
 		Handler:           handler,
 		ErrorLog:          serverErrorLog(logger),
 		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
@@ -51,6 +56,14 @@ func proxyHTTPServer(cfg *config.Config, handler http.Handler, logger *slog.Logg
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Duration,
 		IdleTimeout:       cfg.Server.IdleTimeout.Duration,
 	}
+	if cfg.Server.HTTP2Enabled {
+		protocols := &http.Protocols{}
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Protocols = protocols
+		srv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: defaultHTTP2MaxConcurrentStreams}
+	}
+	return srv
 }
 
 // adminHTTPServer builds the admin listener server with the configured
