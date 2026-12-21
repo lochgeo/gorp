@@ -54,7 +54,7 @@ type App struct {
 
 	reloadMu      sync.Mutex
 	watchInterval time.Duration
-	watchSig      atomic.Value // string: last attempted config/allowlist signature
+	watchSig      atomic.Value // string: last attempted config signature
 	lastReloadAt  atomic.Int64
 	lastReloadErr atomic.Value // string
 }
@@ -99,7 +99,7 @@ func NewWithConfig(cfg *config.Config, configPath, version, commit, buildDate st
 	if cfg.LoadSignature != "" {
 		a.watchSig.Store(cfg.LoadSignature)
 	} else {
-		a.watchSig.Store(a.configSignature(state.Config))
+		a.watchSig.Store(a.configSignature())
 	}
 	a.metrics.SetConfigGeneration(float64(state.Generation))
 	a.lastReloadAt.Store(state.LoadedAt.UnixNano())
@@ -132,6 +132,10 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		}
 	}
 	verifier := auth.NewVerifier(cfg, mgr, time.Now, a.metrics)
+	// A new generation starts with an empty verified-token cache; reset its
+	// size gauges so scrapes never report the previous generation's entries.
+	cacheStats := verifier.VerifiedCacheStats()
+	a.metrics.SetVerifiedCacheSize(cacheStats.Entries, cacheStats.Bytes)
 	if a.transports == nil {
 		a.transports = proxy.NewTransportCache()
 	}
@@ -143,9 +147,9 @@ func (a *App) buildState(cfg *config.Config, generation uint64, enforceReady boo
 		a.transports.Retain(preBuildTransports)
 		return nil, err
 	}
-	if !cfg.HeaderAllowlistConfigured {
+	if _, configured := cfg.EffectiveHeaderAllowlist(); !configured {
 		a.logger.Warn(
-			"headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production",
+			"headers.allowlist not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production",
 			"generation", generation,
 		)
 	}
@@ -226,7 +230,7 @@ func (a *App) State() *State {
 }
 
 // Reload loads and validates configuration, then atomically swaps runtime state.
-// It records the signature of the exact config/allowlist bytes read by the
+// It records the signature of the exact config bytes read by the
 // attempt for the file watcher on both success and failure, so edits landing
 // during a slow rebuild are still applied and unchanged files are not retried.
 func (a *App) Reload() error {
@@ -242,19 +246,16 @@ func (a *App) Reload() error {
 
 func (a *App) reloadLocked() (string, error) {
 	old := a.state.Load()
-	// Snapshot the active allowlist file before loading/building: if the
-	// attempt fails, the active state (and watcher) still refer to this path.
-	oldAllowlist := a.activeAllowlistFile(old)
 
 	cfg, files, err := config.LoadWithFiles(a.configPath)
 	if err != nil {
-		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
+		sig := failedAttemptSignature(files, a.configPath)
 		a.recordReload(err)
 		return sig, err
 	}
 	if !sameImmutableConfig(old.Config, cfg) {
 		err = fmt.Errorf("reload cannot change listeners, admin.pprof_enabled, or logging.level")
-		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
+		sig := failedAttemptSignature(files, a.configPath)
 		a.recordReload(err)
 		return sig, err
 	}
@@ -266,7 +267,7 @@ func (a *App) reloadLocked() (string, error) {
 	}
 	next, err := a.buildState(cfg, old.Generation+1, true, limiter)
 	if err != nil {
-		sig := failedAttemptSignature(files, a.configPath, oldAllowlist)
+		sig := failedAttemptSignature(files, a.configPath)
 		a.recordReload(err)
 		return sig, err
 	}
@@ -302,30 +303,13 @@ func (a *App) reloadLocked() (string, error) {
 }
 
 // failedAttemptSignature signs the exact config bytes read by the failed
-// attempt together with the allowlist file watched by the still-active state,
-// so the watcher neither ignores edits made during the attempt nor retries
-// identical invalid content.
-func failedAttemptSignature(files []config.File, configPath string, oldAllowlist []config.File) string {
-	var attempted []config.File
+// attempt, so the watcher neither ignores edits made during the attempt nor
+// retries identical invalid content.
+func failedAttemptSignature(files []config.File, configPath string) string {
 	if len(files) > 0 && files[0].Path == configPath {
-		attempted = append(attempted, files[0])
-	} else {
-		attempted = append(attempted, readWatchedFile(configPath))
+		return config.Signature(files[0])
 	}
-	attempted = append(attempted, oldAllowlist...)
-	return config.Signature(attempted...)
-}
-
-// activeAllowlistFile snapshots the allowlist file watched by st, if any.
-func (a *App) activeAllowlistFile(st *State) []config.File {
-	if st == nil || st.Config == nil {
-		return nil
-	}
-	path := config.ResolveAllowlistPath(a.configPath, st.Config.Headers.AllowlistFile)
-	if path == "" {
-		return nil
-	}
-	return []config.File{readWatchedFile(path)}
+	return config.Signature(readWatchedFile(configPath))
 }
 
 func (a *App) recordReload(err error) {
@@ -352,7 +336,7 @@ func (a *App) ReloadAndLog(source string) {
 	a.logger.Info("config reloaded", "source", source, "generation", st.Generation)
 }
 
-// WatchConfig polls the config file and its allowlist for changes until ctx is canceled.
+// WatchConfig polls the config file for changes until ctx is canceled.
 func (a *App) WatchConfig(ctx context.Context) {
 	if a.watchInterval <= 0 {
 		a.watchInterval = 2 * time.Second
@@ -368,7 +352,7 @@ func (a *App) WatchConfig(ctx context.Context) {
 			if st == nil {
 				continue
 			}
-			sig := a.configSignature(st.Config)
+			sig := a.configSignature()
 			if last, _ := a.watchSig.Load().(string); last == sig {
 				continue
 			}
@@ -382,14 +366,8 @@ func (a *App) WatchConfig(ctx context.Context) {
 	}
 }
 
-func (a *App) configSignature(cfg *config.Config) string {
-	files := []config.File{readWatchedFile(a.configPath)}
-	if cfg != nil {
-		if path := config.ResolveAllowlistPath(a.configPath, cfg.Headers.AllowlistFile); path != "" {
-			files = append(files, readWatchedFile(path))
-		}
-	}
-	return config.Signature(files...)
+func (a *App) configSignature() string {
+	return config.Signature(readWatchedFile(a.configPath))
 }
 
 func readWatchedFile(path string) config.File {
@@ -496,6 +474,9 @@ type adminStatus struct {
 	HeaderAllowlistCount int               `json:"header_allowlist_count"`
 	Algorithms           []string          `json:"algorithms"`
 	Routes               []routeSummary    `json:"routes"`
+	// VerifiedTokenCache is present only when the opt-in cache is enabled.
+	// It carries counts/caps only — never token hashes or identities.
+	VerifiedTokenCache *auth.VerifiedCacheStats `json:"verified_token_cache,omitempty"`
 }
 
 func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
@@ -508,6 +489,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := st.Config
+	headerAllowlist, headerAllowlistConfigured := cfg.EffectiveHeaderAllowlist()
 	status := adminStatus{
 		Status:               "ok",
 		Version:              a.version,
@@ -520,10 +502,15 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		Listeners:            map[string]string{"proxy": cfg.Server.Listen, "metrics": cfg.Metrics.Listen, "admin": cfg.Admin.Listen},
 		Issuers:              st.JWKS.Issuers(),
 		JwksReady:            st.JWKS.Ready(),
-		HeaderAllowlist:      cfg.HeaderAllowlistConfigured,
-		HeaderAllowlistCount: len(cfg.HeaderAllowlist),
+		HeaderAllowlist:      headerAllowlistConfigured,
+		HeaderAllowlistCount: len(headerAllowlist),
 		Algorithms:           append([]string(nil), cfg.Token.Algorithms...),
 		Routes:               make([]routeSummary, 0, len(cfg.Routes)),
+	}
+	if st.Verifier != nil {
+		if cacheStats := st.Verifier.VerifiedCacheStats(); cacheStats.Enabled {
+			status.VerifiedTokenCache = &cacheStats
+		}
 	}
 	if ts := a.lastReloadAt.Load(); ts > 0 {
 		status.LastReloadAt = time.Unix(0, ts).UTC().Format(time.RFC3339)

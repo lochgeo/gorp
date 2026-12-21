@@ -27,11 +27,11 @@ Building from source requires **Go 1.27.5 or newer** (the `go.mod` floor). ML-DS
 
 ### Startup sequence
 
-1. Parse flags; load and validate configuration (`config.Load`), including environment overrides and allowlist file; construct the JSON logger at the configured level (`logging.level` / `GORP_LOG_LEVEL`).
+1. Parse flags; load and validate configuration (`config.Load`), including environment overrides; construct the JSON logger at the configured level (`logging.level` / `GORP_LOG_LEVEL`).
 2. Build the initial `app.State`:
    - create `JWKSManager` and fetch every issuer's JWKS concurrently (overall 10s window, per-issuer own `refresh_timeout`)
    - build verifier policies, proxy handler, and route transports
-   - if `headers.allowlist_file` is not configured, log a warning that non-reserved client headers are forwarded in pass-through mode and recommend an allowlist for production (the same warning is emitted on each successful reload)
+   - if `headers.allowlist` is not configured, log a warning that non-reserved client headers are forwarded in pass-through mode and recommend an allowlist for production (the same warning is emitted on each successful reload)
    - start the background JWKS refresh loop (15s ticker)
 3. Bind proxy, metrics, and optional admin listeners.
 4. Start the config file watcher and signal handlers.
@@ -59,11 +59,11 @@ Probe guidance:
 
 ## Hot reload
 
-Gorp watches two files: the main config file, and the allowlist file referenced by the active config (if any). Every 2 seconds it hashes each file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). The recorded signature is derived from the exact config and allowlist bytes read by the attempt, not from a post-rebuild re-read: edits that land while a reload is fetching JWKS or building state are detected on a subsequent watcher tick and applied. Windows has no console `SIGHUP`; file watching is the reload mechanism there.
+Gorp watches the single main config file (which contains the inline `headers.allowlist`). Every 2 seconds it hashes the file's path and contents; when the digest differs from the last recorded signature it attempts a reload. On Unix, `SIGHUP` triggers the same reload path. All reload attempts (including `SIGHUP` and failures) update the shared last-seen signature, so an external `SIGHUP` reload is not followed by a redundant watcher reload, and a failed `SIGHUP` reload is not retried by the watcher for unchanged file contents (fix the files or send another `SIGHUP`). The recorded signature is derived from the exact config bytes read by the attempt, not from a post-rebuild re-read: edits that land while a reload is fetching JWKS or building state are detected on a subsequent watcher tick and applied. Windows has no console `SIGHUP`; file watching is the reload mechanism there.
 
 A reload:
 
-1. Re-reads and strictly validates the config, reapplies environment overrides, and reloads the allowlist file.
+1. Re-reads and strictly validates the config (including the inline `headers.allowlist`) and reapplies environment overrides.
 2. Rejects the reload if any **immutable** field changed: `server.listen`, `metrics.listen`, `admin.listen`, `admin.pprof_enabled`.
 3. Builds a new runtime state. This includes a fresh JWKS fetch for every issuer (all issuers fetched concurrently); **all** issuers must fetch successfully or the reload is rejected (old state remains active).
 4. Atomically swaps the active state, increments `generation`, cancels the old JWKS refresher, and logs `config reloaded` with source (`file-watch` or `sighup`) and generation. Route `http.Transport`s are cached across reloads keyed by their transport-relevant config (upstream URLs, pool sizes, upstream timeout): unchanged routes keep their transport and pooled idle connections, while transports for removed/changed routes are evicted and their idle connections closed.
@@ -88,7 +88,7 @@ Operational notes:
 
 - **In-flight requests finish on the old snapshot.** New requests after the swap use the new snapshot, even on existing keep-alive connections.
 - **Invalid edits stay active.** If an editor writes a partially saved config, the reload fails and old config keeps serving. Fix the file and save again; the watcher retries when the content hash changes. There is no automatic retry of the exact same invalid content, including after a failed `SIGHUP` reload (send another `SIGHUP` to force an explicit retry).
-- **Allowlist-only changes** trigger reload because the allowlist file content is part of the watched digest.
+- **Allowlist-only changes** trigger reload because the inline `headers.allowlist` is part of the watched config file.
 - **Kubernetes ConfigMaps:** kubelet updates projected volumes asynchronously (often 30–60s+), so Gorp sees the change only after the file is updated on disk. `kubectl rollout restart` remains the fastest deterministic way to roll a config change.
 - **Verification:**
 

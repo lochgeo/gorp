@@ -504,6 +504,37 @@ func TestHeaderAllowlistConfigured(t *testing.T) {
 	}
 }
 
+func TestHeaderAllowlistInlineConfig(t *testing.T) {
+	upstream := newEchoUpstream("root")
+	defer upstream.Close()
+	// Inline form only: Headers.Allowlist set, loaded runtime fields unset.
+	cfg := &config.Config{
+		Headers: config.HeadersConfig{Allowlist: []string{"Content-Type", "X-Request-Id"}},
+		Routes: []config.RouteConfig{{
+			Path: "/", Upstream: upstream.server.URL, Auth: boolPtr(false),
+		}},
+	}
+	h := newProxyForConfig(t, cfg, &stubVerifier{})
+	rec := doProxyRequest(t, h, http.MethodGet, "/echo", map[string]string{
+		"Content-Type": "application/json",
+		"X-Request-Id": "req-123",
+		"X-Drop-Me":    "secret",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var echo upstreamEcho
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+	if echo.Headers.Get("Content-Type") != "application/json" || echo.Headers.Get("X-Request-Id") != "req-123" {
+		t.Fatalf("allowlisted headers missing: %v", echo.Headers)
+	}
+	if echo.Headers.Get("X-Drop-Me") != "" {
+		t.Fatalf("non-allowlisted X-Drop-Me leaked upstream: %v", echo.Headers)
+	}
+}
+
 func TestHeaderAllowlistEmptyDropsAllClientHeaders(t *testing.T) {
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()

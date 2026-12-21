@@ -28,7 +28,7 @@ These assumptions appear in every recipe and are worth agreeing on with your pla
 
 ## How to adapt a recipe
 
-1. Copy the example YAML (and its allowlist file if referenced) from the [Example configurations](examples.md) library to your config repository.
+1. Copy the example YAML from the [Example configurations](examples.md) library to your config repository.
 2. Replace:
    - `issuers[].issuer` / `jwks_url` with your IdP issuer and JWKS URL
    - `audiences` and `algorithms` with what your IdP actually issues

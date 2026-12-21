@@ -7,7 +7,7 @@ This page explains how Gorp is put together so you can reason about behavior und
 | Package | Responsibility |
 |---|---|
 | `cmd/gorp` | CLI flags (`--config`, `--check-config`, `--version`), process wiring, listeners, signal handling, drain, graceful shutdown |
-| `internal/config` | Strict YAML loading, defaults, environment overrides, validation, allowlist file loading/normalization |
+| `internal/config` | Strict YAML loading, defaults, environment overrides, validation, inline allowlist normalization |
 | `internal/algset` | The supported algorithm names and their `go-jose` counterparts |
 | `internal/auth` | JWKS HTTP source, conditional refresh, prepared key cache, token verification, claims validation, auth error reasons |
 | `internal/proxy` | Route compilation and first-segment route index, request limits, concurrency admission, per-IP rate limiting, auth policy enforcement, header handling, reverse proxy transport with pooling/balancing/retries/half-open probe, shared transport cache, response header application, access logging |
@@ -34,13 +34,13 @@ app.State
 
 On reload:
 
-1. The config file is read and validated again (including reloading the allowlist file).
+1. The config file is read and validated again (including the inline `headers.allowlist`).
 2. Listener settings, `admin.pprof_enabled`, and `logging.level` must be unchanged; reload cannot rebind sockets, swap admin mux registration, or change the startup log level.
 3. A new `JWKSManager`, `Verifier`, and `proxy.Handler` are built. During reload, **every issuer's initial JWKS fetch must succeed** (10s startup window) or the reload is rejected.
 4. On success the pointer is swapped, the generation increments, and the old JWKS refresher is cancelled. In-flight requests finish against the old state they started on. Route base `http.Transport`s live in an App-owned `TransportCache` keyed by transport-relevant route config (effective upstream URLs, `upstream_timeout`, pool sizes): unchanged routes keep their transport and pooled idle connections across reloads, while transports whose key disappears are evicted and their idle connections closed. Transports created by a failed state build are rolled back to the pre-build cache snapshot.
 5. On failure the old state stays active, the error is logged, and `gorp_config_reloads_total{result="error"}` increments.
 
-The file watcher computes a SHA-256 over the config file path/content and the resolved allowlist file path/content every `2s` (internal constant). It reloads when that digest differs from the last signature recorded in shared app state. Reload attempts record the signature of the exact config/allowlist bytes they read (on failure, using the still-active allowlist snapshot), so an edit landing during a slow `buildState`/JWKS fetch is still applied on the next tick. On Unix, `SIGHUP` calls the same reload path; every reload attempt (successful or failed, from any source) updates that shared signature, so a SIGHUP reload is not repeated by the next watcher tick and a failed external reload is not retried by the watcher until the watched files change again. Reload rules and operational details are in [Operations](operations.md#hot-reload).
+The file watcher computes a SHA-256 over the config file path/content every `2s` (internal constant). It reloads when that digest differs from the last signature recorded in shared app state. Reload attempts record the signature of the exact config bytes they read, so an edit landing during a slow `buildState`/JWKS fetch is still applied on the next tick. On Unix, `SIGHUP` calls the same reload path; every reload attempt (successful or failed, from any source) updates that shared signature, so a SIGHUP reload is not repeated by the next watcher tick and a failed external reload is not retried by the watcher until the watched files change again. Reload rules and operational details are in [Operations](operations.md#hot-reload).
 
 ## Request lifecycle in the proxy handler
 

@@ -29,7 +29,7 @@ On Kubernetes, port-forward the admin port (`kubectl port-forward deploy/gorp 90
 | Error message contains | Cause | Fix |
 |---|---|---|
 | `field ... not found` | Unknown YAML key or typo | Compare with [Configuration reference](configuration.md); unknown fields are rejected |
-| `multiple YAML documents are not supported` | Config or allowlist file contains a second document after `---` | Merge the content into a single YAML document; trailing documents are rejected rather than ignored |
+| `multiple YAML documents are not supported` | Config contains a second document after `---` | Merge the content into a single YAML document; trailing documents are rejected rather than ignored |
 | `invalid duration` | Duration not in Go syntax (`30`, `3000ms` is valid, `30` is not) | Use `30s`, `500ms`, `5m` |
 | `invalid log level ...` | `logging.level` or `GORP_LOG_LEVEL` not one of the supported names | Use `debug`, `info`, `warn`, or `error` |
 | `... is not supported` | Algorithm not in supported set (or `none`/`HS*`/`RS1`/`PS512`) | Use one of the nine supported algorithms |
@@ -48,9 +48,8 @@ On Kubernetes, port-forward the admin port (`kubectl port-forward deploy/gorp 90
 | `headers.response_headers.set[...] has an invalid header value` | Value contains control characters/newlines | Use a single-line value |
 | `admin.listen must be host:port` | Admin listen missing port, e.g. `localhost` | Use `127.0.0.1:9091` |
 | `admin.pprof_enabled requires admin.listen` | pprof enabled without a listener | Set `admin.listen` or disable pprof |
-| `read allowlist ...` / `allowlist ... is empty` | Allowlist file missing, empty (0 bytes), or wrong path | Use config-relative path; write `[]` for an intentional empty allowlist |
+| `headers.allowlist ... cannot be allowlisted` / `... is reserved` / `... is not a valid HTTP header name` | Inline `headers.allowlist` contains `Authorization`, a hop-by-hop header, an `X-Gorp-*` name, or an invalid header name | Remove reserved/invalid entries; use `allowlist: []` for an intentional empty allowlist |
 | `deep config check failed: issuer ...` (from `--check-config-deep`) | Issuer JWKS unreachable/timed out, returned no keys, or has no usable key for its configured `algorithms` under `token.min_rsa_bits` (for example `weak_key`) | Check `jwks_url` reachability/DNS/TLS, issuer JWKS contents/kid, RSA key size vs `token.min_rsa_bits`, and `issuers[].algorithms`; plain `--check-config` does not contact issuers |
-| `allowlist must be a YAML/JSON list or an object with allowed_headers` | Allowlist file has wrong top-level shape | Use list or `allowed_headers:` object |
 | `listen ... address already in use` | Port conflict at startup | Change listener port or stop conflicting process |
 | `admin.pprof_enabled` reload error | Tried to change pprof setting via reload | Restart the process (immutable) |
 
@@ -113,7 +112,7 @@ Notes:
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Upstream missing `Content-Type`, `Accept`, `User-Agent`, custom header | Header allowlist is active and omits it | Add to `headers.allowlist_file` or route `header_allowlist`; remember route list replaces global |
+| Upstream missing `Content-Type`, `Accept`, `User-Agent`, custom header | Header allowlist is active and omits it | Add to `headers.allowlist` or route `header_allowlist`; remember route list replaces global |
 | Upstream receives no client headers at all | Route `header_allowlist: []` or global allowlist empty | Add needed headers to list |
 | Identity headers missing | Route has `auth: false` (no identity injected), or custom name configured and upstream looks for `X-Gorp-*` | Check route `auth` and `headers.identity` names; update upstream/tests |
 | Custom identity header missing | Identity header name configured custom, or token client_id empty (`X-Gorp-Client-Id` omitted), audience/scope empty | Check configured names and token claims; client_id falls back to `azp` |
@@ -141,7 +140,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | `last_reload_error`: listener/pprof message | Tried to change `server.listen`, `metrics.listen`, `admin.listen`, or `admin.pprof_enabled` | Restore original values and restart the process to change listeners |
 | `last_reload_error`: initial JWKS fetch failed | New config adds/changes an issuer whose JWKS is unreachable at reload time | Fix issuer reachability/URL; old config stays active until reload succeeds |
 | ConfigMap changed but pods didn't pick it up | Kubelet projected volume update delay (tens of seconds), or Gorp rejected config | Check `/admin/status`; use `kubectl rollout restart` for immediate rollout; inspect error |
-| Allowlist change not applied | Watcher only reloads when config or active allowlist file content hash changes; if reload failed, old allowlist stays active | Check `last_reload_error` and config path resolution (relative to config directory) |
+| Allowlist change not applied | Watcher only reloads when the config file content hash changes; if reload failed, the old allowlist stays active | Check `last_reload_error` and that the edited file is the `--config` path being watched |
 | Old routes still active after bad edit | Reload validation failed; previous state intentionally stays active | Fix config, save again (or SIGHUP on Unix) |
 
 On Unix, trigger manually with `kill -HUP <pid>` and watch logs. On Windows, save the file and wait for the watcher interval. A reload failure does not require a restart unless you changed immutable fields. A failed `SIGHUP` reload is not retried by the watcher for unchanged file contents; fix and save the file or send another `SIGHUP`.

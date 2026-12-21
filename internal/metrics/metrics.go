@@ -32,6 +32,11 @@ type Metrics struct {
 	configLastReloadSuccess prometheus.Gauge
 	configGeneration        prometheus.Gauge
 	buildInfo               *prometheus.GaugeVec
+	verifiedCacheHits       *prometheus.CounterVec
+	verifiedCacheMisses     *prometheus.CounterVec
+	verifiedCacheEvictions  *prometheus.CounterVec
+	verifiedCacheEntries    prometheus.Gauge
+	verifiedCacheBytes      prometheus.Gauge
 }
 
 // New creates a new isolated Prometheus registry and registers Gorp metrics.
@@ -109,6 +114,26 @@ func New(version string) *Metrics {
 			Name: "gorp_build_info",
 			Help: "Gorp build information.",
 		}, []string{"version"}),
+		verifiedCacheHits: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gorp_verified_token_cache_hits_total",
+			Help: "Total verified-token cache hits by issuer (only when token.verified_cache is enabled).",
+		}, []string{"issuer"}),
+		verifiedCacheMisses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gorp_verified_token_cache_misses_total",
+			Help: "Total verified-token cache misses by issuer (only when token.verified_cache is enabled).",
+		}, []string{"issuer"}),
+		verifiedCacheEvictions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gorp_verified_token_cache_evictions_total",
+			Help: "Total verified-token cache evictions by issuer (only when token.verified_cache is enabled).",
+		}, []string{"issuer"}),
+		verifiedCacheEntries: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gorp_verified_token_cache_entries",
+			Help: "Current number of entries in the verified-token cache.",
+		}),
+		verifiedCacheBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "gorp_verified_token_cache_bytes",
+			Help: "Current estimated bytes held by the verified-token cache.",
+		}),
 	}
 	reg.MustRegister(
 		m.requests,
@@ -128,6 +153,11 @@ func New(version string) *Metrics {
 		m.configLastReloadSuccess,
 		m.configGeneration,
 		m.buildInfo,
+		m.verifiedCacheHits,
+		m.verifiedCacheMisses,
+		m.verifiedCacheEvictions,
+		m.verifiedCacheEntries,
+		m.verifiedCacheBytes,
 		prometheus.NewGoCollector(),
 		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),
 	)
@@ -406,4 +436,39 @@ func (m *Metrics) SetConfigGeneration(generation float64) {
 		return
 	}
 	m.configGeneration.Set(generation)
+}
+
+// IncVerifiedCacheHit records a verified-token cache hit for an issuer.
+// The issuer label is a configured issuer (cache lookups run only after
+// issuer/policy scoping), never token-derived data.
+func (m *Metrics) IncVerifiedCacheHit(issuer string) {
+	if m == nil {
+		return
+	}
+	m.verifiedCacheHits.WithLabelValues(issuer).Inc()
+}
+
+// IncVerifiedCacheMiss records a verified-token cache miss for an issuer.
+func (m *Metrics) IncVerifiedCacheMiss(issuer string) {
+	if m == nil {
+		return
+	}
+	m.verifiedCacheMisses.WithLabelValues(issuer).Inc()
+}
+
+// IncVerifiedCacheEviction records a verified-token cache eviction for an issuer.
+func (m *Metrics) IncVerifiedCacheEviction(issuer string) {
+	if m == nil {
+		return
+	}
+	m.verifiedCacheEvictions.WithLabelValues(issuer).Inc()
+}
+
+// SetVerifiedCacheSize records the current verified-token cache size.
+func (m *Metrics) SetVerifiedCacheSize(entries int, bytes int64) {
+	if m == nil {
+		return
+	}
+	m.verifiedCacheEntries.Set(float64(entries))
+	m.verifiedCacheBytes.Set(float64(bytes))
 }

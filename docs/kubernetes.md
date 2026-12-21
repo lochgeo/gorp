@@ -6,7 +6,7 @@ Gorp is stateless and fits a standard Deployment + Service + ConfigMap + PDB pat
 
 The reference manifest defines:
 
-- **ConfigMap** `gorp-config` with `gorp.yaml` and `headers.allowlist.yaml` mounted at `/etc/gorp`
+- **ConfigMap** `gorp-config` with `gorp.yaml` mounted at `/etc/gorp`
 - **Deployment** `gorp` with `replicas: 2`, rolling update `maxUnavailable: 0`, `maxSurge: 1`
 - **Resources**: requests `cpu: 100m`, `memory: 1Gi`; limits `cpu: 400m`, `memory: 4Gi`
 - **Probes**: startup and readiness on `/health/ready` (port `http`), liveness on `/health/live`
@@ -112,7 +112,7 @@ If you have long-lived streaming requests, either keep them shorter than `shutdo
 
 ## Hot reload and ConfigMaps
 
-- Gorp polls the config and allowlist files every ~2s by content hash.
+- Gorp polls the config file every ~2s by content hash.
 - Kubelet updates ConfigMap-backed volumes asynchronously; propagation to pods can take tens of seconds (or more depending on kubelet sync and cache). Gorp picks up the change after the file changes on disk and then validates/reloads atomically.
 - **Immutable fields:** `server.listen`, `metrics.listen`, `admin.listen`, and `admin.pprof_enabled`. Changing them in the ConfigMap causes the reload to be rejected; the old config stays active. Use a rollout for those changes.
 - **Reload requires JWKS success:** a new config with an unreachable issuer is rejected; pods continue on the old config until it is fixed and saved.

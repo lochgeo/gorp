@@ -26,7 +26,10 @@ token:
   algorithms: [PS256, ES256, ML-DSA-65]
 
 headers:
-  allowlist_file: "strict-pci.allowlist.yaml"
+  allowlist:
+    - Accept
+    - X-Request-Id
+    - X-Correlation-Id
   identity:
     authenticated: "X-Bank-Authenticated"
     subject: "X-Bank-Subject"

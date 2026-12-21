@@ -1,4 +1,0 @@
-allowed_headers:
-  - Accept
-  - X-Request-Id
-  - X-Correlation-Id

@@ -26,7 +26,6 @@ import (
 type testEnv struct {
 	dir          string
 	configPath   string
-	allowlist    string
 	jwksServer   *httptest.Server
 	upstream     *httptest.Server
 	issuerURL    string
@@ -62,18 +61,9 @@ func newTestEnvWithRSA(t *testing.T, rsaBits int) *testEnv {
 		_, _ = w.Write([]byte("ok"))
 	}))
 	t.Cleanup(env.upstream.Close)
-	env.allowlist = filepath.Join(dir, "allowlist.yaml")
 	env.configPath = filepath.Join(dir, "gorp.yaml")
-	env.writeAllowlist(t, "- X-Request-Id\n")
 	env.writeConfig(t, "v1", 1*time.Second)
 	return env
-}
-
-func (e *testEnv) writeAllowlist(t *testing.T, content string) {
-	t.Helper()
-	if err := os.WriteFile(e.allowlist, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func (e *testEnv) configYAML(version string, refreshInterval time.Duration) string {
@@ -93,7 +83,8 @@ token:
   max_size_bytes: 12288
   algorithms: [PS256]
 headers:
-  allowlist_file: "allowlist.yaml"
+  allowlist:
+    - X-Request-Id
   response_headers:
     set:
       X-Config-Version: %q
@@ -242,7 +233,7 @@ func TestTransportsReusedAcrossReload(t *testing.T) {
 func TestPassThroughHeaderModeWarning(t *testing.T) {
 	env := newTestEnv(t)
 	noAllowlist := func(version string) string {
-		return strings.Replace(env.configYAML(version, time.Second), "  allowlist_file: \"allowlist.yaml\"\n", "", 1)
+		return strings.Replace(env.configYAML(version, time.Second), "  allowlist:\n    - X-Request-Id\n", "", 1)
 	}
 	if err := os.WriteFile(env.configPath, []byte(noAllowlist("v1")), 0o600); err != nil {
 		t.Fatal(err)
@@ -253,7 +244,7 @@ func TestPassThroughHeaderModeWarning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	const warning = "headers.allowlist_file not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"
+	const warning = "headers.allowlist not configured: non-reserved client headers are forwarded upstream; consider an allowlist for production"
 	if got := strings.Count(logs.String(), warning); got != 1 {
 		t.Fatalf("pass-through warning count after startup = %d, want 1\n%s", got, logs.String())
 	}
@@ -352,7 +343,7 @@ func TestAllowlistConfiguredDoesNotWarnPassThrough(t *testing.T) {
 	if _, err := New(env.configPath, "testver", "commit1", "date1", logger, metrics.New("testver")); err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if strings.Contains(logs.String(), "headers.allowlist_file not configured") {
+	if strings.Contains(logs.String(), "headers.allowlist not configured") {
 		t.Fatalf("unexpected pass-through warning with allowlist configured:\n%s", logs.String())
 	}
 }
@@ -932,7 +923,7 @@ func TestReloadEditDuringSlowRebuildIsNotMissed(t *testing.T) {
 	}
 }
 
-func TestAppWatchConfigAndAllowlist(t *testing.T) {
+func TestAppWatchConfigAndInlineAllowlist(t *testing.T) {
 	env := newTestEnv(t)
 	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
 	if err != nil {
@@ -953,8 +944,19 @@ func TestAppWatchConfigAndAllowlist(t *testing.T) {
 		t.Fatalf("watcher did not reload config")
 	}
 
-	// Changing only the allowlist file must trigger reload too.
-	env.writeAllowlist(t, "- X-Request-Id\n- X-Added-Later\n")
+	// Changing only the inline allowlist in the main config must trigger
+	// a reload too.
+	content, err := os.ReadFile(env.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(content), "    - X-Request-Id\n", "    - X-Request-Id\n    - X-Added-Later\n", 1)
+	if changed == string(content) {
+		t.Fatal("inline allowlist replacement did not apply")
+	}
+	if err := os.WriteFile(env.configPath, []byte(changed), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	waitForGeneration(t, a, 3)
 	found := false
 	for _, name := range a.State().Config.HeaderAllowlist {

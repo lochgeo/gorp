@@ -26,7 +26,14 @@ token:
   algorithms: [PS256, ES256, ML-DSA-65]
 
 headers:
-  allowlist_file: "banking-tiered.allowlist.yaml"
+  allowlist:
+    - Accept
+    - Accept-Encoding
+    - Accept-Language
+    - Content-Type
+    - User-Agent
+    - X-Request-Id
+    - X-Correlation-Id
   identity:
     authenticated: "X-Gorp-Authenticated"
     subject: "X-Gorp-Subject"

@@ -77,7 +77,7 @@ issuers:
     refresh_interval: 5m
 
 headers:
-  allowlist_file: "headers.allowlist.yaml"
+  allowlist: [Accept, Accept-Encoding, Content-Type, User-Agent, X-Request-Id]
   response_headers:
     strip: [Server, X-Powered-By]
     set:
@@ -93,25 +93,14 @@ routes:
     required_scopes: [orders:read]
 ```
 
-Create `headers.allowlist.yaml` next to `gorp.yaml`:
-
-```yaml
-allowed_headers:
-  - Accept
-  - Accept-Encoding
-  - Content-Type
-  - User-Agent
-  - X-Request-Id
-```
-
-And validate the files **before** starting anything:
+And validate it **before** starting anything:
 
 ```sh
 ./bin/gorp --config gorp.yaml --check-config
 # configuration OK: gorp.yaml
 ```
 
-`--check-config` parses the YAML strictly, applies environment overrides, validates all references and rules, and loads the allowlist file. It does **not** contact the issuer or bind any ports, so it is safe to run in CI and init containers.
+`--check-config` parses the YAML strictly, applies environment overrides, validates all references and rules. It does **not** contact the issuer or bind any ports, so it is safe to run in CI and init containers.
 
 > Keep the issuer value exact. If the token's `iss` claim is `https://idp.example.com/` with a trailing slash, the configured `issuer` must include it too.
 

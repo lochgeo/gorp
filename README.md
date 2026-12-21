@@ -26,7 +26,7 @@ Gorp was built for the common case where that gate is all you need: a handful of
 - Per-issuer algorithm and audience policy, plus optional route-level `allowed_issuers` / `allowed_audiences`
 - JWKS discovery with conditional refresh (`ETag` / `If-None-Match`, `Last-Modified`, `Cache-Control: max-age` capped at TTL), background refresh, non-blocking unknown-`kid` refresh with cooldown, pre-validated key cache, and admin/metrics visibility
 - Claims validation (`iss`, `aud`, `exp`, `nbf`, `iat`, clock skew) and required scopes per route
-- Configurable inbound header allowlist (global or per-route), YAML/JSON list or `allowed_headers` object
+- Configurable inbound header allowlist (global or per-route), inline in the main YAML config
 - Configurable identity header names, extra claim-to-header mappings, and response header strip/set hygiene
 - Protocol limits: max header bytes, max URL length, max request body size, read/write timeouts, request ID propagation/generation
 - Multiple upstreams per route with round-robin balancing, passive health tracking, half-open all-down probe gate, pooled transports shared across reloads, and bounded retries for bodyless idempotent requests
@@ -80,7 +80,7 @@ gorp --version
 
 `--check-config` validates YAML, semantic rules, and the allowlist offline. `--check-config-deep` additionally fetches every issuer's JWKS (bounded by per-issuer `refresh_timeout` and a 10s wall clock), requires at least one usable key per issuer for its configured algorithms and the RSA floor, and constructs the verifier and proxy handler without binding listeners; use it for deploy gating.
 
-See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/headers.allowlist.example.yaml`](configs/headers.allowlist.example.yaml) for a complete example.
+See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) for a complete example.
 
 ### Environment overrides
 
@@ -90,11 +90,10 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) and [`configs/heade
 - `GORP_LOG_LEVEL`
 - `GORP_TOKEN_CLOCK_SKEW`
 - `GORP_TOKEN_MAX_SIZE_BYTES`
-- `GORP_HEADERS_ALLOWLIST_FILE`
 
 ### Hot reload and graceful shutdown
 
-- Configuration is reloaded atomically when the main config file or referenced allowlist file changes (polled about every 2s) or on `SIGHUP` on Unix.
+- Configuration is reloaded atomically when the main config file changes (polled about every 2s) or on `SIGHUP` on Unix.
 - Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`), `admin.pprof_enabled`, and `logging.level` are immutable on reload; changes are rejected and the active config remains in place.
 - On reload, the new config must pass validation and initial JWKS fetches; on failure the previous state stays active. The result is logged and exposed via `gorp_config_reloads_total{result=...}`, `gorp_config_generation`, and `/admin/status`.
 - On shutdown signal, readiness immediately returns `503 {"status":"not_ready","reason":"draining"}`, Gorp waits `server.drain_delay`, then gracefully shuts down within `server.shutdown_timeout`.
@@ -147,7 +146,7 @@ Algorithm policy is enforced per issuer against the intersection with the global
 
 ```yaml
 headers:
-  allowlist_file: "headers.allowlist.yaml" # relative to this config file, or absolute
+  allowlist: [Accept, Accept-Encoding, Accept-Language, Content-Type, User-Agent, X-Request-Id] # inline global allowlist
   identity:
     authenticated: "X-Gorp-Authenticated"
     subject: "X-Gorp-Subject"
@@ -164,23 +163,9 @@ headers:
       X-Content-Type-Options: nosniff
 ```
 
-**Inbound header handling:** without a `headers.allowlist_file`, Gorp strips `X-Gorp-*`, `Authorization`, `Proxy-Authorization`, configured identity headers, and hop-by-hop headers, then passes through all other client headers (it logs a startup/reload warning recommending an allowlist for production). Routes can set `forward_authorization: true` to forward the incoming `Authorization` header unchanged (after verification on authenticated routes; `Proxy-Authorization` is still stripped). With an allowlist configured, only listed client headers pass; `Authorization` remains non-allowlistable and is only forwarded when `forward_authorization` is enabled. A route-level `header_allowlist` overrides the global list (including `[]` to drop all client headers on that route). Hop-by-hop headers and `X-Gorp-*` are rejected in allowlists. Gorp-injected identity headers always pass regardless of the allowlist. Go's transport may still add `X-Forwarded-For`, request ID, and default `User-Agent`/`Accept-Encoding` when absent. See [`docs/headers.md`](docs/headers.md#forwarding-authorization).
+**Inbound header handling:** without `headers.allowlist`, Gorp strips `X-Gorp-*`, `Authorization`, `Proxy-Authorization`, configured identity headers, and hop-by-hop headers, then passes through all other client headers (it logs a startup/reload warning recommending an allowlist for production). Routes can set `forward_authorization: true` to forward the incoming `Authorization` header unchanged (after verification on authenticated routes; `Proxy-Authorization` is still stripped). With an allowlist configured, only listed client headers pass; `Authorization` remains non-allowlistable and is only forwarded when `forward_authorization` is enabled. A route-level `header_allowlist` overrides the global list (including `[]` to drop all client headers on that route). Hop-by-hop headers and `X-Gorp-*` are rejected in allowlists. Gorp-injected identity headers always pass regardless of the allowlist. Go's transport may still add `X-Forwarded-For`, request ID, and default `User-Agent`/`Accept-Encoding` when absent. See [`docs/headers.md`](docs/headers.md#forwarding-authorization).
 
-**Allowlist file formats (YAML or JSON):**
-
-```yaml
-allowed_headers: [Accept, Content-Type, X-Request-Id]
-```
-
-```yaml
-- Accept
-- Content-Type
-- X-Request-Id
-```
-
-```json
-{"allowed_headers": ["Accept", "Content-Type", "X-Request-Id"]}
-```
+**Allowlist:** set `headers.allowlist: []` to drop all client headers, or omit `headers.allowlist` entirely for pass-through mode.
 
 ### Routes
 

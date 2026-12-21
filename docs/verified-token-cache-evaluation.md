@@ -1,6 +1,6 @@
 # Verified-token cache evaluation
 
-**Decision: no-go for v0.1 (deferred).** Gorp keeps full compact-JWS verification on every authenticated request and does not add a verified-token cache now. The decision and its rationale are also recorded in the [tuning checklist](performance.md#tuning-checklist).
+**Decision: no-go for v0.1 (deferred); implemented for v0.2 as opt-in, default off.** The v0.1 decision below stands for v0.1: full compact-JWS verification on every authenticated request remains the default and only behaviour unless an operator explicitly enables `token.verified_cache`. In v0.2 the maintainer accepted the bounded revocation/rotation lag for operators who opt in (see [What's coming in v0.2](roadmap.md#verified-token-cache-opt-in-default-off)), implemented with the safeguards in the "Conditions to revisit" checklist: SHA-256(token)+issuer+policy-generation keys, successes only, TTL clamped to `min(cap, exp + clock_skew − now)` with no sliding renewal, hard entry/byte caps with LRU eviction, `max_key_age` gating on hits, hit/miss/eviction counters only, per-request route policy enforcement, and an empty cache on hot reload. The decision and its rationale are also recorded in the [tuning checklist](performance.md#tuning-checklist).
 
 This page records the evaluation requested for an optional, default-off cache of successful verifications: profile evidence, a hit-rate model, the memory bound, and the security trade-off. It is intended to prevent revisiting the idea without new evidence.
 

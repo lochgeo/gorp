@@ -26,7 +26,13 @@ token:
   algorithms: [ES256, PS256, ML-DSA-65]
 
 headers:
-  allowlist_file: "high-volume.allowlist.yaml"
+  allowlist:
+    - Accept
+    - Accept-Encoding
+    - Accept-Language
+    - Content-Type
+    - User-Agent
+    - X-Request-Id
   identity:
     extra_claims:
       X-Gorp-Tenant: tenant_id

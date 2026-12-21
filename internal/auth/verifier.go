@@ -39,6 +39,8 @@ type Verifier struct {
 	maxSize     int
 	now         func() time.Time
 	extraClaims map[string]string
+	// verifiedCache is nil unless token.verified_cache.enabled is set.
+	verifiedCache *verifiedTokenCache
 }
 
 // NewVerifier builds a verifier from validated configuration and a JWKS manager.
@@ -85,7 +87,7 @@ func NewVerifier(cfg *config.Config, jwks *JWKSManager, now func() time.Time, m 
 	for header, claim := range cfg.Headers.Identity.ExtraClaims {
 		extraClaims[header] = claim
 	}
-	return &Verifier{
+	v := &Verifier{
 		jwks:        jwks,
 		metrics:     m,
 		policies:    policies,
@@ -95,6 +97,19 @@ func NewVerifier(cfg *config.Config, jwks *JWKSManager, now func() time.Time, m 
 		now:         now,
 		extraClaims: extraClaims,
 	}
+	if cfg.Token.VerifiedCache.Enabled {
+		v.verifiedCache = newVerifiedTokenCache(cfg.Token.VerifiedCache, policyGeneration(cfg, policies), m)
+	}
+	return v
+}
+
+// VerifiedCacheStats returns a counts-only snapshot of the verified-token
+// cache, or Enabled=false when the cache is not configured.
+func (v *Verifier) VerifiedCacheStats() VerifiedCacheStats {
+	if v == nil || v.verifiedCache == nil {
+		return VerifiedCacheStats{Enabled: false}
+	}
+	return v.verifiedCache.stats()
 }
 
 func (v *Verifier) failure(issuer, alg, reason, message string) *AuthError {
@@ -179,6 +194,27 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token segments are not canonically encoded")
 	}
 
+	// Verified-token cache lookup: only after size limits and issuer/policy
+	// scoping above, and only for a token byte-identical to one admitted by
+	// a full successful verification under this policy generation. A hit
+	// skips JWKS lookup and signature/claims verification; route-level
+	// authorization in the proxy still runs per request on the returned
+	// identity. Hits are served only while the issuer's keys are usable
+	// (within max_key_age when configured), so the cache cannot extend
+	// trust beyond the fail-closed staleness bound.
+	var cacheKey verifiedCacheKey
+	if v.verifiedCache != nil {
+		cacheKey = v.verifiedCache.keyFor(token, policy.issuer)
+		nowPeek := v.now()
+		if v.jwks.Usable(policy.issuer) {
+			if cached, ok := v.verifiedCache.get(cacheKey, nowPeek); ok {
+				return cached, nil
+			}
+		} else {
+			v.verifiedCache.recordMiss(policy.issuer)
+		}
+	}
+
 	// Parse and sanitize the JWS with go-jose (per-issuer alg allowlist,
 	// crit handling, header validation). The peek above only selected the
 	// issuer policy from untrusted claims; ParseSigned is the authoritative
@@ -229,7 +265,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, alg, ReasonBadSignature, "token signature verification failed")
 	}
 
-	identity, claimErr := parseAndValidateClaims(payload, policy.issuer, policy.audiences, v.skew, v.maxLifetime, v.now(), v.extraClaims)
+	now := v.now()
+	identity, claimErr := parseAndValidateClaims(payload, policy.issuer, policy.audiences, v.skew, v.maxLifetime, now, v.extraClaims)
 	if claimErr != nil {
 		claimErr.Algorithm = alg
 		v.metrics.IncAuthFailure(policy.issuer, alg, claimErr.Reason)
@@ -237,6 +274,20 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 	}
 	identity.Algorithm = alg
 	identity.KeyID = kid
+	if v.verifiedCache != nil {
+		// Admit successes only (every failure path above returned).
+		// TTL is clamped to the token's accepted validity window so a
+		// cached entry can never outlive exp+clock_skew; an already
+		// expired-at-boundary token (deadline <= now) is not stored,
+		// but the verified identity is still returned for this request.
+		deadline := now.Add(v.verifiedCache.ttl)
+		if expDeadline := identity.TokenExpiry.Add(v.skew); expDeadline.Before(deadline) {
+			deadline = expDeadline
+		}
+		if deadline.After(now) {
+			v.verifiedCache.put(cacheKey, identity, deadline)
+		}
+	}
 	return identity, nil
 }
 

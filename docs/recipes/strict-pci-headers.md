@@ -11,13 +11,13 @@ A cardholder-data environment (PCI-DSS-style controls) needs a gateway layer wit
 - Some routes accept no client headers at all except correlation IDs; write routes need `Content-Type` and `Idempotency-Key`.
 - Access logging at Gorp must be off; audit comes from upstream services using the propagated request/correlation IDs.
 
-Reference configuration: [`examples/strict-pci.yaml`](../examples/strict-pci.yaml) and [`examples/strict-pci.allowlist.yaml`](../examples/strict-pci.allowlist.yaml).
+Reference configuration: [`examples/strict-pci.yaml`](../examples/strict-pci.yaml).
 
 ## Design
 
 | Control | Implementation |
 |---|---|
-| Default header surface | Global allowlist file allows only `Accept`, `X-Request-Id`, `X-Correlation-Id`. Every route either inherits this or narrows it further. |
+| Default header surface | Global inline allowlist allows only `Accept`, `X-Request-Id`, `X-Correlation-Id`. Every route either inherits this or narrows it further. |
 | No-header routes | `/health` and `/` fallback use `header_allowlist: []` — all client headers dropped; identity headers still injected where auth applies. |
 | Route-specific needs | `/v1/cards` adds only `Content-Type` and `Idempotency-Key`; `/v2/reporting` inherits the global minimal list. |
 | Custom identity namespace | `headers.identity` renames all seven identity headers to `X-Bank-*`; inbound copies of those names plus all legacy `X-Gorp-*` headers are stripped before injection. |
@@ -34,7 +34,7 @@ Reference configuration: [`examples/strict-pci.yaml`](../examples/strict-pci.yam
 
 ```yaml
 headers:
-  allowlist_file: "strict-pci.allowlist.yaml"
+  allowlist: [Accept, X-Request-Id, X-Correlation-Id]
   identity:
     authenticated: "X-Bank-Authenticated"
     subject: "X-Bank-Subject"
@@ -96,16 +96,7 @@ routes:
     max_in_flight: 200
 ```
 
-`examples/strict-pci.allowlist.yaml`:
-
-```yaml
-allowed_headers:
-  - Accept
-  - X-Request-Id
-  - X-Correlation-Id
-```
-
-Note `/v2/reporting` has no `header_allowlist`, so it inherits the global file list. `/v1/cards` replaces it with its own list. `/` explicitly drops all client headers. This demonstrates the three allowlist modes in one config.
+Note `/v2/reporting` has no `header_allowlist`, so it inherits the global list. `/v1/cards` replaces it with its own list. `/` explicitly drops all client headers. This demonstrates the three allowlist modes in one config.
 
 ## Upstream identity contract
 
