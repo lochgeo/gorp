@@ -9,7 +9,7 @@ This page describes the planned direction for the **v0.2.x** series. Nothing her
 3. **An opt-in verified-token cache.** Ship the cache evaluated in [Verified-token cache evaluation](verified-token-cache-evaluation.md) as a default-off option, with the safeguards from that evaluation built in from day one (see below). The v0.1 no-go decision stands for v0.1; for v0.2 the maintainer has accepted the bounded revocation/rotation lag for operators who opt in, in exchange for removing most signature-verification CPU for token-reusing workloads.
 4. **Make header forwarding explicit (breaking).** Fulfil the promise already documented in [Configuration](configuration.md) and [Headers](headers.md): a config must declare its forwarding intent — an allowlist, or an explicit pass-through opt-in — instead of silently passing non-reserved client headers through with only a warning.
 
-Explicitly **not** in v0.2.x, so the surface stays small: TLS termination, token introspection, JWE, WAF/body inspection, response caching, weighted or least-connections balancing, active upstream health checks, and clustered/distributed state or rate limiting. Those remain governed by the [scope and non-goals](README.md#scope-and-non-goals-v01), minus the HTTP/2 item below.
+Explicitly **not** in v0.2.x, so the surface stays small: TLS termination, token introspection, JWE, WAF/body inspection, response caching, weighted or least-connections balancing, active upstream health checks, and clustered/distributed state or rate limiting. Those remain governed by the [scope and non-goals](README.md#scope-and-non-goals), minus the HTTP/2 item below.
 
 ## Performance: allocations and memory first
 

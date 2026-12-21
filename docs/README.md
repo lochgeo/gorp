@@ -61,19 +61,19 @@ This documentation describes the configuration and behavior of the Gorp code in 
 2. [Performance and sizing](performance.md)
 3. [Troubleshooting](troubleshooting.md) — sections *Overload* and *Upstream errors*
 
-## Scope and non-goals (v0.1)
+## Scope and non-goals
 
 Gorp deliberately stays small and keeps the request path predictable:
 
-- **Included:** compact JWS verification, JWKS caching/refresh, claims/scope/issuer/audience policies, header allowlists and identity injection, response header hygiene, route `preserve_host`, multi-upstream round-robin with passive health and an all-down half-open probe gate, bounded retries for bodyless idempotent requests, request limits (header size, URL length, body size), read/write/upstream/request timeouts, overload protection (global and per-route max in-flight), per-client-IP token-bucket rate limiting (`server.rate_limit_per_second` / `burst`), pooled route transports shared across hot reloads for unchanged routes, hot reload, graceful drain, Prometheus metrics, admin endpoints, sampled access logs.
+- **Included:** compact JWS verification, JWKS caching/refresh, an opt-in verified-token cache (default off), opt-in HTTP/2 prior-knowledge (h2c) ingress on the proxy listener, claims/scope/issuer/audience policies, header allowlists and identity injection, response header hygiene, route `preserve_host`, multi-upstream round-robin with passive health and an all-down half-open probe gate, bounded retries for bodyless idempotent requests, request limits (header size, URL length, body size), read/write/upstream/request timeouts, overload protection (global and per-route max in-flight), per-client-IP token-bucket rate limiting (`server.rate_limit_per_second` / `burst`), pooled route transports shared across hot reloads for unchanged routes, hot reload, graceful drain, Prometheus metrics, admin endpoints, sampled access logs.
 - **Not included:** TLS termination (terminate at ingress/mesh), token introspection, JWE/encrypted tokens, response caching, WAF/DLP body inspection, weighted or least-connections load balancing, active upstream health checks, clustered/distributed rate limiting (the per-IP limiter is local to each process), clustering/distributed state, or custom CA/mTLS settings for upstreams.
 - Gorp never handles private signing keys and does not forward the client's `Authorization` header upstream by default; a route can opt in with `forward_authorization: true` when its upstream requires the original token (see [Headers](headers.md#forwarding-authorization)).
 
-### Protocol scope (v0.1)
+### Protocol scope
 
-- **Listeners:** plain HTTP/1.1 (cleartext). Gorp does not terminate TLS; terminate TLS at the ingress, load balancer, or service mesh.
-- **WebSocket upgrades:** HTTP/1.1 `Upgrade` handshakes are tunneled to upstreams through `httputil.ReverseProxy` (covered by a 101 Switching Protocols echo test through the real proxy handler). Passthrough relies on pass-through header mode (the default when no header allowlist is configured); a configured header allowlist strips the hop-by-hop `Connection`/`Upgrade` headers (they cannot be allowlisted), so WebSocket upgrades are not supported with a header allowlist in v0.1.
-- **No HTTP/2, h2c, or gRPC ingress:** listeners serve HTTP/1.1 only. HTTP/2 (including cleartext h2c) and gRPC are not supported in v0.1; TLS/ALPN termination stays at the ingress or service mesh.
+- **Listeners:** cleartext HTTP/1.1 everywhere, plus opt-in HTTP/2 prior knowledge (h2c) on the proxy listener (`server.http2_enabled`, default off); the metrics and admin listeners stay HTTP/1.1. Gorp does not terminate TLS (including HTTP/2 over TLS); terminate TLS/ALPN at the ingress, load balancer, or service mesh.
+- **WebSocket upgrades:** HTTP/1.1 `Upgrade` handshakes are tunneled to upstreams through `httputil.ReverseProxy` (covered by a 101 Switching Protocols echo test through the real proxy handler). Passthrough relies on pass-through header mode (the default when no header allowlist is configured); a configured header allowlist strips the hop-by-hop `Connection`/`Upgrade` headers (they cannot be allowlisted), so WebSocket upgrades are not supported with a header allowlist. WebSocket is an HTTP/1.1 upgrade only and is not available over HTTP/2.
+- **HTTP/2 and gRPC:** HTTP/2 prior knowledge (h2c) ingress is opt-in on the proxy listener. gRPC-specific handling (end-to-end HTTP/2 streaming/trailer semantics) is not supported or tested yet.
 - **W3C Trace Context:** `traceparent` and `tracestate` are forwarded like ordinary client headers in pass-through header mode. In allowlist mode they are stripped unless explicitly listed in `headers.allowlist` or a route `header_allowlist`; add both headers to the allowlist if upstreams need them.
 
 ## Conventions used in these docs

@@ -15,17 +15,19 @@
 
 **Gorp — Go Reverse Proxy** — is a lightweight, single-binary HTTP reverse proxy written in Go. It sits behind a TLS-terminating ingress or load balancer inside your trusted network, verifies compact JWS access tokens locally against the issuer's cached JWKS keys, enforces issuer/audience/scope policy per route, and only then forwards the request upstream — replacing the client's credentials with trusted identity headers your services can rely on.
 
-Gorp was built for the common case where that gate is all you need: a handful of APIs behind an ingress, tokens issued by one or more known issuers, and a hard requirement that invalid tokens never reach your services. Full API gateways and service-mesh data planes can do this job, but they also bring a control plane, a database or etcd, a plugin ecosystem, and dynamic-configuration machinery — every one of which is operational burden and attack surface that has nothing to do with verifying a token. Gorp deliberately does one job with a very tiny surface: one static binary, one YAML config, no database, no control plane, no clustering, no plugins to load, and no per-request introspection call to an identity provider. The trade-off is explicit — plain HTTP/1.1 only, no TLS termination, no HTTP/2/gRPC — in exchange for behaviour that is small enough to audit, predictable under tight CPU limits, and fail-closed when keys or config cannot be trusted. See [Comparing Gorp with other reverse proxies](docs/comparison.md) for how that trade-off compares with Envoy, NGINX, Traefik, Kong, APISIX, and oauth2-proxy, including published benchmarks.
+Gorp was built for the common case where that gate is all you need: a handful of APIs behind an ingress, tokens issued by one or more known issuers, and a hard requirement that invalid tokens never reach your services. Full API gateways and service-mesh data planes can do this job, but they also bring a control plane, a database or etcd, a plugin ecosystem, and dynamic-configuration machinery — every one of which is operational burden and attack surface that has nothing to do with verifying a token. Gorp deliberately does one job with a very tiny surface: one static binary, one YAML config, no database, no control plane, no clustering, no plugins to load, and no per-request introspection call to an identity provider. The trade-off is explicit — cleartext HTTP/1.1 (plus opt-in HTTP/2 prior knowledge), no TLS termination, no gRPC-specific handling — in exchange for behaviour that is small enough to audit, predictable under tight CPU limits, and fail-closed when keys or config cannot be trusted. See [Comparing Gorp with other reverse proxies](docs/comparison.md) for how that trade-off compares with Envoy, NGINX, Traefik, Kong, APISIX, and oauth2-proxy, including published benchmarks.
 
 **Documentation:** <https://lochgeo.github.io/gorp/>
 
 ## Features
 
 - HTTP reverse proxy with longest-prefix routing
+- Optional HTTP/2 prior-knowledge (h2c) ingress on the proxy listener (`server.http2_enabled`), alongside HTTP/1.1 on the same cleartext port; TLS still terminates in front of Gorp
 - Compact JWS verification: `PS256`, `PS384`, `RS256`, `ES256`, `ES384`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `EdDSA`
 - Per-issuer algorithm and audience policy, plus optional route-level `allowed_issuers` / `allowed_audiences`
 - JWKS discovery with conditional refresh (`ETag` / `If-None-Match`, `Last-Modified`, `Cache-Control: max-age` capped at TTL), background refresh, non-blocking unknown-`kid` refresh with cooldown, pre-validated key cache, and admin/metrics visibility
 - Claims validation (`iss`, `aud`, `exp`, `nbf`, `iat`, clock skew) and required scopes per route
+- Optional verified-token cache (default off): skips signature re-verification for recently verified tokens within bounded TTL/entry/byte caps, for token-reusing workloads; route authorization still runs per request, and hits stop being served once issuer keys are stale
 - Configurable inbound header allowlist (global or per-route), inline in the main YAML config
 - Configurable identity header names, extra claim-to-header mappings, and response header strip/set hygiene
 - Protocol limits: max header bytes, max URL length, max request body size, read/write timeouts, request ID propagation/generation
@@ -38,11 +40,11 @@ Gorp was built for the common case where that gate is all you need: a handful of
 
 > **FIPS note:** ML-DSA support implements the FIPS 204 algorithm; Gorp itself is not a FIPS 140-3 validated cryptographic module.
 
-## Protocol scope (v0.1)
+## Protocol scope
 
-- Listeners are plain HTTP/1.1 (cleartext); terminate TLS at an ingress, load balancer, or service mesh.
-- WebSocket `Upgrade` passthrough is supported in pass-through header mode (no header allowlist) and covered by a 101 Switching Protocols echo test; a configured allowlist strips the non-allowlistable hop-by-hop `Connection`/`Upgrade` headers, so WebSocket upgrades require pass-through in v0.1.
-- No HTTP/2, h2c, or gRPC ingress in v0.1; gRPC requires HTTP/2 end-to-end and is out of scope.
+- Listeners are cleartext: HTTP/1.1 everywhere, plus opt-in HTTP/2 prior knowledge (h2c) on the proxy listener (`server.http2_enabled`, default off); the metrics and admin listeners stay HTTP/1.1. Terminate TLS at an ingress, load balancer, or service mesh — Gorp does not terminate TLS, including HTTP/2 over TLS.
+- WebSocket `Upgrade` passthrough is supported in pass-through header mode (no header allowlist) and covered by a 101 Switching Protocols echo test; a configured allowlist strips the non-allowlistable hop-by-hop `Connection`/`Upgrade` headers, so WebSocket upgrades require pass-through mode. WebSocket is an HTTP/1.1 upgrade only and is not available over HTTP/2.
+- HTTP/2 cleartext (h2c) ingress serves prior-knowledge HTTP/2 alongside HTTP/1.1 on the proxy listener. gRPC-specific handling (end-to-end HTTP/2 streaming/trailer semantics) is not supported or tested yet and remains out of scope.
 - `traceparent`/`tracestate` are forwarded in pass-through mode and stripped in allowlist mode unless explicitly allowlisted.
 
 ## Documentation
@@ -85,11 +87,17 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) for a complete exam
 ### Environment overrides
 
 - `GORP_SERVER_LISTEN`
+- `GORP_SERVER_HTTP2_ENABLED`
 - `GORP_METRICS_LISTEN`
 - `GORP_ADMIN_LISTEN`
 - `GORP_LOG_LEVEL`
 - `GORP_TOKEN_CLOCK_SKEW`
 - `GORP_TOKEN_MAX_SIZE_BYTES`
+- `GORP_TOKEN_MIN_RSA_BITS`
+- `GORP_TOKEN_VERIFIED_CACHE_ENABLED`
+- `GORP_TOKEN_VERIFIED_CACHE_MAX_ENTRIES`
+- `GORP_TOKEN_VERIFIED_CACHE_MAX_BYTES`
+- `GORP_TOKEN_VERIFIED_CACHE_TTL`
 
 ### Hot reload and graceful shutdown
 
@@ -105,6 +113,7 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) for a complete exam
 ```yaml
 server:
   listen: ":8080"
+  http2_enabled: false               # also serve HTTP/2 prior knowledge (h2c) on this listener; startup-only (not reloadable)
   max_header_bytes: 1048576
   max_request_body_bytes: 10485760   # 0 = unlimited
   max_url_length: 8192               # 0 = unlimited; returns 414 when exceeded
@@ -131,6 +140,11 @@ token:
   clock_skew: 30s
   max_size_bytes: 12288
   algorithms: [PS256, PS384, RS256, ES256, ES384, ML-DSA-44, ML-DSA-65, ML-DSA-87, EdDSA]
+  verified_cache:                  # optional; default off
+    enabled: false
+    max_entries: 10000             # 0 = default
+    max_bytes: 16777216            # 0 = default
+    ttl: 30s                       # cap, clamped to token expiry
 issuers:
   - issuer: "https://issuer.example.com"
     jwks_url: "https://issuer.example.com/.well-known/jwks.json"
@@ -208,6 +222,7 @@ Route matching is longest prefix. Multiple upstreams are selected round-robin, s
 - `gorp_auth_failures_total{issuer,alg,reason}`
 - `gorp_requests_rejected_total{route,reason}`
 - `gorp_jwks_refreshes_total{issuer,result}` (`success`, `not_modified`, `error`)
+- `gorp_verified_token_cache_hits_total{issuer}`, `gorp_verified_token_cache_misses_total{issuer}`, `gorp_verified_token_cache_evictions_total{issuer}`, `gorp_verified_token_cache_entries`, `gorp_verified_token_cache_bytes` (only when `token.verified_cache.enabled` is true)
 - `gorp_jwks_cached_keys{issuer}`, `gorp_jwks_age_seconds{issuer}`, `gorp_jwks_last_success_timestamp_seconds{issuer}`
 - `gorp_upstream_request_duration_seconds{route}`, `gorp_upstream_errors_total{route}`
 - `gorp_config_reloads_total{result}`, `gorp_config_last_reload_success_timestamp_seconds`, `gorp_config_generation`
