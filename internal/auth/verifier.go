@@ -2,20 +2,22 @@ package auth
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/go-jose/go-jose/v4"
 
 	"github.com/lochgeo/gorp/internal/algset"
 	"github.com/lochgeo/gorp/internal/config"
@@ -23,10 +25,9 @@ import (
 )
 
 type issuerPolicy struct {
-	issuer      string
-	audiences   map[string]struct{}
-	allowed     map[string]jose.SignatureAlgorithm
-	allowedJOSE []jose.SignatureAlgorithm
+	issuer    string
+	audiences map[string]struct{}
+	allowed   map[string]struct{}
 }
 
 // Verifier validates compact JWS access tokens against configured issuers.
@@ -65,7 +66,7 @@ func NewVerifier(cfg *config.Config, jwks *JWKSManager, now func() time.Time, m 
 		policy := &issuerPolicy{
 			issuer:    iss.Issuer,
 			audiences: make(map[string]struct{}, len(iss.Audiences)),
-			allowed:   make(map[string]jose.SignatureAlgorithm, len(effective)),
+			allowed:   make(map[string]struct{}, len(effective)),
 		}
 		for _, aud := range iss.Audiences {
 			policy.audiences[aud] = struct{}{}
@@ -74,12 +75,7 @@ func NewVerifier(cfg *config.Config, jwks *JWKSManager, now func() time.Time, m 
 			if _, ok := effective[alg]; !ok {
 				continue
 			}
-			joseAlg, ok := algset.ToJOSE(alg)
-			if !ok {
-				continue
-			}
-			policy.allowed[alg] = joseAlg
-			policy.allowedJOSE = append(policy.allowedJOSE, joseAlg)
+			policy.allowed[alg] = struct{}{}
 		}
 		policies[iss.Issuer] = policy
 	}
@@ -178,19 +174,19 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 
 	// RFC 7797 unencoded-payload (b64) and crit extensions are not
 	// supported: fail closed on their presence instead of interpreting
-	// them under divergent signing-input semantics. go-jose independently
-	// rejects unsupported crit values at ParseSigned; this gate also
-	// covers crit:["b64"] forms go-jose would otherwise process.
+	// them under divergent signing-input semantics. Verification below
+	// signs over the exact received header segment, so any crit/b64
+	// extension would need dedicated handling we deliberately do not do.
 	if len(header.Critical) > 0 || len(header.B64) > 0 {
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "unsupported crit/b64 header extension")
 	}
-	// Reject non-canonical base64url segments (non-zero trailing bits in
-	// the final character). The signature covers the exact received
-	// encoding (RFC 7515 Section 5.2); go-jose re-encodes decoded bytes
-	// when verifying, which would otherwise accept malleated segments
-	// that decode to the same header/payload.
-	if base64.RawURLEncoding.EncodeToString(headerBytes) != token[:dot1] ||
-		base64.RawURLEncoding.EncodeToString(payloadBytes) != token[dot1+1:dot2] {
+	// Reject non-canonical base64url header/payload segments (characters
+	// outside the URL alphabet, or non-zero trailing bits in the final
+	// character). Verification below signs over the exact received
+	// segments, so a malleated segment would fail signature checks
+	// regardless; this keeps the rejection reason stable as
+	// invalid_token instead of bad_signature.
+	if !canonicalBase64URLSegment(token[:dot1]) || !canonicalBase64URLSegment(token[dot1+1:dot2]) {
 		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token segments are not canonically encoded")
 	}
 
@@ -215,31 +211,18 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		}
 	}
 
-	// Parse and sanitize the JWS with go-jose (per-issuer alg allowlist,
-	// crit handling, header validation). The peek above only selected the
-	// issuer policy from untrusted claims; ParseSigned is the authoritative
-	// parse, and Verify below is the only signature-verification path.
-	jwsObj, err := jose.ParseSigned(token, policy.allowedJOSE)
-	if err != nil {
-		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token JWS is invalid")
-	}
-	if len(jwsObj.Signatures) != 1 {
-		return nil, v.failure(policy.issuer, header.Algorithm, ReasonInvalidToken, "token must contain exactly one signature")
-	}
-	hdr := jwsObj.Signatures[0].Header
-	alg := hdr.Algorithm
-	if alg == "" {
-		alg = header.Algorithm
-	}
-	if _, ok := policy.allowed[alg]; !ok {
-		return nil, v.failure(policy.issuer, alg, ReasonUnsupportedAlg, "token algorithm is not allowed for this issuer")
-	}
-	kid := hdr.KeyID
-	if kid == "" {
-		kid = header.KeyID
-	}
+	// The header parse and policy checks above are authoritative: the
+	// signature is verified directly with stdlib crypto over the exact
+	// received signing input (token[:dot2], RFC 7515 Section 5.2), which
+	// avoids re-parsing and re-encoding the token per verification.
+	alg := header.Algorithm
+	kid := header.KeyID
 	if kid == "" {
 		return nil, v.failure(policy.issuer, alg, ReasonInvalidToken, "token key id is missing")
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(token[dot2+1:])
+	if err != nil {
+		return nil, v.failure(policy.issuer, alg, ReasonInvalidToken, "token JWS is invalid")
 	}
 
 	prepared, err := v.jwks.Lookup(ctx, policy.issuer, kid)
@@ -260,13 +243,12 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		return nil, v.failure(policy.issuer, alg, keyErr.Reason, keyErr.Message)
 	}
 
-	payload, err := jwsObj.Verify(prepared.Key)
-	if err != nil {
+	if !verifySignature(alg, prepared.Key, token[:dot2], signature) {
 		return nil, v.failure(policy.issuer, alg, ReasonBadSignature, "token signature verification failed")
 	}
 
 	now := v.now()
-	identity, claimErr := parseAndValidateClaims(payload, policy.issuer, policy.audiences, v.skew, v.maxLifetime, now, v.extraClaims)
+	identity, claimErr := parseAndValidateClaims(payloadBytes, policy.issuer, policy.audiences, v.skew, v.maxLifetime, now, v.extraClaims)
 	if claimErr != nil {
 		claimErr.Algorithm = alg
 		v.metrics.IncAuthFailure(policy.issuer, alg, claimErr.Reason)
@@ -289,6 +271,109 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		}
 	}
 	return identity, nil
+}
+
+const base64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+var base64URLValues = func() (table [256]int8) {
+	for i := range table {
+		table[i] = -1
+	}
+	for i := 0; i < len(base64URLAlphabet); i++ {
+		table[base64URLAlphabet[i]] = int8(i)
+	}
+	return table
+}()
+
+// canonicalBase64URLSegment reports whether seg is the canonical
+// raw-base64url encoding of its decoded bytes: only URL-alphabet
+// characters (the decoder additionally tolerates newlines, which this
+// rejects), and zero trailing bits in the final character when the
+// segment length leaves unused bits (length % 4 == 2 or 3).
+func canonicalBase64URLSegment(seg string) bool {
+	for i := 0; i < len(seg); i++ {
+		if base64URLValues[seg[i]] < 0 {
+			return false
+		}
+	}
+	if len(seg) == 0 {
+		return true
+	}
+	last := base64URLValues[seg[len(seg)-1]]
+	switch len(seg) % 4 {
+	case 2:
+		return last&0x0f == 0
+	case 3:
+		return last&0x03 == 0
+	default:
+		return true
+	}
+}
+
+var (
+	pssOptionsSHA256 = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA256}
+	pssOptionsSHA384 = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA384}
+)
+
+// verifySignature checks signature over the exact received signing input
+// with stdlib crypto. prepared.Validate has already ensured the key type
+// matches alg, but assertions are repeated so a mismatch fails closed.
+func verifySignature(alg string, key any, signingInput string, signature []byte) bool {
+	switch alg {
+	case "RS256":
+		pub, ok := key.(*rsa.PublicKey)
+		if !ok || pub == nil {
+			return false
+		}
+		digest := sha256.Sum256([]byte(signingInput))
+		return rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], signature) == nil
+	case "PS256":
+		pub, ok := key.(*rsa.PublicKey)
+		if !ok || pub == nil {
+			return false
+		}
+		digest := sha256.Sum256([]byte(signingInput))
+		return rsa.VerifyPSS(pub, crypto.SHA256, digest[:], signature, pssOptionsSHA256) == nil
+	case "PS384":
+		pub, ok := key.(*rsa.PublicKey)
+		if !ok || pub == nil {
+			return false
+		}
+		digest := sha512.Sum384([]byte(signingInput))
+		return rsa.VerifyPSS(pub, crypto.SHA384, digest[:], signature, pssOptionsSHA384) == nil
+	case "ES256":
+		pub, ok := key.(*ecdsa.PublicKey)
+		if !ok || pub == nil || len(signature) != 64 {
+			return false
+		}
+		digest := sha256.Sum256([]byte(signingInput))
+		r := new(big.Int).SetBytes(signature[:32])
+		s := new(big.Int).SetBytes(signature[32:])
+		return ecdsa.Verify(pub, digest[:], r, s)
+	case "ES384":
+		pub, ok := key.(*ecdsa.PublicKey)
+		if !ok || pub == nil || len(signature) != 96 {
+			return false
+		}
+		digest := sha512.Sum384([]byte(signingInput))
+		r := new(big.Int).SetBytes(signature[:48])
+		s := new(big.Int).SetBytes(signature[48:])
+		return ecdsa.Verify(pub, digest[:], r, s)
+	case "EdDSA":
+		pub, ok := key.(ed25519.PublicKey)
+		if !ok || len(pub) != ed25519.PublicKeySize {
+			return false
+		}
+		return ed25519.Verify(pub, []byte(signingInput), signature)
+	case "ML-DSA-44", "ML-DSA-65", "ML-DSA-87":
+		pub, ok := key.(*mldsa.PublicKey)
+		if !ok || pub == nil {
+			return false
+		}
+		return mldsa.Verify(pub, []byte(signingInput), signature, nil) == nil
+	default:
+		return false
+	}
 }
 
 func validateKeyForAlg(alg string, key any, minRSABits int) *AuthError {

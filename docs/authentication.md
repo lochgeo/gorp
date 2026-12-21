@@ -14,7 +14,7 @@ Gorp verifies compact JWS access tokens locally using public keys fetched from e
 
 - **Compact JWS only:** three base64url parts `header.payload.signature`; JWS JSON serialization and JWE are rejected (`invalid_token`).
 - **Exactly one signature.**
-- **Protected header:** `alg` must be present and allowed for the token's issuer; `kid` must be present and non-empty (Gorp requires an explicit key ID). `typ` is not required or checked. Tokens carrying `crit` or `b64` header extensions (RFC 7797 unencoded payloads) are not supported and are rejected (`invalid_token`), as are non-canonical base64url segments. Signature parsing/verification is delegated to `go-jose`.
+- **Protected header:** `alg` must be present and allowed for the token's issuer; `kid` must be present and non-empty (Gorp requires an explicit key ID). `typ` is not required or checked. Tokens carrying `crit` or `b64` header extensions (RFC 7797 unencoded payloads) are not supported and are rejected (`invalid_token`), as are non-canonical base64url segments. The signature is verified directly with Go stdlib crypto over the exact received `header.payload` signing input (go-jose is used only to parse JWKS documents).
 - **Maximum size:** `token.max_size_bytes` (default 12288 bytes) applies to the token string, excluding `"Bearer "`. Larger tokens fail with `token_too_large`.
 - The token's `alg` must match the JWK's `alg` when the JWK declares one; if the JWK omits `alg`, the key is pre-validated against compatible algorithms.
 
