@@ -254,7 +254,7 @@ func (a *App) reloadLocked() (string, error) {
 		return sig, err
 	}
 	if !sameImmutableConfig(old.Config, cfg) {
-		err = fmt.Errorf("reload cannot change listeners, admin.pprof_enabled, or logging.level")
+		err = fmt.Errorf("reload cannot change listeners, server.http2_enabled, admin.pprof_enabled, or logging.level")
 		sig := failedAttemptSignature(files, a.configPath)
 		a.recordReload(err)
 		return sig, err
@@ -320,6 +320,7 @@ func (a *App) recordReload(err error) {
 
 func sameImmutableConfig(a, b *config.Config) bool {
 	return a.Server.Listen == b.Server.Listen &&
+		a.Server.HTTP2Enabled == b.Server.HTTP2Enabled &&
 		a.Metrics.Listen == b.Metrics.Listen &&
 		a.Admin.Listen == b.Admin.Listen &&
 		a.Admin.PprofEnabled == b.Admin.PprofEnabled &&
@@ -468,6 +469,7 @@ type adminStatus struct {
 	LastReloadAt         string            `json:"last_reload_at,omitempty"`
 	LastReloadError      string            `json:"last_reload_error,omitempty"`
 	Listeners            map[string]string `json:"listeners"`
+	HTTP2Enabled         bool              `json:"http2_enabled"`
 	Issuers              []string          `json:"issuers"`
 	JwksReady            bool              `json:"jwks_ready"`
 	HeaderAllowlist      bool              `json:"header_allowlist_configured"`
@@ -500,6 +502,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		Draining:             a.Draining(),
 		ConfigPath:           a.configPath,
 		Listeners:            map[string]string{"proxy": cfg.Server.Listen, "metrics": cfg.Metrics.Listen, "admin": cfg.Admin.Listen},
+		HTTP2Enabled:         cfg.Server.HTTP2Enabled,
 		Issuers:              st.JWKS.Issuers(),
 		JwksReady:            st.JWKS.Ready(),
 		HeaderAllowlist:      headerAllowlistConfigured,

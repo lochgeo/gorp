@@ -94,7 +94,7 @@ See [`configs/gorp.example.yaml`](configs/gorp.example.yaml) for a complete exam
 ### Hot reload and graceful shutdown
 
 - Configuration is reloaded atomically when the main config file changes (polled about every 2s) or on `SIGHUP` on Unix.
-- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`), `admin.pprof_enabled`, and `logging.level` are immutable on reload; changes are rejected and the active config remains in place.
+- Listener addresses (`server.listen`, `metrics.listen`, `admin.listen`), `server.http2_enabled`, `admin.pprof_enabled`, and `logging.level` are immutable on reload; changes are rejected and the active config remains in place.
 - On reload, the new config must pass validation and initial JWKS fetches; on failure the previous state stays active. The result is logged and exposed via `gorp_config_reloads_total{result=...}`, `gorp_config_generation`, and `/admin/status`.
 - On shutdown signal, readiness immediately returns `503 {"status":"not_ready","reason":"draining"}`, Gorp waits `server.drain_delay`, then gracefully shuts down within `server.shutdown_timeout`.
 

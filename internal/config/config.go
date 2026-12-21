@@ -66,7 +66,11 @@ type Config struct {
 
 // ServerConfig configures the public proxy listener and request limits.
 type ServerConfig struct {
-	Listen              string   `yaml:"listen"`
+	Listen string `yaml:"listen"`
+	// HTTP2Enabled serves HTTP/2 prior knowledge (h2c) alongside HTTP/1.1
+	// on the proxy listener. False (default) keeps the listener HTTP/1.1
+	// only. Startup-only: hot reload cannot change it.
+	HTTP2Enabled        bool     `yaml:"http2_enabled"`
 	MaxHeaderBytes      int      `yaml:"max_header_bytes"`
 	MaxRequestBodyBytes int64    `yaml:"max_request_body_bytes"`
 	MaxURLLength        int      `yaml:"max_url_length"`
@@ -499,6 +503,13 @@ func validHeaderValue(value string) bool {
 func (c *Config) ApplyEnv() error {
 	if v, ok := os.LookupEnv("GORP_SERVER_LISTEN"); ok {
 		c.Server.Listen = v
+	}
+	if v, ok := os.LookupEnv("GORP_SERVER_HTTP2_ENABLED"); ok {
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("GORP_SERVER_HTTP2_ENABLED: must be a boolean: %w", err)
+		}
+		c.Server.HTTP2Enabled = parsed
 	}
 	if v, ok := os.LookupEnv("GORP_METRICS_LISTEN"); ok {
 		c.Metrics.Listen = v

@@ -114,7 +114,7 @@ If you have long-lived streaming requests, either keep them shorter than `shutdo
 
 - Gorp polls the config file every ~2s by content hash.
 - Kubelet updates ConfigMap-backed volumes asynchronously; propagation to pods can take tens of seconds (or more depending on kubelet sync and cache). Gorp picks up the change after the file changes on disk and then validates/reloads atomically.
-- **Immutable fields:** `server.listen`, `metrics.listen`, `admin.listen`, and `admin.pprof_enabled`. Changing them in the ConfigMap causes the reload to be rejected; the old config stays active. Use a rollout for those changes.
+- **Immutable fields:** `server.listen`, `server.http2_enabled`, `metrics.listen`, `admin.listen`, and `admin.pprof_enabled`. Changing them in the ConfigMap causes the reload to be rejected; the old config stays active. Use a rollout for those changes.
 - **Reload requires JWKS success:** a new config with an unreachable issuer is rejected; pods continue on the old config until it is fixed and saved.
 - **Rollout is deterministic:** for critical changes or if you need immediate effect, update the ConfigMap and run:
 

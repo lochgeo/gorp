@@ -35,7 +35,7 @@ app.State
 On reload:
 
 1. The config file is read and validated again (including the inline `headers.allowlist`).
-2. Listener settings, `admin.pprof_enabled`, and `logging.level` must be unchanged; reload cannot rebind sockets, swap admin mux registration, or change the startup log level.
+2. Listener settings, `server.http2_enabled`, `admin.pprof_enabled`, and `logging.level` must be unchanged; reload cannot rebind sockets, swap admin mux registration, or change the startup log level.
 3. A new `JWKSManager`, `Verifier`, and `proxy.Handler` are built. During reload, **every issuer's initial JWKS fetch must succeed** (10s startup window) or the reload is rejected.
 4. On success the pointer is swapped, the generation increments, and the old JWKS refresher is cancelled. In-flight requests finish against the old state they started on. Route base `http.Transport`s live in an App-owned `TransportCache` keyed by transport-relevant route config (effective upstream URLs, `upstream_timeout`, pool sizes): unchanged routes keep their transport and pooled idle connections across reloads, while transports whose key disappears are evicted and their idle connections closed. Transports created by a failed state build are rolled back to the pre-build cache snapshot.
 5. On failure the old state stays active, the error is logged, and `gorp_config_reloads_total{result="error"}` increments.

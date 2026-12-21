@@ -975,6 +975,35 @@ func TestAppWatchConfigAndInlineAllowlist(t *testing.T) {
 	}
 }
 
+func TestReloadCannotChangeHTTP2Enabled(t *testing.T) {
+	env := newTestEnv(t)
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if a.State().Config.Server.HTTP2Enabled {
+		t.Fatal("http2_enabled should default to false")
+	}
+	gen := a.State().Generation
+
+	content := strings.Replace(env.configYAML("v2", time.Second), "  listen: \"127.0.0.1:18080\"\n", "  listen: \"127.0.0.1:18080\"\n  http2_enabled: true\n", 1)
+	if !strings.Contains(content, "http2_enabled: true") {
+		t.Fatal("http2_enabled insertion did not apply")
+	}
+	if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reload(); err == nil || !strings.Contains(err.Error(), "http2_enabled") {
+		t.Fatalf("expected http2_enabled reload error, got %v", err)
+	}
+	if got := a.State().Generation; got != gen {
+		t.Fatalf("reload changed generation to %d, want %d", got, gen)
+	}
+	if a.State().Config.Server.HTTP2Enabled {
+		t.Fatal("rejected reload still enabled HTTP/2")
+	}
+}
+
 func waitForGeneration(t *testing.T, a *App, want uint64) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
