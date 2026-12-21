@@ -200,6 +200,8 @@ GOMAXPROCS=4 go test -run '^$' -bench . -benchmem -benchtime=1s -count=6 ./inter
 
 Run the command on the reference laptop described above, or download `current.txt` from a green workflow run on `ubuntu-latest` and commit it as the baseline. Keep `GOMAXPROCS=4`, `-benchtime=1s`, and `-count=6` in sync with the workflow, commit the refreshed file (for example `perf(bench): refresh benchmark baseline`), and explain the reason in the PR description.
 
+Alongside the Windows reference baseline, `benchmarks/baseline-darwin-arm64.txt` holds the same invocation captured on darwin/arm64 (Apple M4) for local comparisons on Apple Silicon — refresh it with the same command, substituting the output path, and keep it in sync when benchmarks or the toolchain change. CI continues to gate against `benchmarks/baseline.txt` only: `sec/op` is not comparable across machines, so compare darwin runs against the darwin baseline (its `B/op` and `allocs/op` columns also remain meaningful against the Windows baseline).
+
 ## Reproducibility notes
 
 - All local numbers above are from this workspace's 6-core/12-thread laptop on Windows; Linux containers on server CPUs may be faster or slower depending on frequency and throttling. Re-run `make benchmark` and the CPU spot check on the target platform.
