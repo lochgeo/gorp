@@ -1,11 +1,23 @@
 name: CI
 
 on:
+  # Push to main only: an unrestricted push trigger also fires for PR
+  # branches, doubling every PR run alongside the pull_request event.
   push:
+    branches: [main]
+  # Docs-only PRs skip CI entirely (all changed files must match).
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 permissions:
   contents: read
+
+# Cancel superseded runs for the same ref (e.g. rapid PR pushes).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -33,40 +45,27 @@ jobs:
       - name: Build static binary
         run: CGO_ENABLED=0 go build -trimpath -o gorp ./cmd/gorp
 
+  # One job loops every target: a pure-Go CGO_ENABLED=0 cross-compile
+  # from a Linux host needs no per-target runner (and no sixfold
+  # checkout/setup-go overhead). Vet runs per target as before.
   cross-build:
-    name: cross-build (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: cross-build
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: windows
-            goarch: amd64
-          - goos: windows
-            goarch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27.5"
           cache: true
-      - name: Build
+      - name: Build and vet all targets
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-        run: go build -trimpath -o /tmp/gorp ./cmd/gorp
-      - name: Vet
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
-        run: go vet ./...
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "== $target"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -o /tmp/gorp ./cmd/gorp
+            GOOS="$os" GOARCH="$arch" go vet ./...
+          done
