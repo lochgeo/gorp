@@ -1247,77 +1247,51 @@ func (t *routeTransport) releaseProbe() {
 	t.probeInFlight.Store(false)
 }
 
-// probeRoundTrip makes the single admitted half-open attempt. A successful
-// attempt marks the target up and normal rotation resumes.
-func (t *routeTransport) probeRoundTrip(req *http.Request) (*http.Response, error) {
-	if t.fastTarget != nil {
-		start := time.Now()
-		resp, err := t.base.RoundTrip(req)
-		t.metrics.ObserveUpstream(time.Since(start))
-		if err != nil {
-			t.fastTarget.markDown(time.Now(), t.cooldown)
-			return nil, err
-		}
-		t.fastTarget.markUp()
-		return resp, nil
-	}
-	target := t.pickTarget(time.Now())
-	outreq := rewriteTarget(req, target.url, t.preserveHost)
-	start := time.Now()
-	resp, err := t.base.RoundTrip(outreq)
-	t.metrics.ObserveUpstream(time.Since(start))
-	if err != nil {
-		target.markDown(time.Now(), t.cooldown)
+func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	target.markUp()
-	return resp, nil
-}
 
-func (t *routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if len(t.targets) == 0 {
 		return nil, errAllUpstreamsDown
 	}
+
+	attempts := 1
 	if t.allTargetsDown(time.Now()) {
 		if !t.tryAcquireProbe(time.Now()) {
 			return nil, errAllUpstreamsDown
 		}
 		defer t.releaseProbe()
-		return t.probeRoundTrip(req)
-	}
-	if t.fastTarget != nil {
-		start := time.Now()
-		resp, err := t.base.RoundTrip(req)
-		t.metrics.ObserveUpstream(time.Since(start))
-		if err != nil {
-			t.fastTarget.markDown(time.Now(), t.cooldown)
-			return nil, err
-		}
-		t.fastTarget.markUp()
-		return resp, nil
-	}
-	attempts := 1
-	if t.retries > 0 && canRetryRequest(req) {
+	} else if t.retries > 0 && canRetryRequest(req) {
 		attempts += t.retries
 	}
+
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
-		target := t.pickTarget(time.Now())
-		outreq := rewriteTarget(req, target.url, t.preserveHost)
+		target := t.fastTarget
+		outreq := req
+		if target == nil {
+			target = t.pickTarget(time.Now())
+			outreq = rewriteTarget(req, target.url, t.preserveHost)
+		}
+
 		start := time.Now()
 		resp, err := t.base.RoundTrip(outreq)
 		t.metrics.ObserveUpstream(time.Since(start))
-		if err != nil {
-			target.markDown(time.Now(), t.cooldown)
-			lastErr = err
-			continue
+		if err == nil {
+			target.markUp()
+			return resp, nil
 		}
-		target.markUp()
-		return resp, nil
+
+		if ctx.Err() != nil {
+			return nil, err
+		}
+
+		target.markDown(time.Now(), t.cooldown)
+		lastErr = err
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no upstream target available")
-	}
+
 	return nil, lastErr
 }
 

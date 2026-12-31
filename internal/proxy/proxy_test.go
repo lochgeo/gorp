@@ -2453,6 +2453,77 @@ func TestRouteHealthSnapshot(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestRouteTransportCancellation(t *testing.T) {
+	const upstream = "http://upstream.example"
+	tests := []struct {
+		name         string
+		upstreams    []string
+		retries      int
+		probe        bool
+		cancelBefore bool
+		wantAttempts int
+	}{
+		{name: "single upstream", upstreams: []string{upstream}, wantAttempts: 1},
+		{name: "retries", upstreams: []string{upstream, "http://other.example"}, retries: 1, wantAttempts: 1},
+		{name: "probe", upstreams: []string{upstream}, probe: true, wantAttempts: 1},
+		{name: "canceled before probe", upstreams: []string{upstream}, probe: true, cancelBefore: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, err := newRouteTransport("/", config.RouteConfig{Upstreams: tc.upstreams, Retries: tc.retries}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var downUntil int64
+			if tc.probe {
+				downUntil = time.Now().Add(time.Hour).UnixNano()
+				rt.targets[0].downUntil.Store(downUntil)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			attempts := 0
+			rt.base.RegisterProtocol("http", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				attempts++
+				cancel()
+				return nil, r.Context().Err()
+			}))
+
+			if tc.cancelBefore {
+				cancel()
+			}
+
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, upstream, nil)
+			if _, err := rt.RoundTrip(req); !errors.Is(err, context.Canceled) {
+				t.Fatalf("RoundTrip error = %v, want context.Canceled", err)
+			}
+
+			if attempts != tc.wantAttempts {
+				t.Errorf("upstream attempts = %d, want %d", attempts, tc.wantAttempts)
+			}
+
+			if tc.cancelBefore && rt.lastProbeNano.Load() != 0 {
+				t.Error("canceled request used a probe slot")
+			}
+
+			for _, target := range rt.targets {
+				if got := target.downUntil.Load(); got != downUntil {
+					t.Errorf("upstream %s downUntil = %d, want %d", target.url, got, downUntil)
+				}
+			}
+		})
+	}
+}
+
 func TestHalfOpenProbeGateConcurrent(t *testing.T) {
 	gate := make(chan struct{})
 	var releaseOnce sync.Once
