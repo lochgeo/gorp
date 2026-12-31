@@ -348,6 +348,78 @@ func TestAllowlistConfiguredDoesNotWarnPassThrough(t *testing.T) {
 	}
 }
 
+func TestJWTRequestHeaders(t *testing.T) {
+	const tokenHeader = "X-Access-Token"
+
+	env := newTestEnv(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(tokenHeader) != "" || r.Header.Get("Authorization") != "" {
+			http.Error(w, "credential header reached upstream", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, r.Header.Get("X-Gorp-Subject"))
+	}))
+	t.Cleanup(upstream.Close)
+
+	content := env.configYAML("v1", time.Second)
+	content = strings.Replace(content, env.upstream.URL, upstream.URL, 1)
+	content = strings.Replace(content, "token:\n", "token:\n  header: x-access-token\n", 1)
+	content = strings.Replace(content, "    - X-Request-Id\n", "    - X-Request-Id\n    - "+tokenHeader+"\n", 1)
+	if err := os.WriteFile(env.configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := New(env.configPath, "testver", "commit1", "date1", testLogger(), metrics.New("testver"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	jwt := env.token(t)
+
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		reason  string
+	}{
+		{name: "bearer", headers: http.Header{"Authorization": {"Bearer " + jwt}}},
+		{name: "custom header", headers: http.Header{tokenHeader: {jwt}}},
+		{name: "basic with JWT", headers: http.Header{"Authorization": {"Basic " + jwt}}, reason: "invalid_token"},
+		{name: "prefixed custom header", headers: http.Header{tokenHeader: {"Bearer " + jwt}}, reason: "invalid_token"},
+		{name: "duplicate custom header", headers: http.Header{tokenHeader: {jwt, jwt}}, reason: "invalid_token"},
+		{name: "both headers", headers: http.Header{"Authorization": {"Bearer " + jwt}, tokenHeader: {jwt}}, reason: "invalid_token"},
+		{name: "empty custom header", headers: http.Header{tokenHeader: {" "}}, reason: "missing_token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header = tc.headers
+			rec := httptest.NewRecorder()
+
+			a.State().Proxy.ServeHTTP(rec, req)
+
+			if tc.reason == "" {
+				if rec.Code != http.StatusOK || rec.Body.String() != "lochan" {
+					t.Fatalf("expected verified subject upstream, got %d %s", rec.Code, rec.Body.String())
+				}
+
+				return
+			}
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+
+			if got := body["reason"]; got != tc.reason {
+				t.Fatalf("reason = %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
 func TestAppReloadDrainAdminAndProxy(t *testing.T) {
 	env := newTestEnv(t)
 	m := metrics.New("testver")

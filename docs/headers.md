@@ -8,7 +8,7 @@ Headers are where authentication results turn into upstream identity and where e
 
 For every request handled by a proxy route, Gorp:
 
-1. If `forward_authorization: true` on the route, remembers the incoming `Authorization` header value(s) for later restoration. It always removes `Proxy-Authorization`; it removes `Authorization` unless that route opted in.
+1. If `forward_authorization: true` on the route, remembers the incoming `Authorization` header value(s) for later restoration. It always removes `Proxy-Authorization`; it removes `Authorization` unless that route opted in. It also strips the configured token header unless an authenticated route verified the JWT from that header and opted in.
 2. Removes all headers starting with `X-Gorp-` (case-insensitive), regardless of whether you rename your identity headers.
 3. Removes any header configured as an identity or extra-claim header under `headers.identity` (so custom names are also protected from spoofing).
 4. Lets Go's `httputil.ReverseProxy` remove hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, plus headers named by `Connection`).
@@ -20,17 +20,17 @@ If a global or route-level allowlist is configured, step 5 changes:
 
 > Only inbound headers whose canonical name is in the effective allowlist pass through. Everything else is deleted before proxying.
 
-If the route sets `forward_authorization: true`, the remembered `Authorization` value is restored after allowlist pruning, so it passes even though `Authorization` itself cannot be allowlisted. See [Forwarding Authorization](#forwarding-authorization).
+If the route sets `forward_authorization: true`, the remembered header is restored after allowlist pruning, so it passes even though `Authorization` itself cannot be allowlisted. See [Forwarding Authorization](#forwarding-authorization).
 
 ## Order of operations
 
 ```text
 inbound client headers
-  │  if forward_authorization: remember incoming Authorization
-  │  strip Authorization (unless remembered), Proxy-Authorization, X-Gorp-*,
+  │  if forward_authorization: remember incoming Authorization or verified token header
+  │  strip Authorization, Proxy-Authorization, X-Gorp-*, configured token header,
   │    configured identity/extra header names
   │  if effective allowlist exists: keep only allowlisted names
-  │  if forward_authorization: restore remembered Authorization
+  │  if forward_authorization: restore remembered header
   │  set request ID header (reused or generated)  ← always added, independent of allowlist
   │  if authenticated: inject identity headers + configured extra claim headers
   ▼
@@ -41,7 +41,7 @@ Consequences worth knowing:
 
 - **Identity headers cannot be blocked by the allowlist.** An allowlist controls *client* headers; Gorp's injected identity headers bypass it.
 - **Reserved headers cannot be allowlisted.** Config validation rejects `Authorization`, `Proxy-Authorization`, hop-by-hop headers, and any `X-Gorp-*` entry. Use `forward_authorization: true` on a route to forward `Authorization`.
-- **`forward_authorization` bypasses the allowlist for `Authorization` only.** Other non-allowlisted client headers are still dropped, and `Proxy-Authorization` is always stripped.
+- **`forward_authorization` bypasses the allowlist for `Authorization` and the verified token header.** Other non-allowlisted client headers are still dropped, and `Proxy-Authorization` is always stripped.
 - **Request ID bypasses the allowlist** because it is set after pruning. A valid incoming `X-Request-Id` is reused even if `X-Request-Id` is not on the allowlist; otherwise one is generated.
 - **Header names are matched case-insensitively** and canonicalized (`x-request-id` becomes `X-Request-Id`).
 - **Underscore variants of reserved headers are stripped too.** CGI-style upstreams (PHP-FPM/Apache and similar) normalize `-` and `_` to the same environment variable, so `X_Gorp_Subject` could otherwise collide with the injected `X-Gorp-Subject` (`HTTP_X_GORP_SUBJECT`). Trusted-header stripping therefore also removes dash/underscore variants of `X-Gorp-*`, `Authorization`/`Proxy-Authorization`, and every configured identity/extra-claim header name, in either direction (including configured names that themselves contain underscores).
@@ -132,11 +132,12 @@ Details:
 
 - The forwarded value is the **incoming header value(s) unchanged**; Gorp does not re-serialize or strip the `Bearer ` prefix.
 - `Authorization` is restored after allowlist pruning, so it does not need to be (and cannot be) listed in `headers.allowlist` or `header_allowlist`. All other allowlist rules still apply: non-allowlisted headers are dropped.
+- If an authenticated route verifies a JWT from the header named by `token.header`, `forward_authorization: true` forwards that header unchanged after allowlist pruning. Gorp strips the configured token header on all other routes.
 - `Proxy-Authorization` is **always** stripped, even with `forward_authorization: true`.
 - Identity spoofing protections are unaffected: inbound `X-Gorp-*`/configured identity headers are stripped and replaced with verified headers on authenticated routes.
 - On `auth: true` routes the token is verified first; an invalid token receives `401` and is never forwarded. On `auth: false` routes the header is forwarded as-is and the upstream owns all validation.
-- Per-route opt-in limits exposure: keep forwarding off for routes that don't need the raw token. For routes that opt in, make sure upstream access logs/tracing and any proxies in between are configured not to record `Authorization` headers.
-- **Duplicate `Authorization` headers:** authenticated routes reject requests with more than one `Authorization` header value (`401 invalid_token`) before verification, so ambiguous credentials never reach verification or the upstream. On `auth: false` routes with `forward_authorization: true`, only the first `Authorization` value is forwarded.
+- Per-route opt-in limits exposure: keep forwarding off for routes that don't need the raw token. For routes that opt in, make sure upstream access logs/tracing and any proxies in between are configured not to record `Authorization` or the configured token header.
+- **Duplicate credential headers:** authenticated routes reject requests with more than one credential header value (`401 invalid_token`) before verification, so ambiguous credentials never reach verification or the upstream. On `auth: false` routes with `forward_authorization: true`, only the first `Authorization` value is forwarded.
 - If you rotate identity header names to a custom namespace, forwarding the original token still works the same way; the upstream can choose to trust the token directly or the identity headers.
 
 ## Identity headers

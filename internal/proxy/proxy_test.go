@@ -1256,6 +1256,8 @@ func TestPreserveHostOption(t *testing.T) {
 }
 
 func TestForwardAuthorizationOption(t *testing.T) {
+	const customHeader = "X-Access-Token"
+
 	upstream := newEchoUpstream("root")
 	defer upstream.Close()
 	verifier := &stubVerifier{identities: map[string]*auth.Identity{
@@ -1268,9 +1270,10 @@ func TestForwardAuthorizationOption(t *testing.T) {
 	cfg := &config.Config{
 		HeaderAllowlist:           []string{"X-Allowed"},
 		HeaderAllowlistConfigured: true,
+		Token:                     config.TokenConfig{Header: customHeader},
 		Routes: []config.RouteConfig{
 			{Path: "/forward", Upstream: upstream.server.URL, ForwardAuthorization: true, HeaderAllowlist: []string{"X-Allowed"}},
-			{Path: "/public-forward", Upstream: upstream.server.URL, Auth: boolPtr(false), ForwardAuthorization: true},
+			{Path: "/public-forward", Upstream: upstream.server.URL, Auth: boolPtr(false), ForwardAuthorization: true, HeaderAllowlist: []string{"X-Allowed", customHeader}},
 			{Path: "/default", Upstream: upstream.server.URL},
 		},
 	}
@@ -1304,6 +1307,33 @@ func TestForwardAuthorizationOption(t *testing.T) {
 	}
 	if echo.Headers.Get("X-Gorp-Subject") != "lochan" || echo.Headers.Get("X-Gorp-Authenticated") != "true" {
 		t.Fatalf("identity headers not injected: %v", echo.Headers)
+	}
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/forward", map[string]string{customHeader: "valid-token"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("custom header forward status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	echo = upstreamEcho{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := echo.Headers.Get(customHeader); got != "valid-token" {
+		t.Fatalf("forwarded custom header = %q, want valid-token", got)
+	}
+	if echo.Headers.Get("Authorization") != "" {
+		t.Fatal("unexpected Authorization header upstream")
+	}
+
+	if echo.Headers.Get("X-Gorp-Subject") != "lochan" {
+		t.Fatal("identity headers missing for custom credential")
+	}
+
+	calls := upstream.calls.Load()
+	rec = doProxyRequest(t, h, http.MethodGet, "/forward", map[string]string{customHeader: "invalid-token"})
+	if rec.Code != http.StatusUnauthorized || upstream.calls.Load() != calls {
+		t.Fatalf("invalid custom token status=%d, upstream calls=%d", rec.Code, upstream.calls.Load()-calls)
 	}
 
 	// Default route keeps stripping Authorization.
@@ -1344,16 +1374,22 @@ func TestForwardAuthorizationOption(t *testing.T) {
 			t.Fatalf("public route should not inject identity header %s", k)
 		}
 	}
-	rec = doProxyRequest(t, h, http.MethodGet, "/public-forward", nil)
+
+	rec = doProxyRequest(t, h, http.MethodGet, "/public-forward", map[string]string{customHeader: "valid-token"})
 	if rec.Code != http.StatusOK {
-		t.Fatalf("public forward without auth status=%d", rec.Code)
+		t.Fatalf("public forward with custom header status=%d", rec.Code)
 	}
+
 	echo = upstreamEcho{}
 	if err := json.Unmarshal(rec.Body.Bytes(), &echo); err != nil {
 		t.Fatal(err)
 	}
+
 	if echo.Headers.Get("Authorization") != "" {
-		t.Fatalf("unexpected Authorization when client sent none")
+		t.Fatal("unexpected Authorization header on public route")
+	}
+	if echo.Headers.Get(customHeader) != "" {
+		t.Fatal("custom token header reached the upstream on a public route")
 	}
 }
 

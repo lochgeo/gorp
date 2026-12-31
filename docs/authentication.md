@@ -1,14 +1,23 @@
 # Authentication
 
-Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is not forwarded upstream by default — routes can opt in with `forward_authorization: true` to pass the original `Authorization` header unchanged while still receiving identity headers. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
+Gorp verifies compact JWS access tokens locally using public keys fetched from each configured issuer's JWKS endpoint. It does not call introspection endpoints, and the verified token is not forwarded upstream by default — routes can opt in with `forward_authorization: true` to pass the original credential header unchanged while still receiving identity headers. This page documents token requirements, claims validation, algorithms, keys, JWKS refresh behavior, failure reasons, and testing techniques.
 
 ## Trust model
 
 - Gorp trusts the **issuer string** configured in `issuers[]` and the keys published at that issuer's `jwks_url`.
-- A request to a route with `auth: true` (the default) must carry `Authorization: Bearer <compact JWS>`.
+- A request to a route with `auth: true` (the default) must carry `Authorization: Bearer <compact JWS>` or a compact JWS in the header configured by `token.header` (see [Request token headers](#request-token-headers)).
 - Gorp verifies the signature and validates claims. On success it derives an identity and injects trusted headers upstream (see [Headers](headers.md)).
-- By default the client's `Authorization` header is stripped before proxying (`forward_authorization: false`). Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients. Set `forward_authorization: true` on a route only when its upstream also needs the original bearer token (see [Forwarding authorization](headers.md#forwarding-authorization)).
+- By default the client's credential headers are stripped before proxying (`forward_authorization: false`). Upstreams authenticate requests by trusting the injected identity headers and the network boundary; they should not be exposed directly to clients. Set `forward_authorization: true` on a route only when its upstream also needs the original bearer token (see [Forwarding authorization](headers.md#forwarding-authorization)).
 - Gorp never holds signing private keys.
+
+## Request token headers
+
+Set `token.header` to accept a raw JWT from an additional request header, for example `X-Access-Token: <JWT>`.
+
+```yaml
+token:
+  header: X-Access-Token
+```
 
 ## Token format requirements
 
@@ -155,8 +164,8 @@ All authentication/authorization errors are JSON with `error` and `reason`. Ever
 
 | Condition | Status | `error` | `reason` |
 |---|---:|---|---|
-| No `Authorization` header | 401 | `unauthorized` | `missing_token` |
-| Malformed `Authorization` scheme / empty bearer / multiple `Authorization` values / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
+| Credential header absent or blank | 401 | `unauthorized` | `missing_token` |
+| Malformed `Authorization` scheme / empty bearer / multiple credential header values / not compact 3-part JWS / missing `kid` / invalid JSON/base64 / unsupported `crit` | 401 | `unauthorized` | `invalid_token` |
 | Token longer than `token.max_size_bytes` | 401 | `unauthorized` | `token_too_large` |
 | `iss` does not match any configured issuer | 401 | `unauthorized` | `unknown_issuer` |
 | Post-claim issuer mismatch (defensive) | 401 | `unauthorized` | `wrong_issuer` |

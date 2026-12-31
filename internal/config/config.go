@@ -14,6 +14,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -168,8 +169,9 @@ func (c VerifiedCacheConfig) EffectiveTTL() time.Duration {
 	return c.TTL.Duration
 }
 
-// TokenConfig configures token verification limits and the global algorithm allowlist.
+// TokenConfig configures token extraction, verification limits, and the global algorithm allowlist.
 type TokenConfig struct {
+	Header        string              `yaml:"header"`
 	ClockSkew     Duration            `yaml:"clock_skew"`
 	MaxLifetime   Duration            `yaml:"max_lifetime"`
 	MaxSizeBytes  int                 `yaml:"max_size_bytes"`
@@ -648,6 +650,21 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("logging.access_log_sample_rate must be between 0 and 1")
 	}
 
+	if c.Token.Header != "" {
+		name := strings.TrimSpace(c.Token.Header)
+		if !validHeaderFieldName(name) {
+			return fmt.Errorf("token.header %q is not a valid HTTP header name", c.Token.Header)
+		}
+		if isNonAllowlistableHeaderName(name) || strings.EqualFold(name, "Host") {
+			return fmt.Errorf("token.header %q is reserved", name)
+		}
+		if normalizeHeaderCollisionName(name) == normalizeHeaderCollisionName(c.Server.RequestIDHeader) {
+			return fmt.Errorf("token.header %q collides with server.request_id_header", name)
+		}
+
+		c.Token.Header = textproto.CanonicalMIMEHeaderKey(name)
+	}
+
 	if c.Token.ClockSkew.Duration < 0 {
 		return fmt.Errorf("token.clock_skew must not be negative")
 	}
@@ -878,6 +895,18 @@ func (c *Config) validateHeaders() error {
 		extra[canonical] = claim
 	}
 	id.ExtraClaims = extra
+
+	if c.Token.Header != "" && slices.ContainsFunc(c.Routes, func(route RouteConfig) bool {
+		return route.RequiresAuth() && route.ForwardAuthorization
+	}) {
+		name := normalizeHeaderCollisionName(c.Token.Header)
+		if name == "x-forwarded-for" {
+			return fmt.Errorf("token.header %q is managed by the proxy and cannot be forwarded", c.Token.Header)
+		}
+		if _, collision := identityNames[name]; collision {
+			return fmt.Errorf("token.header %q collides with a headers.identity header after dash/underscore normalization", c.Token.Header)
+		}
+	}
 
 	if c.Server.RequestIDHeader != "" {
 		if _, collision := identityNames[normalizeHeaderCollisionName(c.Server.RequestIDHeader)]; collision {

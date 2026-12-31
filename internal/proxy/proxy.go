@@ -160,6 +160,7 @@ type Handler struct {
 	maxRequestBodyBytes int64
 	maxURLLength        int
 	requestIDHeader     string
+	tokenHeader         string
 	identity            identityHeaderNames
 	reservedHeaders     map[string]struct{}
 	// reservedNormalized holds reserved names lowercased with '_' folded to
@@ -223,6 +224,11 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 		canonical := textproto.CanonicalMIMEHeaderKey(header)
 		extraNames[canonical] = struct{}{}
 		reserved[canonical] = struct{}{}
+	}
+
+	tokenHeader := textproto.CanonicalMIMEHeaderKey(cfg.Token.Header)
+	if tokenHeader != "" {
+		reserved[tokenHeader] = struct{}{}
 	}
 
 	reservedNormalized := make(map[string]struct{}, len(reserved))
@@ -366,6 +372,7 @@ func newHandler(cfg *config.Config, verifier TokenVerifier, m *metrics.Metrics, 
 		maxRequestBodyBytes:  cfg.Server.MaxRequestBodyBytes,
 		maxURLLength:         cfg.Server.MaxURLLength,
 		requestIDHeader:      requestIDHeader,
+		tokenHeader:          tokenHeader,
 		identity:             identity,
 		reservedHeaders:      reserved,
 		reservedNormalized:   reservedNormalized,
@@ -540,20 +547,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var identity *auth.Identity
 	if route.requiresAuth {
-		if len(r.Header.Values("Authorization")) > 1 {
-			dupErr := &auth.AuthError{
-				Status:  http.StatusUnauthorized,
-				Reason:  auth.ReasonInvalidToken,
-				Message: "multiple Authorization headers are not allowed",
-			}
-			h.metrics.IncAuthFailure("", "", dupErr.Reason)
-			writeAuthError(rec, dupErr)
-			return
-		}
-		token, bearerErr := extractBearer(r.Header.Get("Authorization"))
-		if bearerErr != nil {
-			h.metrics.IncAuthFailure("", "", bearerErr.Reason)
-			writeAuthError(rec, bearerErr)
+		token, tokenErr := extractToken(r.Header, h.tokenHeader)
+		if tokenErr != nil {
+			h.metrics.IncAuthFailure("", "", tokenErr.Reason)
+			writeAuthError(rec, tokenErr)
 			return
 		}
 		var err error
@@ -594,11 +591,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Preserve only the first Authorization value when this route opts in.
-	// Authenticated routes have already rejected duplicate values above.
-	var forwardedAuthorization []string
+	// If authentication used the configured token header, preserve that header instead.
+	// Authenticated routes have already rejected multiple credential values above.
+	var forwardedHeader string
+	var forwardedValues []string
+
 	if route.forwardAuthorization {
-		if values := r.Header.Values("Authorization"); len(values) > 0 {
-			forwardedAuthorization = []string{values[0]}
+		forwardedHeader = "Authorization"
+		values := r.Header.Values(forwardedHeader)
+		if len(values) == 0 && route.requiresAuth && h.tokenHeader != "" {
+			forwardedHeader = h.tokenHeader
+			values = r.Header.Values(forwardedHeader)
+		}
+		if len(values) > 0 {
+			forwardedValues = values[:1]
 		}
 	}
 
@@ -613,8 +619,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pruneHeaders(r.Trailer, route.allowedHeaders)
 		}
 	}
-	if len(forwardedAuthorization) > 0 {
-		r.Header["Authorization"] = forwardedAuthorization
+
+	if len(forwardedValues) > 0 {
+		r.Header[forwardedHeader] = forwardedValues
 	}
 	if h.requestIDHeader != "" && requestID != "" {
 		r.Header.Set(h.requestIDHeader, requestID)
@@ -751,23 +758,47 @@ func rejectOverloaded(w http.ResponseWriter) {
 	})
 }
 
-func extractBearer(header string) (string, *auth.AuthError) {
-	if strings.TrimSpace(header) == "" {
-		return "", &auth.AuthError{
-			Status:  http.StatusUnauthorized,
-			Reason:  auth.ReasonMissingToken,
-			Message: "authorization bearer token is required",
-		}
+func extractToken(headers http.Header, tokenHeader string) (string, *auth.AuthError) {
+	authorization := headers.Values("Authorization")
+	var customValues []string
+	if tokenHeader != "" {
+		customValues = headers.Values(tokenHeader)
 	}
-	parts := strings.Fields(header)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+
+	if len(authorization)+len(customValues) > 1 {
 		return "", &auth.AuthError{
 			Status:  http.StatusUnauthorized,
 			Reason:  auth.ReasonInvalidToken,
-			Message: "authorization header must use the Bearer scheme",
+			Message: "multiple token header values are not allowed",
 		}
 	}
-	return parts[1], nil
+
+	switch {
+	case len(customValues) == 1:
+		if token := strings.TrimSpace(customValues[0]); token != "" {
+			return token, nil
+		}
+
+	case len(authorization) == 1:
+		parts := strings.Fields(authorization[0])
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			return parts[1], nil
+		}
+
+		if len(parts) > 0 {
+			return "", &auth.AuthError{
+				Status:  http.StatusUnauthorized,
+				Reason:  auth.ReasonInvalidToken,
+				Message: "authorization header must use the Bearer scheme",
+			}
+		}
+	}
+
+	return "", &auth.AuthError{
+		Status:  http.StatusUnauthorized,
+		Reason:  auth.ReasonMissingToken,
+		Message: "authorization token is required",
+	}
 }
 
 func (h *Handler) stripTrustedHeaders(hdr http.Header) {

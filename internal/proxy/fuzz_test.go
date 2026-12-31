@@ -6,18 +6,27 @@ import (
 	"testing"
 )
 
-func FuzzExtractBearer(f *testing.F) {
+func FuzzExtractToken(f *testing.F) {
 	for _, seed := range []string{"", "Bearer abc", "Basic abc", "Bearer", "bearer a b", "Bearer a b", "\x00"} {
-		f.Add(seed)
+		f.Add(seed, false)
 	}
-	f.Fuzz(func(t *testing.T, header string) {
-		token, err := extractBearer(header)
+	f.Add("a.b.c", true)
+
+	f.Fuzz(func(t *testing.T, value string, useCustomHeader bool) {
+		const customHeader = "X-Access-Token"
+		name := "Authorization"
+		if useCustomHeader {
+			name = customHeader
+		}
+
+		token, err := extractToken(http.Header{name: {value}}, customHeader)
 		if err == nil {
 			if token == "" {
 				t.Fatal("nil error with empty token")
 			}
 			return
 		}
+
 		if err.Status != http.StatusUnauthorized || err.Reason == "" {
 			t.Fatalf("unexpected error: %+v", err)
 		}

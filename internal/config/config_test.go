@@ -382,6 +382,8 @@ func TestRouteLevelPoliciesAndHeaderOverrides(t *testing.T) {
 
 func TestAdvancedConfigValidationErrors(t *testing.T) {
 	base := validYAML
+	forwarding := strings.Replace(base, "  - path: \"/\"\n", "  - path: \"/\"\n    forward_authorization: true\n", 1)
+
 	cases := []struct {
 		name    string
 		content string
@@ -398,6 +400,11 @@ func TestAdvancedConfigValidationErrors(t *testing.T) {
 		{"pprof without admin", strings.Replace(base, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nadmin:\n  pprof_enabled: true", 1), "requires admin.listen"},
 		{"invalid admin listen", strings.Replace(base, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nadmin:\n  listen: localhost", 1), "host:port"},
 		{"access log rate too high", strings.Replace(base, "metrics:\n  listen: \":9090\"", "metrics:\n  listen: \":9090\"\nlogging:\n  access_log_sample_rate: 1.5", 1), "between 0 and 1"},
+		{"invalid token header", strings.Replace(base, "token:\n", "token:\n  header: Bad Header\n", 1), "token.header"},
+		{"reserved token header", strings.Replace(base, "token:\n", "token:\n  header: authorization\n", 1), "reserved"},
+		{"forwarding proxy-managed token header", strings.Replace(forwarding, "token:\n", "token:\n  header: X-Forwarded-For\n", 1), "cannot be forwarded"},
+		{"token header collides with request ID", strings.Replace(base, "token:\n", "token:\n  header: x_request_id\n", 1), "collides with server.request_id_header"},
+		{"forwarded token header collides with identity", strings.Replace(forwarding, "token:\n", "token:\n  header: X_Gorp_Subject\n", 1), "collides with a headers.identity header"},
 		{"reserved identity header", strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: Authorization\ntoken:\n", 1), "reserved"},
 		{"duplicate identity header", strings.Replace(base, "token:\n", "headers:\n  identity:\n    subject: X-Same\n    client_id: x-same\ntoken:\n", 1), "duplicated"},
 		{"bad extra claim header", strings.Replace(base, "token:\n", "headers:\n  identity:\n    extra_claims:\n      \"Bad Header\": tenant\ntoken:\n", 1), "not a valid HTTP header name"},
